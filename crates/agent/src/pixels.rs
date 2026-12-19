@@ -9,7 +9,7 @@ pub struct Layout {
     pub masks: [u32; 3],
 }
 impl Layout {
-    pub fn convert(&self, width: u16, height: u16, data: &[u8]) -> io::Result<Vec<u8>> {
+    pub fn convert(&self, width: u16, height: u16, mut data: Vec<u8>) -> io::Result<Vec<u8>> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "unsupported X11 pixel layout");
         if ![16, 24, 32].contains(&self.bits) || ![8, 16, 32].contains(&self.pad) {
             return Err(invalid());
@@ -25,7 +25,9 @@ impl Layout {
                 return Err(invalid());
             }
         }
-        let size = usize::from(width) * usize::from(height) * 4;
+        let size = (usize::from(width) * usize::from(height))
+            .checked_mul(4)
+            .ok_or_else(invalid)?;
         if size == 0 || size > MAX_PAYLOAD - 8 {
             return Err(invalid());
         }
@@ -34,6 +36,24 @@ impl Layout {
             / 8;
         if data.len() < stride * usize::from(height) {
             return Err(invalid());
+        }
+        // 32-bit rows are already aligned for every supported scanline pad.
+        // Reuse GetImage's buffer and ignore the unused byte even on ARGB visuals.
+        if self.bits == 32 && self.masks == [0xff0000, 0xff00, 0xff] {
+            data.truncate(size);
+            let (pixels, _) = data.as_chunks_mut::<4>();
+            if self.little_endian {
+                for pixel in pixels {
+                    let [b, g, r, _] = *pixel;
+                    *pixel = [r, g, b, 255];
+                }
+            } else {
+                for pixel in pixels {
+                    let [_, r, g, b] = *pixel;
+                    *pixel = [r, g, b, 255];
+                }
+            }
+            return Ok(data);
         }
         let mut result = Vec::with_capacity(size);
         for row in data[..stride * usize::from(height)].chunks_exact(stride) {
@@ -65,7 +85,7 @@ impl Layout {
 mod tests {
     use super::*;
     #[test]
-    fn truecolor_32bit_and_invalid_masks() {
+    fn packed_truecolor_reuses_storage_and_ignores_unused_bytes() {
         for little_endian in [true, false] {
             let layout = Layout {
                 bits: 32,
@@ -73,27 +93,47 @@ mod tests {
                 little_endian,
                 masks: [0xff0000, 0xff00, 0xff],
             };
-            let data = if little_endian {
-                0x127f8040u32.to_le_bytes()
-            } else {
-                0x127f8040u32.to_be_bytes()
-            };
-            assert_eq!(layout.convert(1, 1, &data).unwrap(), [127, 128, 64, 255]);
+            let mut data = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..99u8 {
+                let [r, g, b] = [i, 255 - i, i * 2];
+                data.extend(if little_endian {
+                    [b, g, r, i]
+                } else {
+                    [i, r, g, b]
+                });
+                expected.extend([r, g, b, 255]);
+            }
+            data.extend([0; 4]);
+            let buffer = data.as_ptr();
+            let rgba = layout.convert(33, 3, data).unwrap();
+            assert_eq!(rgba.as_ptr(), buffer);
+            assert_eq!(rgba, expected);
+            assert!(layout.convert(33, 3, vec![0; 395]).is_err());
         }
+    }
+
+    #[test]
+    fn other_32bit_masks_still_use_the_visual() {
+        let layout = Layout {
+            bits: 32,
+            pad: 32,
+            little_endian: true,
+            masks: [0xff, 0xff00, 0xff0000],
+        };
+        assert_eq!(
+            layout.convert(1, 1, vec![127, 128, 64, 18]).unwrap(),
+            [127, 128, 64, 255]
+        );
         for masks in [
             [0, 0xff00, 0xff],
             [0xff, 0xff00, 0xff],
             [0x550000, 0xff00, 0xff],
         ] {
             assert!(
-                Layout {
-                    bits: 32,
-                    pad: 32,
-                    little_endian: true,
-                    masks
-                }
-                .convert(1, 1, &[0; 4])
-                .is_err()
+                Layout { masks, ..layout }
+                    .convert(1, 1, vec![0; 4])
+                    .is_err()
             );
         }
     }
@@ -112,7 +152,7 @@ mod tests {
                 vec![255, 0, 0, 42, 0, 255, 0, 42]
             };
             assert_eq!(
-                l.convert(1, 2, &bytes).unwrap(),
+                l.convert(1, 2, bytes).unwrap(),
                 [255, 0, 0, 255, 0, 255, 0, 255]
             );
         }
@@ -122,8 +162,8 @@ mod tests {
             little_endian: true,
             masks: [0xf800, 0x7e0, 0x1f],
         };
-        assert_eq!(l.convert(1, 1, &[0xff, 0xff]).unwrap(), [255; 4]);
-        assert!(l.convert(1, 1, &[0]).is_err());
-        assert!(l.convert(u16::MAX, u16::MAX, &[]).is_err());
+        assert_eq!(l.convert(1, 1, vec![0xff, 0xff]).unwrap(), [255; 4]);
+        assert!(l.convert(1, 1, vec![0]).is_err());
+        assert!(l.convert(u16::MAX, u16::MAX, vec![]).is_err());
     }
 }

@@ -136,7 +136,7 @@ impl<'a> Capture<'a> {
                 little_endian: c.setup().image_byte_order == ImageOrder::LSB_FIRST,
                 masks: [visual.red_mask, visual.green_mask, visual.blue_mask],
             }
-            .convert(geometry.width, geometry.height, &image.data)?;
+            .convert(geometry.width, geometry.height, image.data)?;
             Ok(Message::Frame {
                 width: geometry.width.into(),
                 height: geometry.height.into(),
@@ -264,7 +264,7 @@ pub fn run(
     let mut capture_failures = 0;
     let mut paused = false;
     let mut dirty = true;
-    let mut last_frame = Instant::now() - Duration::from_secs(1);
+    let mut last_capture_start = Instant::now() - Duration::from_secs(1);
     loop {
         if output_failed.load(Ordering::Acquire) {
             return Err("output transport closed".into());
@@ -393,7 +393,14 @@ pub fn run(
         if input.needs_focus() && !input.focused()? {
             input.release()?;
         }
-        if negotiated && dirty && !paused && last_frame.elapsed() >= Duration::from_millis(33) {
+        if negotiated
+            && dirty
+            && !paused
+            && last_capture_start.elapsed() >= Duration::from_millis(33)
+        {
+            // Capture and conversion count toward the 30 Hz interval. Anchor to the
+            // actual start so a slow capture never causes a burst of catch-up frames.
+            last_capture_start = Instant::now();
             let snapshot = (|| -> Result<Option<Vec<Packet>>> {
                 let attrs = c.get_window_attributes(window)?.reply()?;
                 if attrs.map_state != MapState::VIEWABLE {
@@ -442,7 +449,6 @@ pub fn run(
                     }
                 }
             }
-            last_frame = Instant::now();
         }
         c.flush()?;
         thread::sleep(Duration::from_millis(5));
