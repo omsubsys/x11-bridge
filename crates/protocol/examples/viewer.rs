@@ -1,5 +1,5 @@
 //! Small macOS viewer for the bridge's Docker GUI demo. AppKit integration for
-//! Omarchy Launchpad remains separate; this example only displays pixels and forwards input.
+//! Omarchy Subsystem remains separate; this example only displays pixels and forwards input.
 #[cfg(target_os = "macos")]
 mod mac {
     use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};

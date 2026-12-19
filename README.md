@@ -132,7 +132,7 @@ separate, unprivileged container user.
 Runtime uses `--network none`; no ports, host directories, SSH agent or host
 desktop are exposed. Build downloads dependencies first, then runtime Cargo runs
 offline. All credentials and X11 resources are disposable. This tests the bridge
-and its Rust consumer. AppKit rendering in Omarchy Launchpad and
+and its Rust consumer. AppKit rendering in [Omarchy Subsystem](https://github.com/omsubsys/omsubsys) and
 compositor-specific behavior require separate tests.
 Docker Engine/Desktop is the only host prerequisite. No Omarchy settings required.
 
