@@ -82,7 +82,7 @@ jobs:
         id: opencode-auth
         env:
           AUDIENCE: https://opencode.ai/console
-          OPENCODE_CLIENT_ID: sk_96cd6f2f-888d-432f-8abd-7c5957ce6dcb
+          OPENCODE_CLIENT_ID: sk_0b80b0da-5436-4e3b-a2b5-5be4809a826b
         run: |
           set -euo pipefail
           oidc=$(curl -sSf -m 30 --connect-timeout 10 --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
