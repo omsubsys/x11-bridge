@@ -1,0 +1,49 @@
+namespace protocol
+
+@derive(Copy)
+pub struct Header {
+    pub kind: u16
+    pub size: u32
+    pub generation: u64
+    pub window: u64
+}
+
+priv fn valid(h: Header) -> bool {
+    if h.kind < 1 || h.kind > 10 || h.generation == 0 || h.size > 33554432 {
+        return false
+    }
+    // Only Hello and Error may omit window identity.
+    if h.window == 0 && h.kind != 1 && h.kind != 8 {
+        return false
+    }
+    // Destroy, Pause and Resume carry no body.
+    h.size == 0 || (h.kind != 3 && h.kind != 6 && h.kind != 7)
+}
+
+// Validate exactly one v1 header before allocating the body.
+pub fn decode(data: [u8], limit: u32) -> Option<Header> {
+    if data.len() != 32 || data.load_u32_le(0) != 0x4d414553 ||
+        data.load_u16_le(4) != 1 || data.load_u32_le(12) != 0 {
+        return .None
+    }
+    let h = Header {
+        kind: data.load_u16_le(6)
+        size: data.load_u32_le(8)
+        generation: data.load_u64_le(16)
+        window: data.load_u64_le(24)
+    }
+    if h.size > limit || !valid(h) { return .None }
+    .Some(h)
+}
+
+pub fn encode(h: Header) -> Option<Vec<u8>> {
+    if !valid(h) { return .None }
+    let out: Vec<u8> = b"SEAM"
+    out.push_u16_le(1)
+    out.push_u16_le(h.kind)
+    out.push_u32_le(h.size)
+    out.push_u32_le(0)
+    out.push_u64_le(h.generation)
+    out.push_u64_le(h.window)
+    .Some(move out)
+}

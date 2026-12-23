@@ -1,0 +1,49 @@
+namespace protocol
+
+test "clipboard header matches Rust Packet.write" {
+    let h = Header { kind: 10, size: 3, generation: 0x0102030405060708, window: 0xffeeddccbbaa9988 }
+    let wire = encode(h).get()?
+    let expected: Vec<u8> = [
+        83, 69, 65, 77, 1, 0, 10, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+        8, 7, 6, 5, 4, 3, 2, 1, 136, 153, 170, 187, 204, 221, 238, 255
+    ]
+    assert wire == expected
+    let parsed = decode(wire, 3).get()?
+    assert parsed.kind == h.kind && parsed.size == h.size
+    assert parsed.generation == h.generation && parsed.window == h.window
+    assert decode(wire, 2).is_none()
+    assert decode(wire[..31], 3).is_none()
+    wire.put_u32_le(12, 1)
+    assert decode(wire, 3).is_none()
+    wire.put_u32_le(12, 0)
+    wire.put_u16_le(4, 2)
+    assert decode(wire, 3).is_none()
+    wire.put_u16_le(4, 1)
+    wire.put_u32_le(0, 0)
+    assert decode(wire, 3).is_none()
+}
+
+test "identity, control and payload bounds" {
+    let h = Header { kind: 1, size: 33554432, generation: 1, window: 0 }
+    let wire = encode(h).get()?
+    assert decode(wire, 33554432).is_some()
+    wire.put_u32_le(8, 33554433)
+    assert decode(wire, 33554433).is_none()
+    h.size = 1
+    h.kind = 8
+    assert encode(h).is_some()
+    h.kind = 2
+    assert encode(h).is_none()
+    h.window = 1
+    for kind in [3u16, 6, 7] {
+        h.kind = kind
+        assert encode(h).is_none()
+    }
+    h.size = 0
+    assert encode(h).is_some()
+    h.kind = 11
+    assert encode(h).is_none()
+    h.kind = 1
+    h.generation = 0
+    assert encode(h).is_none()
+}
