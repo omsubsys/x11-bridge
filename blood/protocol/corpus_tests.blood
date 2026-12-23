@@ -1,0 +1,60 @@
+namespace protocol
+
+/// The expected corpus, in wire order. Must match the Rust generator in
+/// crates/protocol/examples/wire_corpus.rs exactly.
+priv fn expected_corpus() -> Vec<(u64, u64, Message)> {
+    [
+        (1, 0, .Hello { capabilities: 0 })
+        (1, 0, .Hello { capabilities: 15 })
+        (7, 1, .Window { width: 1, height: 1, title: "fixture" })
+        (7, 1, .Window { width: 16384, height: 16384, title: "窓" })
+        (7, 1, .Window { width: 1, height: 1, title: "" })
+        (7, 1, .Window { width: 800, height: 600, title: std.text.repeat("x", MAX_TEXT) })
+        (7, 1, .Destroy)
+        (7, 1, .Pause)
+        (7, 1, .Resume)
+        (7, 1, .Frame { width: 1, height: 1, rgba: [255u8, 0, 0, 255] })
+        (7, 1, .Frame { width: 2, height: 1, rgba: [0u8, 0, 0, 0, 0, 0, 0, 0] })
+        (7, 1, .Frame { width: 3, height: 2, rgba: [7u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7] })
+        (7, 1, .Resize { width: 800, height: 600 })
+        (7, 1, .Resize { width: 1, height: 1 })
+        (7, 1, .Error("failure"))
+        (7, 0, .Error(""))
+        (7, 1, .Error(std.text.repeat("x", MAX_TEXT)))
+        (7, 1, .Clipboard(""))
+        (7, 1, .Clipboard("copied 文字"))
+        (7, 1, .Input(.Motion { x: 12, y: 34 }))
+        (7, 1, .Input(.Key { keysym: 0xff0d, pressed: true }))
+        (7, 1, .Input(.Button { button: 1, pressed: false }))
+        (7, 1, .Input(.Button { button: 7, pressed: true }))
+        (7, 1, .Input(.ReleaseAll))
+        (0xffffffffffffffff, 0xffffffffffffffff, .Pause)
+    ]
+}
+
+test "wire corpus matches the Rust codec byte for byte" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../../tests/fixtures/seam_v1.bin")?
+        let expected = expected_corpus()
+        let at: u64 = 0
+        let count: u64 = 0
+        for item in move expected {
+            let .Ready { packet, consumed } = scan(data.view_of()[at..], true, MAX_PAYLOAD)? else {
+                assert false
+                return
+            }
+            assert packet.generation == item.0
+            assert packet.window == item.1
+            let m = item.2
+            assert Message.decode(packet)? == m
+            // Re-encoding the decoded message must reproduce the Rust bytes.
+            let reencoded = Message.packet(move m, packet.generation, packet.window)?.bytes()?
+            assert reencoded.view_of() == data.view_of()[at..at + consumed]
+            at += consumed
+            count += 1
+        }
+        assert count == 25
+        assert scan(data.view_of()[at..], true, MAX_PAYLOAD)? is .Empty
+        assert at == data.len()
+    }
+}

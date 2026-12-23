@@ -47,3 +47,80 @@ test "identity, control and payload bounds" {
     h.generation = 0
     assert encode(h).is_none()
 }
+
+priv fn sample() -> Packet {
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(1)
+    payload.push_u32_le(1)
+    payload.push_bytes([255u8, 0, 0, 255])
+    Packet { kind: .Frame, generation: 1, window: 9, payload: payload }
+}
+
+priv fn scan_rejects(data: [u8], limit: u32) -> bool {
+    try {
+        let _ = scan(data, true, limit)?
+        false
+    } catch {
+        Error.Invalid | Error.Closed | Error.Unsupported | Error.Blocked => true
+    }
+}
+
+test "roundtrip and all truncations" {
+    let p = sample()
+    let out = std.bytes.Bytes.new()
+    p.write(mut out)?
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let .Ready { packet, consumed } = scan(bytes.view_of(), true, MAX_PAYLOAD)? else {
+        assert false
+        return
+    }
+    assert packet == p
+    assert consumed == bytes.len()
+    assert scan([], true, MAX_PAYLOAD)? is .Empty
+    assert scan([], false, MAX_PAYLOAD)? is .Incomplete
+    for end in 1..bytes.len() {
+        assert scan_rejects(bytes.view_of()[..end], MAX_PAYLOAD)
+    }
+}
+
+test "rejects hostile headers and dimensions" {
+    let p = sample()
+    let bytes = p.bytes()?
+    let bad = bytes.clone()
+    bad.put_u16_le(4, 2)
+    assert scan_rejects(bad.view_of(), MAX_PAYLOAD)
+    let bad = bytes.clone()
+    bad.put_u32_le(8, 0xffffffff)
+    assert scan_rejects(bad.view_of(), MAX_PAYLOAD)
+    let bad = bytes.clone()
+    bad.put_u64_le(24, 0)
+    assert scan_rejects(bad.view_of(), MAX_PAYLOAD)
+    let bad = bytes.clone()
+    bad.put_u64_le(16, 0)
+    assert scan_rejects(bad.view_of(), MAX_PAYLOAD)
+    let bad = bytes.clone()
+    bad.put_u32_le(32, 0xffffffff)
+    assert scan_rejects(bad.view_of(), MAX_PAYLOAD)
+}
+
+test "consumer limit rejects before reading body" {
+    let bytes = sample().bytes()?
+    // The unmodified 12-byte body passes under a 64-byte limit.
+    assert scan(bytes.view_of(), true, 64)? is .Ready { .. }
+    bytes.put_u32_le(8, 65)
+    assert scan_rejects(bytes.view_of(), 64)
+}
+
+test "incomplete stream needs more bytes until EOF" {
+    let bytes = sample().bytes()?
+    assert scan(bytes.view_of()[..32], false, MAX_PAYLOAD)? is .Incomplete
+    assert scan(bytes.view_of()[..33], false, MAX_PAYLOAD)? is .Incomplete
+    assert scan_rejects(bytes.view_of()[..33], MAX_PAYLOAD)
+}
+
+test "letterbox and retina point mapping" {
+    assert map_pointer((200.0, 200.0), (400, 200), (100.0, 100.0)) == .Some((200, 100))
+    assert map_pointer((200.0, 200.0), (400, 200), (100.0, 49.0)).is_none()
+    assert map_pointer((200.0, 200.0), (400, 200), (200.0, 100.0)).is_none()
+    assert map_pointer((std.f64.NAN, 200.0), (400, 200), (0.0, 0.0)).is_none()
+}

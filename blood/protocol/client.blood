@@ -1,0 +1,230 @@
+namespace protocol
+
+@derive(Eq)
+pub struct WindowInfo {
+    /// XID in a catalogue; transport-local identity in a streaming session.
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub title: str
+}
+
+@derive(Copy, Eq)
+pub struct SessionInfo {
+    pub generation: u64
+    pub capabilities: u32
+}
+
+@derive(Eq)
+pub enum Event {
+    Window(WindowInfo)
+    Frame { width: u32, height: u32, rgba: Vec<u8> }
+    Hidden
+    Destroyed
+    /// Plain text another X11 client copied. Requires CAP_CLIPBOARD.
+    Clipboard(str)
+}
+
+/// Read an entire one-shot catalogue. The transport must end at EOF.
+/// No titles, host details or credentials are logged by this library.
+pub fn read_catalogue(data: [u8]) -> Vec<WindowInfo> fails { Error } {
+    let .Ready { packet: hello, consumed } = scan(data, true, 4)? else {
+        fail .Invalid
+    }
+    if hello.window != 0 { fail .Invalid }
+    let .Hello { capabilities } = Message.decode(hello)? else { fail .Invalid }
+    if capabilities != 0 { fail .Invalid }
+    let windows = Vec.new<WindowInfo>()
+    let ids = Set.new<u64>()
+    let at = consumed
+    loop {
+        match scan(data[at..], true, (MAX_TEXT + 8).to_u32())? {
+            .Empty => break
+            .Incomplete => fail .Invalid
+            .Ready { packet, consumed: n } => {
+                if windows.len() == 4096 || packet.generation != hello.generation ||
+                    packet.window > 0xffffffff || !ids.insert(packet.window) {
+                    fail .Invalid
+                }
+                let .Window { width, height, title } = Message.decode(packet)? else {
+                    fail .Invalid
+                }
+                windows.push(WindowInfo { id: packet.window, width: width, height: height, title: title })
+                at += n
+            }
+        }
+    }
+    windows
+}
+
+/// In-memory consumer session combining the Rust Events and Controls halves.
+/// Wire behavior matches client.rs: one selected window (identity 1), shared
+/// liveness, pause/visibility state and negotiated capabilities. EOF or any
+/// protocol error invalidates the session.
+pub struct Session {
+    priv input: Vec<u8>
+    priv at: u64
+    priv output: std.bytes.Bytes
+    priv generation: u64
+    priv capabilities: u32
+    priv alive: bool
+    priv paused: bool
+    priv visible: bool
+    priv size: Option<(u32, u32)>
+}
+
+/// Negotiate optional controls while retaining compatibility with older agents.
+/// `required` must contain CAP_CAPTURE; unsupported requests fail.
+pub fn Session.connect(move input: Vec<u8>, required: u32, optional: u32) -> Session fails { Error } {
+    let known = CAP_CAPTURE | CAP_INPUT | CAP_RESIZE | CAP_CLIPBOARD
+    if required & CAP_CAPTURE == 0 || (required | optional) & known != (required | optional) {
+        fail .Invalid
+    }
+    let .Ready { packet: hello, consumed } = scan(input.view_of(), true, 4)? else {
+        fail .Invalid
+    }
+    let .Hello { capabilities: offered } = Message.decode(hello)? else {
+        fail .Invalid
+    }
+    if hello.window != 0 || offered & required != required { fail .Invalid }
+    let capabilities = required | (offered & optional)
+    let output = std.bytes.Bytes.new()
+    let reply = Message.Hello { capabilities: capabilities }
+    reply.packet(hello.generation, 0)?.write(mut output)?
+    Session {
+        input: input
+        at: consumed
+        output: output
+        generation: hello.generation
+        capabilities: capabilities
+        alive: true
+        paused: false
+        visible: false
+        size: .None
+    }
+}
+
+pub fn Session.info(s: Session) -> SessionInfo {
+    SessionInfo { generation: s.generation, capabilities: s.capabilities }
+}
+
+pub fn Session.output_view(s: Session) -> [u8] {
+    s.output.view_of()
+}
+
+/// Read the next validated event. Frames received while locally paused are
+/// discarded. None means EOF, Destroy already delivered, or explicit close.
+pub fn Session.next_event(mut s: Session) -> Option<Event> fails { Error } {
+    if !s.alive { return .None }
+    // receive only fails with Invalid; any failure invalidates the session.
+    try { receive(mut s)? } catch {
+        Error.Invalid | Error.Closed | Error.Unsupported | Error.Blocked => {
+            s.alive = false
+            fail .Invalid
+        }
+    }
+}
+
+priv fn receive(mut s: Session) -> Option<Event> fails { Error } {
+    loop {
+        let .Ready { packet, consumed } = scan(s.input.view_of()[s.at..], true, MAX_PAYLOAD)? else {
+            s.alive = false
+            return .None
+        }
+        s.at += consumed
+        if packet.generation != s.generation || packet.window != 1 {
+            fail .Invalid
+        }
+        if !(packet.kind is .Window | .Frame | .Pause | .Destroy | .Error) &&
+            !(packet.kind is .Clipboard && s.capabilities & CAP_CLIPBOARD != 0) {
+            fail .Invalid
+        }
+        let message = Message.from_packet(move packet)?
+        if !s.alive { return .None }
+        match message {
+            .Window { width, height, title } => {
+                s.size = .Some((width, height))
+                return .Some(.Window(WindowInfo { id: 1, width: width, height: height, title: title }))
+            }
+            .Frame { width, height, rgba } => {
+                if s.size != .Some((width, height)) { fail .Invalid }
+                if s.paused { continue }
+                s.visible = true
+                return .Some(.Frame { width: width, height: height, rgba: rgba })
+            }
+            .Pause => {
+                s.visible = false
+                s.size = .None
+                return .Some(.Hidden)
+            }
+            .Destroy => {
+                s.alive = false
+                return .Some(.Destroyed)
+            }
+            .Error(_) => fail .Invalid
+            .Clipboard(text) => return .Some(.Clipboard(text))
+            _ => fail .Invalid
+        }
+    }
+}
+
+pub fn Session.input(mut s: Session, move input: Input) fails { Error } {
+    if !s.alive { fail .Closed }
+    if s.capabilities & CAP_INPUT == 0 { fail .Unsupported }
+    if !(input is .ReleaseAll) {
+        if s.paused || !s.visible { fail .Blocked }
+        match input {
+            .Motion { x, y } => {
+                let .Some((w, h)) = s.size else { fail .Invalid }
+                if x >= w || y >= h { fail .Invalid }
+            }
+            .Button { button, .. } => {
+                if button < 1 || button > 5 { fail .Invalid }
+            }
+            .Key { keysym, .. } => {
+                if keysym == 0 { fail .Invalid }
+            }
+            .ReleaseAll => ()
+        }
+    }
+    send(mut s, .Input(input))?
+}
+
+pub fn Session.resize(mut s: Session, width: u32, height: u32) fails { Error } {
+    if s.capabilities & CAP_RESIZE == 0 { fail .Unsupported }
+    send(mut s, .Resize { width: width, height: height })?
+}
+
+/// Offer plain text for X11 clients to paste.
+pub fn Session.clipboard(mut s: Session, move text: str) fails { Error } {
+    if s.capabilities & CAP_CLIPBOARD == 0 { fail .Unsupported }
+    send(mut s, .Clipboard(text))?
+}
+
+pub fn Session.pause(mut s: Session) fails { Error } {
+    set_paused(mut s, true)?
+    send(mut s, .Pause)?
+}
+
+pub fn Session.resume(mut s: Session) fails { Error } {
+    set_paused(mut s, false)?
+    send(mut s, .Resume)?
+}
+
+priv fn set_paused(mut s: Session, paused: bool) fails { Error } {
+    if !s.alive { fail .Closed }
+    s.paused = paused
+    if paused { s.visible = false }
+}
+
+priv fn send(mut s: Session, move message: Message) fails { Error } {
+    if !s.alive { fail .Closed }
+    let p = message.packet(s.generation, 1)?
+    p.write(mut s.output)?
+}
+
+/// Close the session; with an agent's stdin pipe this triggers held-input
+/// cleanup and process exit.
+pub fn Session.close(mut s: Session) {
+    s.alive = false
+}

@@ -1,0 +1,198 @@
+namespace protocol
+
+pub const CAP_CAPTURE: u32 = 1
+pub const CAP_INPUT: u32 = 2
+pub const CAP_RESIZE: u32 = 4
+pub const CAP_CLIPBOARD: u32 = 8
+pub const MAX_TEXT: u64 = 4096
+/// Plain-text clipboard limit, in UTF-8 bytes.
+pub const MAX_CLIPBOARD: u64 = 1048576
+
+@derive(Copy, Eq)
+pub enum Input {
+    Motion { x: u32, y: u32 }
+    Button { button: u8, pressed: bool }
+    Key { keysym: u32, pressed: bool }
+    ReleaseAll
+}
+
+@derive(Eq)
+pub enum Message {
+    Hello { capabilities: u32 }
+    Window { width: u32, height: u32, title: str }
+    Destroy
+    Frame { width: u32, height: u32, rgba: Vec<u8> }
+    Resize { width: u32, height: u32 }
+    Input(Input)
+    Pause
+    Resume
+    Error(str)
+    /// Plain UTF-8 text on the clipboard. Either side may send it.
+    Clipboard(str)
+}
+
+priv fn utf8(data: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => fail .Invalid
+    }
+}
+
+priv fn dimensions(data: [u8]) -> (u32, u32) fails { Error } {
+    if data.len() < 8 { fail .Invalid }
+    let w = data.load_u32_le(0)
+    let h = data.load_u32_le(4)
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { fail .Invalid }
+    (w, h)
+}
+
+priv fn decode_input(data: [u8]) -> Input fails { Error } {
+    if data.len() == 0 { fail .Invalid }
+    match data[0] {
+        0 => {
+            if data.len() != 9 { fail .Invalid }
+            .Motion { x: data.load_u32_le(1), y: data.load_u32_le(5) }
+        }
+        1 => {
+            if data.len() != 3 || data[1] < 1 || data[1] > 7 || data[2] > 1 {
+                fail .Invalid
+            }
+            .Button { button: data[1], pressed: data[2] == 1 }
+        }
+        2 => {
+            if data.len() != 6 || data[1] > 1 { fail .Invalid }
+            .Key { keysym: data.load_u32_le(2), pressed: data[1] == 1 }
+        }
+        3 => {
+            if data.len() != 1 { fail .Invalid }
+            .ReleaseAll
+        }
+        _ => fail .Invalid
+    }
+}
+
+pub fn Message.decode(p: Packet) -> Message fails { Error } {
+    let data = p.payload.view_of()
+    match p.kind {
+        .Hello if data.len() == 4 => .Hello { capabilities: data.load_u32_le(0) }
+        .Window if data.len() >= 8 && data.len() <= MAX_TEXT + 8 => {
+            let (w, h) = dimensions(data)?
+            .Window { width: w, height: h, title: utf8(data[8..])? }
+        }
+        .Frame => {
+            let (w, h) = p.frame_dims()?
+            .Frame { width: w, height: h, rgba: data[8..].to_vec() }
+        }
+        .Resize if data.len() == 8 => {
+            let (w, h) = dimensions(data)?
+            if w.to_u64() * h.to_u64() * 4 + 8 > MAX_PAYLOAD.to_u64() {
+                fail .Invalid
+            }
+            .Resize { width: w, height: h }
+        }
+        .Destroy if data.len() == 0 => .Destroy
+        .Pause if data.len() == 0 => .Pause
+        .Resume if data.len() == 0 => .Resume
+        .Error if data.len() <= MAX_TEXT => .Error(utf8(data)?)
+        .Clipboard if data.len() <= MAX_CLIPBOARD => .Clipboard(utf8(data)?)
+        .Input => .Input(decode_input(data)?)
+        _ => fail .Invalid
+    }
+}
+
+/// Decode an owned packet, reusing the pixel allocation for full frames.
+pub fn Message.from_packet(move p: Packet) -> Message fails { Error } {
+    if !(p.kind is .Frame) {
+        return Message.decode(p)?
+    }
+    let (w, h) = p.frame_dims()?
+    p.payload.consume(8)
+    .Frame { width: w, height: h, rgba: p.payload }
+}
+
+/// Build a validated packet, mirroring Rust Message::packet.
+pub fn Message.packet(move m: Message, generation: u64, window: u64) -> Packet fails { Error } {
+    let payload = Vec.new<u8>()
+    let kind: Kind = match m {
+        .Hello { capabilities } => {
+            payload.push_u32_le(capabilities)
+            .Hello
+        }
+        .Window { width, height, title } => {
+            payload.push_u32_le(width)
+            payload.push_u32_le(height)
+            payload.push_bytes(title)
+            .Window
+        }
+        .Frame { width, height, rgba } => {
+            payload.push_u32_le(width)
+            payload.push_u32_le(height)
+            payload.append_copy(rgba)
+            .Frame
+        }
+        .Resize { width, height } => {
+            payload.push_u32_le(width)
+            payload.push_u32_le(height)
+            .Resize
+        }
+        .Destroy => .Destroy
+        .Pause => .Pause
+        .Resume => .Resume
+        .Error(text) => {
+            payload.push_bytes(text)
+            .Error
+        }
+        .Clipboard(text) => {
+            payload.push_bytes(text)
+            .Clipboard
+        }
+        .Input(input) => {
+            match input {
+                .Motion { x, y } => {
+                    payload.push(0u8)
+                    payload.push_u32_le(x)
+                    payload.push_u32_le(y)
+                }
+                .Button { button, pressed } => {
+                    payload.push(1u8)
+                    payload.push(button)
+                    payload.push(if pressed { 1u8 } else { 0u8 })
+                }
+                .Key { keysym, pressed } => {
+                    payload.push(2u8)
+                    payload.push(if pressed { 1u8 } else { 0u8 })
+                    payload.push_u32_le(keysym)
+                }
+                .ReleaseAll => payload.push(3u8)
+            }
+            .Input
+        }
+    }
+    let p = Packet { kind: kind, generation: generation, window: window, payload: payload }
+    if !(kind is .Frame) {
+        let _ = Message.decode(p)?
+    }
+    validate(p)?
+    p
+}
+
+/// One subscription per transport. Reject stale generations and window identities.
+@derive(Copy)
+pub struct Subscription {
+priv generation: u64
+priv window: u64
+priv alive: bool
+}
+
+pub fn Subscription.new(generation: u64, window: u64) -> Subscription fails { Error } {
+    if generation == 0 || window == 0 { fail .Invalid }
+    Subscription { generation: generation, window: window, alive: true }
+}
+
+pub fn Subscription.accept(mut s: Subscription, p: Packet) -> Message fails { Error } {
+    if !s.alive || p.generation != s.generation || p.window != s.window {
+        fail .Invalid
+    }
+    let message = Message.decode(p)?
+    if message is .Destroy { s.alive = false }
+    message
+}

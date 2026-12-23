@@ -27,6 +27,25 @@ jobs:
       - run: cargo test --workspace --locked
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
 
+  blood:
+    name: Blood protocol codec
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          printf '%s  %s\n' "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8" /tmp/blood.tar.gz | sha256sum -c -
+          mkdir /opt/blood
+          tar -xzf /tmp/blood.tar.gz -C /opt/blood
+          echo /opt/blood >> "$GITHUB_PATH"
+      - run: blood check
+        working-directory: blood/protocol
+      - run: blood test --release
+        working-directory: blood/protocol
+      - run: blood lint
+        working-directory: blood/protocol
+
   e2e:
     name: Docker X11 and SSH
     runs-on: ubuntu-latest
