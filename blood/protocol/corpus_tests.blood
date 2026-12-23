@@ -1,7 +1,6 @@
 namespace protocol
 
-/// The expected corpus, in wire order. Must match the Rust generator in
-/// crates/protocol/examples/wire_corpus.rs exactly.
+/// Frozen SEAM v1 corpus from the original codec at 9d91391.
 priv fn expected_corpus() -> Vec<(u64, u64, Message)> {
     [
         (1, 0, .Hello { capabilities: 0 })

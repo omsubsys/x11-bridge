@@ -1,0 +1,33 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils ca-certificates clang-16 curl python3 \
+    openbox x11-apps x11-utils xauth xfonts-base xterm xvfb \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+        arm64) asset=arm64; checksum=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;; \
+        amd64) asset=x86_64; checksum=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;; \
+        *) exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-$asset.tar.gz" -o /tmp/blood.tar.gz \
+    && printf '%s  %s\n' "$checksum" /tmp/blood.tar.gz | sha256sum -c - \
+    && mkdir /opt/blood \
+    && tar -xzf /tmp/blood.tar.gz -C /opt/blood \
+    && rm /tmp/blood.tar.gz
+
+ENV PATH=/opt/blood:$PATH BLOOD_CC=/work/scripts/clang-static BLOOD_CPU=generic
+WORKDIR /work
+COPY scripts/clang-static scripts/blood-tests.py ./scripts/
+COPY blood ./blood
+COPY tests/fixtures ./tests/fixtures
+RUN cd blood/protocol && blood test --release && blood check && blood lint
+RUN cd blood/agent \
+    && blood test --release && blood check && blood lint \
+    && blood build agent.main -o /usr/local/bin/x11-bridge-agent \
+    && readelf -lW /usr/local/bin/x11-bridge-agent > /tmp/program-headers \
+    && ! grep -q 'INTERP' /tmp/program-headers \
+    && readelf -dW /usr/local/bin/x11-bridge-agent > /tmp/dynamic-section \
+    && ! grep -q 'NEEDED' /tmp/dynamic-section
+CMD ["python3", "scripts/blood-tests.py"]

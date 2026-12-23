@@ -35,7 +35,10 @@ pub fn read_catalogue(data: [u8]) -> Vec<WindowInfo> fails { Error } {
     let .Hello { capabilities } = Message.decode(hello)? else { fail .Invalid }
     if capabilities != 0 { fail .Invalid }
     let windows = Vec.new<WindowInfo>()
-    let ids = Set.new<u64>()
+    // Linear dedup: the Linux release backend currently miscompiles Set
+    // hashing (undefined llvm.fshr.i64), so avoid hashed collections here.
+    // The 4096-entry cap keeps this bounded.
+    let ids = Vec.new<u64>()
     let at = consumed
     loop {
         match scan(data[at..], true, (MAX_TEXT + 8).to_u32())? {
@@ -43,9 +46,10 @@ pub fn read_catalogue(data: [u8]) -> Vec<WindowInfo> fails { Error } {
             .Incomplete => fail .Invalid
             .Ready { packet, consumed: n } => {
                 if windows.len() == 4096 || packet.generation != hello.generation ||
-                    packet.window > 0xffffffff || !ids.insert(packet.window) {
+                    packet.window > 0xffffffff || ids.contains(packet.window) {
                     fail .Invalid
                 }
+                ids.push(packet.window)
                 let .Window { width, height, title } = Message.decode(packet)? else {
                     fail .Invalid
                 }
