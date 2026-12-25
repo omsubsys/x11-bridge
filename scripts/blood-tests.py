@@ -252,6 +252,11 @@ def check_input(env, spawn, work):
         def saw(kind, text):
             return lambda _: any(text in r for r in records(kind))
 
+        def key_down(keycode):
+            state = subprocess.check_output(
+                ["xinput", "query-state", "Virtual core keyboard"], env=env, text=True, timeout=5)
+            return f"key[{keycode}]=down" in state
+
         def connect():
             xdotool("windowactivate", "--sync", str(xid))
             xdotool("windowfocus", "--sync", str(xid))
@@ -291,8 +296,14 @@ def check_input(env, spawn, work):
         other = wait_for_title(env, "blood-fixture-a")
         stream.send(INPUT, payload=key(0x62, 1))
         wait_log(saw("KeyPress", "keysym 0x62, b"), "b was not pressed")
+        keycode = int(records("KeyPress")[-1].split("keycode ")[1].split()[0])
+        assert key_down(keycode), "b is not held"
+        # The release goes to the newly focused window, so read server state.
         xdotool("windowactivate", "--sync", str(other))
-        wait_log(saw("KeyRelease", "keysym 0x62, b"), "focus loss did not release the held key")
+        deadline = time.monotonic() + 10
+        while key_down(keycode):
+            assert time.monotonic() < deadline, "focus loss did not release the held key"
+            time.sleep(0.05)
         stream.send(INPUT, payload=key(0x63, 1))
         time.sleep(0.5)
         assert "keysym 0x63, c" not in log(), "key sent without focus"
