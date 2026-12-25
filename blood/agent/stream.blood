@@ -170,13 +170,14 @@ priv fn Session.flush(mut s: Session) needs { std.os.Libc } fails { std.os.Errno
 
 /// Wait until the consumer, the X server or the capture timer needs attention.
 /// Returns true when standard input should be read.
-priv fn wait(socket: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+priv fn wait(socket: i32, signals: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let fds = std.os.poll_batch(STDIN, POLLIN)
     fds.items[1] = std.os.PollFd { fd: socket, events: POLLIN, revents: 0 }
-    let count: u64 = 2
+    fds.items[2] = std.os.PollFd { fd: signals, events: POLLIN, revents: 0 }
+    let count: u64 = 3
     if pending {
-        fds.items[2] = std.os.PollFd { fd: STDOUT, events: POLLOUT, revents: 0 }
-        count = 3
+        fds.items[3] = std.os.PollFd { fd: STDOUT, events: POLLOUT, revents: 0 }
+        count = 4
     }
     let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), timeout_ms) catch {
         std.os.Errno { code } => {
@@ -188,9 +189,10 @@ priv fn wait(socket: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os
 }
 
 /// Wait only for the consumer to accept more output.
-priv fn wait_writable(timeout_ms: i32) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn wait_writable(signals: i32, timeout_ms: i32) needs { std.os.Libc } fails { std.os.Errno } {
     let fds = std.os.poll_batch(STDOUT, POLLOUT)
-    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+    fds.items[1] = std.os.PollFd { fd: signals, events: POLLIN, revents: 0 }
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout_ms) catch {
         std.os.Errno { code } => {
             if code == EINTR { return }
             fail std.os.Errno { code: code }
@@ -267,7 +269,7 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
 }
 
 /// Stream one window over stdin and stdout until EOF or its destruction.
-pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
+pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
     if window == d.root {
         fail Stopped { reason: "select a client window, not the root" }
     }
@@ -304,6 +306,21 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
         sent: 0
     }
     s.send(protocol.Message.Hello { capabilities: offered })?
+    // Termination signals become a normal return, so held input is released.
+    // Declared before the release below so that it closes after it.
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Quit]
+    let signals = std.sys.Signals.open(watched) catch {
+        std.sys.IoError { .. } => fail Stopped { reason: "cannot watch termination signals" }
+    }
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => fd.raw_fd()
+        .None => -1
+    }
+    defer {
+        let _ = std.sys.Signals.close(move signals) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore signal handling")
+        }
+    }
     let inbox = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.zeroed(65536)
     // Release whatever is still held however the stream ends.
@@ -314,6 +331,10 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
     }
     let drain_deadline: u64 = 0
     loop {
+        let signal = std.sys.Signals.try_recv(signals) catch {
+            std.sys.IoError { .. } => fail Stopped { reason: "cannot read termination signals" }
+        }
+        if signal is .Some(_) { return }
         s.flush() catch {
             std.os.Errno { .. } => fail Stopped { reason: "output transport closed" }
         }
@@ -347,10 +368,10 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
         }
         if s.closing {
             // Nothing else is read now, so waiting on it would spin.
-            wait_writable(timeout)?
+            wait_writable(signal_fd, timeout)?
             continue
         }
-        if wait(d.socket(), s.out.len() > 0, timeout)? {
+        if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {
             let eof = fill(mut inbox, mut scratch)?
             s.receive_all(mut inbox, eof, mut d, mut injector, window) catch {
                 protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
