@@ -21,16 +21,19 @@ pub struct Injector {
     priv xtest: u8
     priv keys: Vec<Held>
     priv buttons: Vec<u8>
+    /// The last motion pointed off screen, so the pointer is not where the
+    /// consumer thinks it is and a press would land somewhere else.
+    priv astray: bool
 }
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>() }
+    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false }
 }
 
 pub fn start(mut d: x11.Display, window: u32) -> Injector needs { std.os.Libc } fails { x11.Unavailable } {
     let xtest = x11.start_xtest(mut d)?
-    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>() }
+    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -97,6 +100,14 @@ priv fn Injector.motion(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     if !at.same_screen {
         fail x11.Unavailable {}
     }
+    let .Some(screen) = x11.get_geometry(mut d, d.root)? else { fail x11.Unavailable {} }
+    // The server would clamp an off-screen point onto a different pixel. Part of
+    // a window may hang off screen, so ignore the motion instead of failing.
+    i.astray = at.x < 0 || at.y < 0 ||
+        at.x.to_i32() >= screen.width.to_i32() || at.y.to_i32() >= screen.height.to_i32()
+    if i.astray {
+        return
+    }
     x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
 }
 
@@ -147,6 +158,21 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     if button < 1 || button > 5 {
         fail x11.Unavailable {}
     }
+    let found: Option<u64> = .None
+    for n in 0..i.buttons.len() {
+        if i.buttons[n] == button { found = .Some(n) }
+    }
+    // A release of our own button goes through wherever the pointer is now: a
+    // menu opened by the press usually covers it.
+    if !pressed {
+        let .Some(n) = found else { return }
+        x11.fake_input(mut d, i.xtest, BUTTON_RELEASE, button, 0, 0)?
+        let _ = i.buttons.remove(n) ?? button
+        return
+    }
+    if i.astray {
+        return
+    }
     // XTEST buttons follow the pointer, not keyboard focus. Require the pointer
     // to be directly over the selected client or one of its children.
     let pointer = x11.query_pointer(mut d, i.window)?
@@ -163,16 +189,6 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
         }
         child = x11.query_pointer(mut d, child)?.child
         depth += 1
-    }
-    let found: Option<u64> = .None
-    for n in 0..i.buttons.len() {
-        if i.buttons[n] == button { found = .Some(n) }
-    }
-    if !pressed {
-        let .Some(n) = found else { return }
-        x11.fake_input(mut d, i.xtest, BUTTON_RELEASE, button, 0, 0)?
-        let _ = i.buttons.remove(n) ?? button
-        return
     }
     if found.is_none() {
         if (pointer.mask & (1u16 << (7u16 + button.to_u16()))) != 0 {

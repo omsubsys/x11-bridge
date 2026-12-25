@@ -21,6 +21,9 @@ pub struct Capture {
     priv composite: u8
     priv damage_major: u8
     priv damage: u32
+    /// Named and freed around every frame. One ID for the whole stream: fresh
+    /// ones would wrap onto the Damage object after about two million frames.
+    priv pixmap: u32
     pub damage_event: u8
     priv damage_error: u8
 }
@@ -126,6 +129,7 @@ pub fn start_capture(mut d: Display, window: u32) -> Capture needs { std.os.Libc
         composite: composite.major
         damage_major: damage.major
         damage: id
+        pixmap: d.generate_id()
         damage_event: damage.first_event
         damage_error: damage.first_error
     }
@@ -150,7 +154,8 @@ pub fn shoot(mut d: Display, c: Capture) -> Shot needs { std.os.Libc } fails { U
     if attrs.map_state != MAP_STATE_VIEWABLE {
         return .Hidden
     }
-    let .Some(geometry) = get_geometry(mut d, c.window)? else { return gone_or_fail(d)? }
+    // A window destroyed since the attributes reply is BadDrawable here.
+    let .Some(geometry) = get_geometry(mut d, c.window)? else { return race_or_fail(d.last_error)? }
     let area = geometry.width.to_u64() * geometry.height.to_u64()
     if area == 0 || geometry.width > MAX_DIMENSION || geometry.height > MAX_DIMENSION ||
         area > (protocol.MAX_PAYLOAD - 8).to_u64() / 4 {
@@ -162,7 +167,7 @@ pub fn shoot(mut d: Display, c: Capture) -> Shot needs { std.os.Libc } fails { U
         fail Unavailable {}
     }
     // Name anew each capture: resize and remap replace the backing storage.
-    let pixmap = d.generate_id()
+    let pixmap = c.pixmap
     let code = checked(mut d, request(c.composite, 6, [c.window, pixmap]))?
     if code != 0 {
         return race_or_fail(code)?

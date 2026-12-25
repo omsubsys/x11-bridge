@@ -22,6 +22,11 @@ const EAGAIN: i32 = 11
 /// The only window identity this transport ever offers.
 const WINDOW: u64 = 1
 
+/// Why a stream ended with a failure, for the diagnostic on stderr.
+pub struct Stopped {
+    pub reason: str
+}
+
 /// Replacement characters can expand invalid UTF-8 beyond the wire limit.
 pub fn bounded_title(move title: str) -> str {
     if title.len() <= protocol.MAX_TEXT {
@@ -54,6 +59,9 @@ priv struct Session {
     out: std.bytes.Bytes
     /// The newest X11 copy not yet queued. Older ones are superseded.
     copied: Option<str>
+    /// Bytes of `out` already written. Consuming after each partial write
+    /// would move the rest of a large frame every time.
+    sent: u64
 }
 
 priv fn Session.send(mut s: Session, move message: protocol.Message) fails { protocol.Error } {
@@ -154,29 +162,32 @@ priv fn restore(fd: i32, flags: i32) needs { std.os.Libc } {
 }
 
 /// Write as much pending output as the consumer will take without blocking.
-priv fn flush(mut out: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
-    while out.len() > 0 {
-        let end = std.num.min(out.len(), 1048576)
-        let written = std.os.Libc.write(STDOUT, out.view_range(0, end)) catch {
+priv fn Session.flush(mut s: Session) needs { std.os.Libc } fails { std.os.Errno } {
+    while s.sent < s.out.len() {
+        let end = std.num.min(s.out.len(), s.sent + 1048576)
+        let written = std.os.Libc.write(STDOUT, s.out.view_range(s.sent, end)) catch {
             std.os.Errno { code } => {
                 if code == EINTR { continue }
                 if code == EAGAIN { return }
                 fail std.os.Errno { code: code }
             }
         }
-        out.consume(written.to_u64())
+        s.sent += written.to_u64()
     }
+    s.out.clear()
+    s.sent = 0
 }
 
 /// Wait until the consumer, the X server or the capture timer needs attention.
 /// Returns true when standard input should be read.
-priv fn wait(socket: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+priv fn wait(socket: i32, signals: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let fds = std.os.poll_batch(STDIN, POLLIN)
     fds.items[1] = std.os.PollFd { fd: socket, events: POLLIN, revents: 0 }
-    let count: u64 = 2
+    fds.items[2] = std.os.PollFd { fd: signals, events: POLLIN, revents: 0 }
+    let count: u64 = 3
     if pending {
-        fds.items[2] = std.os.PollFd { fd: STDOUT, events: POLLOUT, revents: 0 }
-        count = 3
+        fds.items[3] = std.os.PollFd { fd: STDOUT, events: POLLOUT, revents: 0 }
+        count = 4
     }
     let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), timeout_ms) catch {
         std.os.Errno { code } => {
@@ -185,6 +196,18 @@ priv fn wait(socket: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os
         }
     }
     fds.items[0].revents != 0
+}
+
+/// Wait only for the consumer to accept more output.
+priv fn wait_writable(signals: i32, timeout_ms: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(STDOUT, POLLOUT)
+    fds.items[1] = std.os.PollFd { fd: signals, events: POLLIN, revents: 0 }
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout_ms) catch {
+        std.os.Errno { code } => {
+            if code == EINTR { return }
+            fail std.os.Errno { code: code }
+        }
+    }
 }
 
 /// Read once from the consumer. Returns true at end of stream.
@@ -261,12 +284,12 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
 }
 
 /// Stream one window over stdin and stdout until EOF or its destruction.
-pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno } {
+pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
     if window == d.root {
-        fail .Invalid
+        fail Stopped { reason: "select a client window, not the root" }
     }
     if x11.checked(mut d, x11.select_events(window, WINDOW_EVENTS))? != 0 {
-        fail x11.Unavailable {}
+        fail Stopped { reason: "cannot watch the selected window" }
     }
     let capture = x11.start_capture(mut d, window)?
     let injector = if allow_input {
@@ -274,8 +297,6 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
     } else {
         inject.disabled(window)
     }
-    // A vanished consumer must surface as a write error, so held input is released.
-    std.sys.Process.ignore_sigpipe()
     let input_flags = set_nonblocking(STDIN)?
     defer restore(STDIN, input_flags)
     let output_flags = set_nonblocking(STDOUT)?
@@ -305,8 +326,24 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
         last_capture: 0
         out: std.bytes.Bytes.new()
         copied: .None
+        sent: 0
     }
     s.send(protocol.Message.Hello { capabilities: offered })?
+    // Termination signals become a normal return, so held input is released.
+    // Declared before the release below so that it closes after it.
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Quit]
+    let signals = std.sys.Signals.open(watched) catch {
+        std.sys.IoError { .. } => fail Stopped { reason: "cannot watch termination signals" }
+    }
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => fd.raw_fd()
+        .None => -1
+    }
+    defer {
+        let _ = std.sys.Signals.close(move signals) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore signal handling")
+        }
+    }
     let inbox = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.zeroed(65536)
     // Release whatever is still held however the stream ends.
@@ -317,13 +354,21 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
     }
     let drain_deadline: u64 = 0
     loop {
-        flush(mut s.out)?
+        let signal = std.sys.Signals.try_recv(signals) catch {
+            std.sys.IoError { .. } => fail Stopped { reason: "cannot read termination signals" }
+        }
+        if signal is .Some(_) { return }
+        s.flush() catch {
+            std.os.Errno { .. } => fail Stopped { reason: "output transport closed" }
+        }
         let now = std.sys.Clock.now()
         if s.closing {
             if s.out.len() == 0 { return }
             if drain_deadline == 0 { drain_deadline = now + DRAIN_NS }
             // Deliver terminal state when possible, but never hang on a stalled consumer.
-            if now >= drain_deadline { fail x11.Unavailable {} }
+            if now >= drain_deadline {
+                fail Stopped { reason: "output transport stalled during shutdown" }
+            }
         }
         if !s.closing && s.out.len() == 0 {
             if std.mem.take(mut s.copied) is .Some(text) {
@@ -350,16 +395,22 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
         } else {
             100
         }
-        let readable = wait(d.socket(), s.out.len() > 0, timeout)?
-        if readable && !s.closing {
+        if s.closing {
+            // Nothing else is read now, so waiting on it would spin.
+            wait_writable(signal_fd, timeout)?
+            continue
+        }
+        if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {
             let eof = fill(mut inbox, mut scratch)?
-            s.receive_all(mut inbox, eof, mut d, mut injector, mut board, window)?
+            s.receive_all(mut inbox, eof, mut d, mut injector, mut board, window) catch {
+                protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
+                    fail Stopped { reason: "invalid consumer message or unavailable capability" }
+                x11.Unavailable { .. } => fail Stopped { reason: "X11 request failed" }
+            }
             if eof { return }
         }
-        if !s.closing {
-            s.handle_events(mut d, capture, mut injector, mut board, window)?
-            injector.check_focus(mut d)?
-        }
+        s.handle_events(mut d, capture, mut injector, mut board, window)?
+        injector.check_focus(mut d)?
     }
 }
 
@@ -376,6 +427,7 @@ priv fn session() -> Session {
         last_capture: 0
         out: std.bytes.Bytes.new()
         copied: .None
+        sent: 0
     }
 }
 
