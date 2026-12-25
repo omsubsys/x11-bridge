@@ -64,10 +64,11 @@ pub fn read_catalogue(data: [u8]) -> Vec<WindowInfo> fails { Error } {
 /// In-memory consumer session combining the Rust Events and Controls halves.
 /// Wire behavior matches client.rs: one selected window (identity 1), shared
 /// liveness, pause/visibility state and negotiated capabilities. EOF or any
-/// protocol error invalidates the session.
+/// protocol error invalidates the session. `connect` takes a complete stream;
+/// `connect_live` takes one that grows through `feed` until `finish`.
 pub struct Session {
-    priv input: Vec<u8>
-    priv at: u64
+    priv input: std.bytes.Bytes
+    priv eof: bool
     priv output: std.bytes.Bytes
     priv generation: u64
     priv capabilities: u32
@@ -80,6 +81,15 @@ pub struct Session {
 /// Negotiate optional controls while retaining compatibility with older agents.
 /// `required` must contain CAP_CAPTURE; unsupported requests fail.
 pub fn Session.connect(move input: Vec<u8>, required: u32, optional: u32) -> Session fails { Error } {
+    let s = Session.connect_live(move input, required, optional)?
+    s.finish()
+    s
+}
+
+/// Connect on a stream that is still open. `input` must hold the whole Hello
+/// packet (`scan(input, false, 4)` reports when it does); any later bytes are
+/// kept.
+pub fn Session.connect_live(move input: Vec<u8>, required: u32, optional: u32) -> Session fails { Error } {
     let known = CAP_CAPTURE | CAP_INPUT | CAP_RESIZE | CAP_CLIPBOARD
     if required & CAP_CAPTURE == 0 || (required | optional) & known != (required | optional) {
         fail .Invalid
@@ -95,9 +105,11 @@ pub fn Session.connect(move input: Vec<u8>, required: u32, optional: u32) -> Ses
     let output = std.bytes.Bytes.new()
     let reply = Message.Hello { capabilities: capabilities }
     reply.packet(hello.generation, 0)?.write(mut output)?
+    let pending = std.bytes.Bytes.new()
+    pending.push_bytes(input.view_of()[consumed..])
     Session {
-        input: input
-        at: consumed
+        input: pending
+        eof: false
         output: output
         generation: hello.generation
         capabilities: capabilities
@@ -106,6 +118,19 @@ pub fn Session.connect(move input: Vec<u8>, required: u32, optional: u32) -> Ses
         visible: false
         size: .None
     }
+}
+
+/// Append bytes read from the agent. Fails once the stream has ended or the
+/// session is invalid.
+pub fn Session.feed(mut s: Session, data: [u8]) fails { Error } {
+    if !s.alive || s.eof { fail .Closed }
+    s.input.push_bytes(data)
+}
+
+/// Mark the end of the agent's stream. `next_event` still delivers buffered
+/// packets, then ends cleanly, or fails if the last packet is truncated.
+pub fn Session.finish(mut s: Session) {
+    s.eof = true
 }
 
 pub fn Session.info(s: Session) -> SessionInfo {
@@ -117,7 +142,8 @@ pub fn Session.output_view(s: Session) -> [u8] {
 }
 
 /// Read the next validated event. Frames received while locally paused are
-/// discarded. None means EOF, Destroy already delivered, or explicit close.
+/// discarded. None means EOF, Destroy already delivered, or explicit close;
+/// before `finish` it can also mean that more bytes are needed.
 pub fn Session.next_event(mut s: Session) -> Option<Event> fails { Error } {
     if !s.alive { return .None }
     // receive only fails with Invalid; any failure invalidates the session.
@@ -131,11 +157,12 @@ pub fn Session.next_event(mut s: Session) -> Option<Event> fails { Error } {
 
 priv fn receive(mut s: Session) -> Option<Event> fails { Error } {
     loop {
-        let .Ready { packet, consumed } = scan(s.input.view_of()[s.at..], true, MAX_PAYLOAD)? else {
-            s.alive = false
+        let .Ready { packet, consumed } = scan(s.input.view_of(), s.eof, MAX_PAYLOAD)? else {
+            // Without EOF the session stays open for the rest of the packet.
+            if s.eof { s.alive = false }
             return .None
         }
-        s.at += consumed
+        s.input.consume(consumed)
         if packet.generation != s.generation || packet.window != 1 {
             fail .Invalid
         }
