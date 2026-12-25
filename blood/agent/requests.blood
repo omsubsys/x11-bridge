@@ -1,0 +1,148 @@
+namespace x11
+
+// Core and XTEST requests used to inject input into the selected window.
+
+@derive(Copy)
+pub struct Pointer {
+    pub same_screen: bool
+    pub child: u32
+    pub root_x: i16
+    pub root_y: i16
+    pub win_x: i16
+    pub win_y: i16
+    pub mask: u16
+}
+
+@derive(Copy)
+pub struct Location {
+    pub same_screen: bool
+    pub x: i16
+    pub y: i16
+}
+
+pub struct Keymap {
+    pub per: u64
+    pub symbols: Vec<u32>
+}
+
+/// Negotiate XTEST and return its major opcode.
+pub fn start_xtest(mut d: Display) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let xtest = query_extension(mut d, "XTEST")?
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(xtest.major)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_byte(2)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    let .Some(_) = call(mut d, packet)? else { fail Unavailable {} }
+    xtest.major
+}
+
+/// XTEST FakeInput. `kind` is a core event code; motion uses absolute root coordinates.
+pub fn fake_input(mut d: Display, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) needs { std.os.Libc } fails { Unavailable } {
+    let packet = std.bytes.Bytes.zeroed(36)
+    packet.set(0, xtest)
+    packet.set(1, 2)
+    packet.put_u16_le(2, 9)
+    packet.set(4, kind)
+    packet.set(5, detail)
+    packet.put_u32_le(12, d.root)
+    packet.put_u16_le(24, x.to_u16())
+    packet.put_u16_le(26, y.to_u16())
+    if checked(mut d, packet)? != 0 {
+        fail Unavailable {}
+    }
+}
+
+pub fn grab_server(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, request(36, 0, []))? != 0 {
+        fail Unavailable {}
+    }
+}
+
+pub fn ungrab_server(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, request(37, 0, []))? != 0 {
+        fail Unavailable {}
+    }
+}
+
+pub fn query_pointer(mut d: Display, window: u32) -> Pointer needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(38, 0, [window]))? else { fail Unavailable {} }
+    let view = reply.view_of()
+    if view.len() < 32 {
+        fail Unavailable {}
+    }
+    Pointer {
+        same_screen: view[1] != 0
+        child: std.bytes.load_u32_le(view, 12)
+        root_x: std.bytes.load_u16_le(view, 16).to_i16()
+        root_y: std.bytes.load_u16_le(view, 18).to_i16()
+        win_x: std.bytes.load_u16_le(view, 20).to_i16()
+        win_y: std.bytes.load_u16_le(view, 22).to_i16()
+        mask: std.bytes.load_u16_le(view, 24)
+    }
+}
+
+/// Translate window coordinates into root coordinates.
+pub fn translate_to_root(mut d: Display, window: u32, x: i16, y: i16) -> Location needs { std.os.Libc } fails { Unavailable } {
+    let packet = std.bytes.Bytes.with_capacity(16)
+    packet.push_byte(40)
+    packet.push_byte(0)
+    packet.push_u16_le(4)
+    packet.push_u32_le(window)
+    packet.push_u32_le(d.root)
+    packet.push_u16_le(x.to_u16())
+    packet.push_u16_le(y.to_u16())
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    let view = reply.view_of()
+    if view.len() < 32 {
+        fail Unavailable {}
+    }
+    Location {
+        same_screen: view[1] != 0
+        x: std.bytes.load_u16_le(view, 12).to_i16()
+        y: std.bytes.load_u16_le(view, 14).to_i16()
+    }
+}
+
+/// The keycode is down anywhere on the server, whoever pressed it.
+pub fn key_is_down(mut d: Display, keycode: u8) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(44, 0, []))? else { fail Unavailable {} }
+    if reply.len() < 40 {
+        fail Unavailable {}
+    }
+    (reply.byte(8 + (keycode / 8).to_u64()) & (1u8 << (keycode % 8))) != 0
+}
+
+pub fn keyboard_mapping(mut d: Display) -> Keymap needs { std.os.Libc } fails { Unavailable } {
+    if d.max_keycode < d.min_keycode || d.max_keycode - d.min_keycode == 255 {
+        fail Unavailable {}
+    }
+    let count = d.max_keycode - d.min_keycode + 1
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(101)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_byte(d.min_keycode)
+    packet.push_byte(count)
+    packet.push_u16_le(0)
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    let per = reply.byte(1).to_u64()
+    let total = (reply.len() - 32) / 4
+    let symbols = Vec.with_capacity<u32>(total)
+    for i in 0..total {
+        symbols.push(std.bytes.load_u32_le(reply.view_of(), 32 + i * 4))
+    }
+    Keymap { per: per, symbols: symbols }
+}
+
+/// ConfigureWindow with a new width and height.
+pub fn resize_window(mut d: Display, window: u32, width: u32, height: u32) needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, request(12, 0, [window, 0xc, width, height]))? != 0 {
+        fail Unavailable {}
+    }
+}

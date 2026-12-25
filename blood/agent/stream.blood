@@ -1,5 +1,6 @@
 namespace stream
 
+const EVENT_FOCUS_OUT: u8 = 10
 const EVENT_DESTROY: u8 = 17
 const EVENT_UNMAP: u8 = 18
 const EVENT_MAP: u8 = 19
@@ -30,8 +31,19 @@ pub fn bounded_title(move title: str) -> str {
     title[..at].clone()
 }
 
+/// What an accepted consumer packet asks the X server to do.
+@derive(Copy, Eq)
+priv enum Command {
+    Nothing
+    Release
+    Resize { width: u32, height: u32 }
+    Inject(protocol.Input)
+}
+
 priv struct Session {
     generation: u64
+    offered: u32
+    accepted: u32
     negotiated: bool
     paused: bool
     dirty: bool
@@ -52,39 +64,65 @@ priv fn Session.destroy(mut s: Session) fails { protocol.Error } {
 }
 
 /// Apply one consumer packet. Anything unexpected ends the transport.
-priv fn Session.receive(mut s: Session, packet: protocol.Packet) fails { protocol.Error } {
+priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fails { protocol.Error } {
     if packet.generation != s.generation {
         fail .Invalid
     }
     let message = protocol.Message.decode(packet)?
     if !s.negotiated {
         let .Hello { capabilities } = message else { fail .Invalid }
-        if packet.window != 0 || capabilities != protocol.CAP_CAPTURE {
+        if packet.window != 0 || (capabilities & protocol.CAP_CAPTURE) == 0 ||
+            (capabilities | s.offered) != s.offered {
             fail .Invalid
         }
+        s.accepted = capabilities
         s.negotiated = true
-        return
+        return .Nothing
     }
     if packet.window != WINDOW {
         fail .Invalid
     }
     match message {
-        .Pause => s.paused = true
+        .Pause => {
+            s.paused = true
+            .Release
+        }
         .Resume => {
             s.paused = false
             s.dirty = true
+            .Nothing
+        }
+        .Resize { width, height } => {
+            if (s.accepted & protocol.CAP_RESIZE) == 0 || s.paused { fail .Invalid }
+            .Resize { width: width, height: height }
+        }
+        .Input(input) => {
+            if (s.accepted & protocol.CAP_INPUT) == 0 || (s.paused && !(input is .ReleaseAll)) {
+                fail .Invalid
+            }
+            .Inject(input)
         }
         _ => fail .Invalid
     }
 }
 
-/// Consume every complete packet in `input`.
-priv fn Session.receive_all(mut s: Session, mut input: std.bytes.Bytes, eof: bool) fails { protocol.Error } {
+priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+    match command {
+        .Nothing => ()
+        .Release => injector.release(mut d)?
+        .Resize { width, height } => x11.resize_window(mut d, window, width, height)?
+        // Only negotiated when the injector was started with input allowed.
+        .Inject(input) => injector.apply(mut d, input)?
+    }
+}
+
+/// Consume every complete packet in `inbox`.
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     loop {
-        match protocol.scan(input.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
+        match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
             .Ready { packet, consumed } => {
-                input.consume(consumed)
-                s.receive(packet)?
+                inbox.consume(consumed)
+                perform(s.receive(packet)?, mut d, mut injector, window)?
             }
             .Empty => return
             .Incomplete => return
@@ -140,7 +178,7 @@ priv fn wait(socket: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os
 }
 
 /// Read once from the consumer. Returns true at end of stream.
-priv fn fill(mut input: std.bytes.Bytes, mut scratch: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+priv fn fill(mut inbox: std.bytes.Bytes, mut scratch: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let room = scratch.slice_mut(0, 65536)
     let count = std.os.Libc.read(STDIN, mut room) catch {
         std.os.Errno { code } => {
@@ -151,25 +189,30 @@ priv fn fill(mut input: std.bytes.Bytes, mut scratch: std.bytes.Bytes) -> bool n
     if count == 0i64 {
         return true
     }
-    input.push_bytes(scratch.view_range(0, count.to_u64()))
+    inbox.push_bytes(scratch.view_range(0, count.to_u64()))
     false
 }
 
-priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.Capture, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     let _ = x11.poll_events(mut d)?
     for event in x11.take_events(mut d) {
         let view = event.view_of()
         let kind = x11.event_kind(view)
         if kind == capture.damage_event {
             if !x11.acknowledge_damage(mut d, capture)? {
+                injector.release(mut d)?
                 s.destroy()?
                 return
             }
             s.dirty = true
         } else if kind == EVENT_DESTROY && view.load_u32_le(8) == window {
+            injector.release(mut d)?
             s.destroy()?
             return
+        } else if kind == EVENT_FOCUS_OUT {
+            injector.release(mut d)?
         } else if kind == EVENT_UNMAP {
+            injector.release(mut d)?
             if s.negotiated { s.send(protocol.Message.Pause)? }
             s.dirty = true
         } else if kind == EVENT_MAP || kind == EVENT_CONFIGURE || kind == EVENT_PROPERTY {
@@ -178,7 +221,7 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
     }
 }
 
-priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     match x11.shoot(mut d, capture)? {
         .Frame { width, height, rgba } => {
             let .Some(title) = x11.window_title(mut d, window)? else {
@@ -191,7 +234,10 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
             s.failures = 0
         }
         .Hidden => ()
-        .Gone => s.destroy()?
+        .Gone => {
+            injector.release(mut d)?
+            s.destroy()?
+        }
         .Raced => {
             s.failures += 1
             if s.failures >= 3 { fail x11.Unavailable {} }
@@ -200,7 +246,7 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
 }
 
 /// Stream one window over stdin and stdout until EOF or its destruction.
-pub fn run(mut d: x11.Display, window: u32, generation: u64) needs { std.os.Libc, std.sys.Clock } fails { x11.Unavailable, protocol.Error, std.os.Errno } {
+pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno } {
     if window == d.root {
         fail .Invalid
     }
@@ -208,13 +254,27 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64) needs { std.os.Libc
         fail x11.Unavailable {}
     }
     let capture = x11.start_capture(mut d, window)?
+    let injector = if allow_input {
+        inject.start(mut d, window)?
+    } else {
+        inject.disabled(window)
+    }
+    // A vanished consumer must surface as a write error, so held input is released.
+    std.sys.Process.ignore_sigpipe()
     let input_flags = set_nonblocking(STDIN)?
     defer restore(STDIN, input_flags)
     let output_flags = set_nonblocking(STDOUT)?
     defer restore(STDOUT, output_flags)
 
+    let offered = if allow_input {
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+    } else {
+        protocol.CAP_CAPTURE
+    }
     let s = Session {
         generation: generation
+        offered: offered
+        accepted: 0
         negotiated: false
         paused: false
         dirty: true
@@ -223,9 +283,15 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64) needs { std.os.Libc
         last_capture: 0
         out: std.bytes.Bytes.new()
     }
-    s.send(protocol.Message.Hello { capabilities: protocol.CAP_CAPTURE })?
-    let input = std.bytes.Bytes.new()
+    s.send(protocol.Message.Hello { capabilities: offered })?
+    let inbox = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.zeroed(65536)
+    // Release whatever is still held however the stream ends.
+    defer {
+        let _ = injector.release(mut d) catch {
+            x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not release held input")
+        }
+    }
     let drain_deadline: u64 = 0
     loop {
         flush(mut s.out)?
@@ -242,24 +308,28 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64) needs { std.os.Libc
         if wanted && now >= s.last_capture + FRAME_NS {
             // Anchor to the start so a slow capture never causes catch-up frames.
             s.last_capture = now
-            s.capture(mut d, capture, window)?
+            s.capture(mut d, capture, mut injector, window)?
             continue
         }
         let timeout: i32 = if d.has_events() {
             0
         } else if wanted {
             ((s.last_capture + FRAME_NS - now) / 1000000 + 1).to_i32()
+        } else if injector.holding() {
+            // Notice focus loss quickly while something is held.
+            10
         } else {
             100
         }
         let readable = wait(d.socket(), s.out.len() > 0, timeout)?
         if readable && !s.closing {
-            let eof = fill(mut input, mut scratch)?
-            s.receive_all(mut input, eof)?
+            let eof = fill(mut inbox, mut scratch)?
+            s.receive_all(mut inbox, eof, mut d, mut injector, window)?
             if eof { return }
         }
         if !s.closing {
-            s.handle_events(mut d, capture, window)?
+            s.handle_events(mut d, capture, mut injector, window)?
+            injector.check_focus(mut d)?
         }
     }
 }
@@ -267,6 +337,8 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64) needs { std.os.Libc
 priv fn session() -> Session {
     Session {
         generation: 7
+        offered: protocol.CAP_CAPTURE
+        accepted: 0
         negotiated: false
         paused: false
         dirty: false
@@ -280,7 +352,7 @@ priv fn session() -> Session {
 priv fn accepts(mut s: Session, move message: protocol.Message, generation: u64, window: u64) -> bool {
     try {
         let packet = message.packet(generation, window)?
-        s.receive(packet)?
+        let _ = s.receive(packet)?
     } catch {
         protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => return false
     }
@@ -307,6 +379,20 @@ test "pause and resume need window identity one" {
     assert !s.paused && s.dirty
     assert !accepts(mut s, protocol.Message.Input(.ReleaseAll), 7, 1)
     assert !accepts(mut s, protocol.Message.Resize { width: 1, height: 1 }, 7, 1)
+}
+
+test "input and resize need their negotiated capabilities" {
+    let all = protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+    let release = protocol.Message.Input(.ReleaseAll)
+    let s = session()
+    s.offered = all
+    assert accepts(mut s, protocol.Message.Hello { capabilities: all }, 7, 0)
+    assert accepts(mut s, protocol.Message.Resize { width: 10, height: 10 }, 7, 1)
+    assert accepts(mut s, protocol.Message.Input(.Motion { x: 1, y: 1 }), 7, 1)
+    assert accepts(mut s, protocol.Message.Pause, 7, 1)
+    assert accepts(mut s, release, 7, 1)
+    assert !accepts(mut s, protocol.Message.Input(.Motion { x: 1, y: 1 }), 7, 1)
+    assert !accepts(mut s, protocol.Message.Resize { width: 10, height: 10 }, 7, 1)
 }
 
 test "titles stay within the wire limit on char boundaries" {

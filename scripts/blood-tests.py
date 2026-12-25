@@ -73,7 +73,8 @@ def wait_for_windows(env, count, timeout=30):
     raise AssertionError("fixture windows did not appear")
 
 
-HELLO, WINDOW, DESTROY, FRAME, PAUSE, RESUME = 1, 2, 3, 4, 6, 7
+HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
+VIEW, CONTROL = 1, 1 | 2 | 4
 
 
 def packet(kind, generation, window, payload=b""):
@@ -83,14 +84,16 @@ def packet(kind, generation, window, payload=b""):
 class Stream:
     """A consumer driving the agent's selected-window transport."""
 
-    def __init__(self, env, xid):
+    def __init__(self, env, xid, allow_input=False):
         self.process = subprocess.Popen(
-            [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)],
+            [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)]
+            + (["--allow-input"] if allow_input else []),
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.pending = b""
         kind, self.generation, window, payload = self.read()
-        assert (kind, window, payload) == (HELLO, 0, struct.pack("<I", 1)), "bad stream handshake"
+        offered = struct.pack("<I", CONTROL if allow_input else VIEW)
+        assert (kind, window, payload) == (HELLO, 0, offered), "bad stream handshake"
 
     def send(self, kind, window=1, payload=b"", generation=None):
         data = packet(kind, self.generation if generation is None else generation, window, payload)
@@ -197,6 +200,120 @@ def check_streaming(env, spawn):
         print("destroy ends the subscription")
 
 
+def motion(x, y):
+    return struct.pack("<BII", 0, x, y)
+
+
+def button(number, pressed):
+    return struct.pack("<BBB", 1, number, pressed)
+
+
+def key(keysym, pressed):
+    return struct.pack("<BBI", 2, pressed, keysym)
+
+
+def check_input(env, spawn, work):
+    """Inject into one focused window and release held input on every exit."""
+    events = os.path.join(work, "xev.log")
+    with open(events, "wb") as output:
+        children = subprocess.Popen(
+            ["stdbuf", "-oL", "xev", "-name", "blood-input", "-geometry", "200x150+50+50"],
+            env=env, stdout=output, stderr=subprocess.STDOUT,
+        )
+    try:
+        xid = next(w[0] for w in wait_for_windows(env, 3) if w[3] == "blood-input")
+
+        def xdotool(*args):
+            subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+        def log():
+            return Path(events).read_text(errors="replace")
+
+        def wait_log(predicate, what):
+            deadline = time.monotonic() + 10
+            while not predicate(log()):
+                assert time.monotonic() < deadline, f"{what}\n{log()[-2000:]}"
+                time.sleep(0.05)
+
+        def records(kind):
+            return [r for r in log().split("\n\n") if r.lstrip().startswith(kind + " event")]
+
+        def saw(kind, text):
+            return lambda _: any(text in r for r in records(kind))
+
+        def connect():
+            xdotool("windowactivate", "--sync", str(xid))
+            xdotool("windowfocus", "--sync", str(xid))
+            stream = Stream(env, xid, allow_input=True)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            return stream
+
+        stream = connect()
+        stream.send(INPUT, payload=motion(30, 40))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        stream.send(INPUT, payload=key(0x61, 1))
+        stream.send(INPUT, payload=key(0x61, 0))
+        wait_log(saw("ButtonRelease", "(30,40)"), "click did not arrive at (30,40)")
+        wait_log(saw("KeyRelease", "keysym 0x61, a"), "key did not arrive")
+        print("click and key reach the focused window")
+
+        stream.send(RESIZE, payload=struct.pack("<II", 220, 160))
+        stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (220, 160))
+        print("resize request applies")
+
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        wait_log(saw("KeyPress", "Shift_L"), "shift was not pressed")
+        assert not records("KeyRelease") or not any("Shift_L" in r for r in records("KeyRelease"))
+        assert stream.close() == 0
+        wait_log(saw("KeyRelease", "Shift_L"), "EOF did not release the held key")
+        print("EOF releases held input")
+
+        stream = connect()
+        stream.send(INPUT, payload=key(0xffe3, 1))
+        wait_log(saw("KeyPress", "Control_L"), "control was not pressed")
+        stream.send(PAUSE)
+        wait_log(saw("KeyRelease", "Control_L"), "pause did not release the held key")
+        stream.send(RESUME)
+
+        other = next(w[0] for w in wait_for_windows(env, 3) if w[3] != "blood-input")
+        stream.send(INPUT, payload=key(0x62, 1))
+        wait_log(saw("KeyPress", "keysym 0x62, b"), "b was not pressed")
+        xdotool("windowactivate", "--sync", str(other))
+        wait_log(saw("KeyRelease", "keysym 0x62, b"), "focus loss did not release the held key")
+        stream.send(INPUT, payload=key(0x63, 1))
+        time.sleep(0.5)
+        assert "keysym 0x63, c" not in log(), "key sent without focus"
+        assert stream.process.poll() is None, "lost focus must not end the transport"
+        stream.close()
+        print("pause and focus loss release held input")
+
+        for bad in (motion(500, 500), button(6, 1), key(0x1234567, 1)):
+            stream = connect()
+            stream.send(INPUT, payload=bad)
+            assert stream.process.wait(timeout=10) != 0, f"accepted {bad!r}"
+            stream.close()
+
+        stream = connect()
+        stream.send(INPUT, payload=motion(10, 10))
+        cover = spawn(["xlogo", "-title", "blood-cover", "-geometry", "600x500+0+0"])
+        wait_for_windows(env, 4)
+        xdotool("search", "--sync", "--name", "blood-cover", "windowraise")
+        xdotool("windowfocus", "--sync", str(xid))
+        presses = len(records("ButtonPress"))
+        stream.send(INPUT, payload=button(1, 1))
+        assert stream.process.wait(timeout=10) != 0, "clicked through a covering window"
+        assert len(records("ButtonPress")) == presses
+        stream.close()
+        cover.terminate()
+        cover.wait(timeout=5)
+        print("invalid and obscured input is rejected")
+    finally:
+        children.terminate()
+        children.wait(timeout=5)
+
+
 def check_stream_errors(env, spawn):
     spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
     xid = next(w[0] for w in wait_for_windows(env, 3) if w[3] == "blood-errors")
@@ -280,8 +397,9 @@ def main():
 
         check_streaming(env, spawn)
         check_stream_errors(env, spawn)
+        check_input(env, spawn, work)
 
-        for args in (["--allow-input"], ["--window", "1", "--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
+        for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)
 
         # The X server cookie is required, even for a local fixture process.

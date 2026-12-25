@@ -1,0 +1,193 @@
+namespace inject
+
+const KEY_PRESS: u8 = 2
+const KEY_RELEASE: u8 = 3
+const BUTTON_PRESS: u8 = 4
+const BUTTON_RELEASE: u8 = 5
+const MOTION: u8 = 6
+const MAP_STATE_VIEWABLE: u8 = 2
+// Window managers reparent at most a few levels deep.
+const MAX_DEPTH: u64 = 64
+
+@derive(Copy)
+priv struct Held {
+    keysym: u32
+    keycode: u8
+}
+
+/// Keys and buttons pressed by this transport. Only these are ever released.
+pub struct Injector {
+    priv window: u32
+    priv xtest: u8
+    priv keys: Vec<Held>
+    priv buttons: Vec<u8>
+}
+
+/// An injector for view-only streams. It never holds anything.
+pub fn disabled(window: u32) -> Injector {
+    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>() }
+}
+
+pub fn start(mut d: x11.Display, window: u32) -> Injector needs { std.os.Libc } fails { x11.Unavailable } {
+    let xtest = x11.start_xtest(mut d)?
+    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>() }
+}
+
+pub fn Injector.holding(i: Injector) -> bool {
+    i.keys.len() > 0 || i.buttons.len() > 0
+}
+
+pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    for held in i.keys.view_of() {
+        x11.fake_input(mut d, i.xtest, KEY_RELEASE, held.keycode, 0, 0)?
+    }
+    for button in i.buttons.view_of() {
+        x11.fake_input(mut d, i.xtest, BUTTON_RELEASE, button, 0, 0)?
+    }
+    i.keys.clear()
+    i.buttons.clear()
+}
+
+/// Release held input once the window no longer has keyboard focus.
+pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    if i.holding() && x11.get_input_focus(mut d)? != i.window {
+        i.release(mut d)?
+    }
+}
+
+/// Validate and inject under one server grab, so no other X client can change
+/// focus or stacking in between. Closing the connection drops the grab.
+pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
+    if input is .ReleaseAll {
+        i.release(mut d)?
+        return
+    }
+    x11.grab_server(mut d)?
+    let applied = try { i.apply_grabbed(mut d, input)? }
+    x11.ungrab_server(mut d)?
+    applied?
+}
+
+priv fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
+    if x11.get_input_focus(mut d)? != i.window {
+        i.release(mut d)?
+        return
+    }
+    let attrs = x11.get_window_attributes(mut d, i.window)?
+    let geometry = x11.get_geometry(mut d, i.window)?
+    let .Some(attrs) = attrs else { fail x11.Unavailable {} }
+    let .Some(geometry) = geometry else { fail x11.Unavailable {} }
+    if attrs.map_state != MAP_STATE_VIEWABLE {
+        i.release(mut d)?
+        fail x11.Unavailable {}
+    }
+    match input {
+        .Motion { x, y } => i.motion(mut d, geometry, x, y)?
+        .Key { keysym, pressed } => i.key(mut d, keysym, pressed)?
+        .Button { button, pressed } => i.button(mut d, geometry, button, pressed)?
+        .ReleaseAll => ()
+    }
+}
+
+priv fn Injector.motion(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, x: u32, y: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+    if x >= geometry.width.to_u32() || y >= geometry.height.to_u32() || x > 32767 || y > 32767 {
+        fail x11.Unavailable {}
+    }
+    let at = x11.translate_to_root(mut d, i.window, x.to_i16(), y.to_i16())?
+    if !at.same_screen {
+        fail x11.Unavailable {}
+    }
+    x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
+}
+
+/// The keycode that produces `keysym` without modifiers.
+priv fn level_zero(map: x11.Keymap, min_keycode: u8, keysym: u32) -> Option<u8> {
+    if map.per == 0 || keysym == 0 {
+        return .None
+    }
+    let at: u64 = 0
+    while at < map.symbols.len() {
+        if map.symbols[at] == keysym {
+            let code = min_keycode.to_u64() + at / map.per
+            if code > 255 { return .None }
+            return .Some(code.to_u8())
+        }
+        at += map.per
+    }
+    .None
+}
+
+priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: bool) needs { std.os.Libc } fails { x11.Unavailable } {
+    let found: Option<u64> = .None
+    for n in 0..i.keys.len() {
+        if i.keys[n].keysym == keysym { found = .Some(n) }
+    }
+    if found is .Some(n) {
+        let keycode = i.keys[n].keycode
+        x11.fake_input(mut d, i.xtest, if pressed { KEY_PRESS } else { KEY_RELEASE }, keycode, 0, 0)?
+        if !pressed {
+            let _ = i.keys.remove(n) ?? Held { keysym: keysym, keycode: keycode }
+        }
+        return
+    }
+    if !pressed {
+        return
+    }
+    let map = x11.keyboard_mapping(mut d)?
+    let .Some(keycode) = level_zero(map, d.min_keycode, keysym) else { fail x11.Unavailable {} }
+    // Physical input is rejected rather than adopted.
+    if x11.key_is_down(mut d, keycode)? {
+        fail x11.Unavailable {}
+    }
+    i.keys.push(Held { keysym: keysym, keycode: keycode })
+    x11.fake_input(mut d, i.xtest, KEY_PRESS, keycode, 0, 0)?
+}
+
+priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, button: u8, pressed: bool) needs { std.os.Libc } fails { x11.Unavailable } {
+    if button < 1 || button > 5 {
+        fail x11.Unavailable {}
+    }
+    // XTEST buttons follow the pointer, not keyboard focus. Require the pointer
+    // to be directly over the selected client or one of its children.
+    let pointer = x11.query_pointer(mut d, i.window)?
+    if !pointer.same_screen || pointer.win_x < 0 || pointer.win_y < 0 ||
+        pointer.win_x.to_i32() >= geometry.width.to_i32() || pointer.win_y.to_i32() >= geometry.height.to_i32() {
+        fail x11.Unavailable {}
+    }
+    let child = x11.query_pointer(mut d, d.root)?.child
+    let depth: u64 = 0
+    while child != i.window {
+        if child == 0 || depth >= MAX_DEPTH {
+            // Another window covers the pointer.
+            fail x11.Unavailable {}
+        }
+        child = x11.query_pointer(mut d, child)?.child
+        depth += 1
+    }
+    let found: Option<u64> = .None
+    for n in 0..i.buttons.len() {
+        if i.buttons[n] == button { found = .Some(n) }
+    }
+    if !pressed {
+        let .Some(n) = found else { return }
+        x11.fake_input(mut d, i.xtest, BUTTON_RELEASE, button, 0, 0)?
+        let _ = i.buttons.remove(n) ?? button
+        return
+    }
+    if found.is_none() {
+        if (pointer.mask & (1u16 << (7u16 + button.to_u16()))) != 0 {
+            fail x11.Unavailable {}
+        }
+        i.buttons.push(button)
+    }
+    x11.fake_input(mut d, i.xtest, BUTTON_PRESS, button, 0, 0)?
+}
+
+test "keysyms resolve at level zero only" {
+    let map = x11.Keymap { per: 2, symbols: [0x61u32, 0x41, 0x62, 0x42] }
+    assert level_zero(map, 8, 0x61) == .Some(8)
+    assert level_zero(map, 8, 0x62) == .Some(9)
+    assert level_zero(map, 8, 0x41).is_none()
+    assert level_zero(map, 8, 0).is_none()
+    assert level_zero(x11.Keymap { per: 0, symbols: [] }, 8, 0x61).is_none()
+}

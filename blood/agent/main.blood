@@ -17,7 +17,7 @@ priv fn parse_window(text: str) -> Option<u32> {
     .Some(value.to_u32())
 }
 
-priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno } {
+priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock, std.sys.Process } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     let display: Option<str> = .None
     let window: Option<u32> = .None
@@ -66,11 +66,7 @@ priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock } fails { 
         generation = 1
     }
     if window is .Some(target) {
-        if allow_input {
-            std.sys.Stdio.eprintln("x11-bridge-agent: input is not implemented yet")
-            return 1
-        }
-        stream.run(mut d, target, generation)?
+        stream.run(mut d, target, generation, allow_input)?
         return 0
     }
     let windows = x11.catalogue(mut d)?
