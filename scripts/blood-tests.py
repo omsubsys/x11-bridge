@@ -1,15 +1,32 @@
 """Check the Blood agent on authenticated Xvfb."""
 import os
+import re
 import select
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 BLOOD_AGENT = "/usr/local/bin/x11-bridge-agent"
 DISPLAY = ":99"
+
+# Withdraw or map another client's window; no installed X tool can do both.
+REMAP = """
+import ctypes, sys
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+display = ctypes.c_void_p(x11.XOpenDisplay(None))
+assert display.value, "cannot open display"
+window = ctypes.c_ulong(int(sys.argv[2]))
+if sys.argv[1] == "withdraw":
+    x11.XWithdrawWindow(display, window, x11.XDefaultScreen(display))
+else:
+    x11.XMapWindow(display, window)
+x11.XCloseDisplay(display)
+"""
 
 
 def parse_packets(data):
@@ -71,6 +88,58 @@ def wait_for_windows(env, count, timeout=30):
             pass
         time.sleep(0.2)
     raise AssertionError("fixture windows did not appear")
+
+
+def client_list(env):
+    output = subprocess.check_output(
+        ["xprop", "-root", "_NET_CLIENT_LIST"], env=env, text=True, timeout=5
+    )
+    return [int(xid, 16) for xid in re.findall(r"0x[0-9a-fA-F]+", output)]
+
+
+def wait_for_clients(env, count, timeout=15):
+    deadline = time.monotonic() + timeout
+    while len(ids := client_list(env)) != count:
+        assert time.monotonic() < deadline, f"expected {count} clients, got {ids}"
+        time.sleep(0.1)
+    return ids
+
+
+def check_minimised_and_order(env, children, log):
+    """Minimised windows are listed, in the window manager's order."""
+    before = len(client_list(env))
+    children.append(subprocess.Popen(
+        ["xterm", "-iconic", "-title", "blood-minimised"],
+        env=env, stdout=log, stderr=log,
+    ))
+    wait_for_clients(env, before + 1)
+
+    # The window manager lists a remanaged window last. Remanaging the lowest
+    # XID makes the list order differ from XID order.
+    lowest = min(client_list(env))
+
+    def remap(action):
+        subprocess.run(
+            [sys.executable, "-c", REMAP, action, str(lowest)],
+            env=env, check=True, timeout=5,
+        )
+
+    remap("withdraw")
+    wait_for_clients(env, before)
+    remap("map")
+    wait_for_clients(env, before + 1)
+
+    ids = client_list(env)
+    assert ids != sorted(ids), f"fixture does not distinguish order: {ids}"
+    windows = decode_catalogue(run_agent(BLOOD_AGENT, env, []).stdout)
+    assert [w[0] for w in windows] == ids, f"catalogue {windows} != {ids}"
+    minimised = [w[0] for w in windows if w[3] == "blood-minimised"]
+    assert len(minimised) == 1, windows
+    info = subprocess.check_output(
+        ["xwininfo", "-id", str(minimised[0])], env=env, text=True, timeout=5
+    )
+    assert "IsViewable" not in info, info
+    print("catalogue matches _NET_CLIENT_LIST, including a minimised window")
 
 
 def wait_for_title(env, title, timeout=30):
@@ -459,6 +528,8 @@ def main():
             assert f"Width: {width}" in map(str.strip, info.splitlines())
             assert f"Height: {height}" in map(str.strip, info.splitlines())
         print("catalogue matches xwininfo")
+
+        check_minimised_and_order(env, children, log)
 
         def spawn(command, **options):
             child = subprocess.Popen(command, env=env, stdout=log, stderr=log, **options)

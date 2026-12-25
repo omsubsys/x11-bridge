@@ -65,6 +65,18 @@ priv fn pause_error(mut s: Session) -> Option<Error> {
     }
 }
 
+priv fn feed_error(mut s: Session) -> Option<Error> {
+    try {
+        s.feed([0u8])?
+        .None
+    } catch {
+        Error.Invalid => .Some(.Invalid)
+        Error.Closed => .Some(.Closed)
+        Error.Unsupported => .Some(.Unsupported)
+        Error.Blocked => .Some(.Blocked)
+    }
+}
+
 priv fn resume_error(mut s: Session) -> Option<Error> {
     try {
         s.resume()?
@@ -217,6 +229,44 @@ test "invalid agent packets invalidate the session" {
     assert next_event_rejects(mut s)
 }
 
+test "live stream accepts packets after a Hello-only start" {
+    let s = Session.connect_live(wire([hello(3)])?, 3, 0)?
+    assert s.next_event()?.is_none()
+    s.feed(wire([window(), frame()])?.view_of())?
+    assert s.next_event()? is .Some(.Window(_))
+    assert s.next_event()? is .Some(.Frame { .. })
+    assert s.next_event()?.is_none()
+    s.input(.Motion { x: 0, y: 0 })?
+    s.finish()
+    assert s.next_event()?.is_none()
+    assert resume_error(mut s) == .Some(.Closed)
+}
+
+test "live stream reassembles a split packet" {
+    let data = wire([window()])?
+    // Splits inside the header, at its end and inside the body.
+    for split in [1u64, 31, 32, 33, data.len() - 1] {
+        let s = Session.connect_live(wire([hello(1)])?, 1, 0)?
+        s.feed(data.view_of()[..split])?
+        assert s.next_event()?.is_none()
+        s.feed(data.view_of()[split..])?
+        assert s.next_event()? is .Some(.Window(_))
+    }
+}
+
+test "live stream truncation invalidates the session only at EOF" {
+    let data = wire([window()])?
+    data.pop()?
+    let s = Session.connect_live(wire([hello(1)])?, 1, 0)?
+    s.feed(data.view_of())?
+    assert s.next_event()?.is_none()
+    s.pause()?
+    s.finish()
+    assert feed_error(mut s) == .Some(.Closed)
+    assert next_event_rejects(mut s)
+    assert resume_error(mut s) == .Some(.Closed)
+}
+
 test "truncation and close invalidate controls" {
     let data = wire([hello(3), window()])?
     data.pop()?
@@ -236,7 +286,8 @@ test "catalogue checks generation identity direction and limits" {
     assert catalogue[0].id == 1
     assert catalogue_rejects(wire([hello(1)])?.view_of())
     assert catalogue_rejects(wire([hello(0), window(), window()])?.view_of())
-    assert catalogue_rejects(wire([hello(0), (8, 1, .Pause)])?.view_of())
+    let stale: (u64, u64, Message) = (8, 2, .Window { width: 1, height: 1, title: "" })
+    assert catalogue_rejects(wire([hello(0), window(), stale])?.view_of())
     assert catalogue_rejects(wire([hello(0), frame()])?.view_of())
     let out = std.bytes.Bytes.new()
     Message.Hello { capabilities: 0 }.packet(7, 0)?.write(mut out)?
