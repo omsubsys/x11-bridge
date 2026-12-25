@@ -670,6 +670,120 @@ def check_clipboard(env, spawn):
     print("clipboard text flows both ways")
 
 
+def check_clipboard_order(env, spawn):
+    """Newer text always wins, with each race forced rather than timed."""
+    spawn(["xlogo", "-title", "blood-race", "-geometry", "600x400+10+10"])
+    xid = wait_for_title(env, "blood-race")
+
+    def owner():
+        return server_query(env, (
+            "x.XInternAtom.restype=x.XGetSelectionOwner.restype=c.c_ulong; "
+            "print(x.XGetSelectionOwner(d,c.c_ulong(x.XInternAtom(d,b'CLIPBOARD',0))))"))
+
+    def copy(text, *options):
+        """Return once the new xclip owns the selection."""
+        before = owner()
+        child = spawn(["xclip", "-quiet", *options, "-selection", "clipboard",
+                       "-target", "UTF8_STRING", "-in"], stdin=subprocess.PIPE)
+        child.stdin.write(text.encode())
+        child.stdin.close()
+        # A one-shot xclip can serve its only request and exit before this looks.
+        settle(lambda: owner() not in ("0", before) or child.poll() == 0,
+               "xclip did not take the selection")
+        return child
+
+    def paste(expected):
+        deadline = time.monotonic() + 10
+        while True:
+            result = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+                env=env, capture_output=True, timeout=5)
+            if result.stdout == expected.encode():
+                return
+            assert time.monotonic() < deadline, f"paste returned {result.stdout[:40]!r}"
+            time.sleep(0.1)
+
+    def window_size():
+        info = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+        fields = dict(line.strip().split(": ", 1) for line in info.splitlines() if ": " in line)
+        return int(fields["Width"]), int(fields["Height"])
+
+    def sync(stream):
+        """Two resizes: the agent has then handled every event queued before."""
+        for size in ((602, 402), (600, 400)):
+            stream.send(RESIZE, payload=struct.pack("<II", *size))
+            settle(lambda: window_size() == size, "resize was not applied")
+
+    def drain(stream):
+        """Every clipboard packet the agent still has for the consumer."""
+        received = []
+        while not stream.quiet(1.0):
+            kind, _, _, payload = stream.read()
+            if kind == CLIPBOARD:
+                received.append(payload.decode())
+        return received
+
+    def connect(capabilities=CONTROL):
+        stream = Stream(env, xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", capabilities))
+        stream.frame()
+        return stream
+
+    # A consumer without the capability is never sent guest text.
+    stream = connect(7)
+    copy("not for this consumer", "-loops", "1")
+    sync(stream)
+    assert drain(stream) == []
+    assert stream.close() == 0
+    print("clipboard stays off without the capability")
+
+    # The agent is stopped while the guest copies, so consumer text is read
+    # before the ownership events. First with XFIXES alone, then with
+    # SelectionClear too because the agent already owns the selection.
+    stream = connect()
+    drain(stream)
+    for guest, consumer in (("guest one", "consumer one"), ("guest two", "consumer two")):
+        stream.process.send_signal(signal.SIGSTOP)
+        copy(guest)
+        stream.send(CLIPBOARD, payload=consumer.encode())
+        stream.process.send_signal(signal.SIGCONT)
+        sync(stream)
+        paste(consumer)
+        drain(stream)
+    assert stream.close() == 0
+    print("stale ownership events keep the newer consumer text")
+
+    # A guest copy is waiting behind a frame the consumer has not read.
+    stream = connect()
+    drain(stream)
+    stream.send(PAUSE)
+    stream.send(RESUME)
+    assert select.select([stream.process.stdout], [], [], 10)[0], "no frame pending"
+    served = copy("older guest text", "-loops", "1")
+    served.wait(timeout=10)
+    sync(stream)
+    stream.send(CLIPBOARD, payload=b"newer consumer text")
+    sync(stream)
+    assert drain(stream) == [], "older guest text followed newer consumer text"
+    paste("newer consumer text")
+    assert stream.close() == 0
+    print("queued guest text is dropped by newer consumer text")
+
+    # The guest already holds text and the consumer connects with its own.
+    served = copy("already in the guest")
+    stream = Stream(env, xid, allow_input=True)
+    stream.process.stdin.write(
+        packet(HELLO, stream.generation, 0, struct.pack("<I", CONTROL))
+        + packet(CLIPBOARD, stream.generation, 1, b"sent with hello"))
+    stream.process.stdin.flush()
+    served.wait(timeout=10)
+    sync(stream)
+    assert drain(stream) == [], "old guest text replaced the consumer's"
+    paste("sent with hello")
+    assert stream.close() == 0
+    print("consumer text sent with Hello wins")
+
+
 def check_stream_errors(env, spawn):
     spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
     xid = wait_for_title(env, "blood-errors")
@@ -768,6 +882,7 @@ def main():
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
         check_clipboard(env, spawn)
+        check_clipboard_order(env, spawn)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)

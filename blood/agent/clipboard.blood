@@ -75,16 +75,19 @@ pub fn Clipboard.request(c: Clipboard, mut d: x11.Display, time: u32) needs { st
     }
 }
 
-/// Handle one event. Returns text another X11 client put on the clipboard.
-pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8]) -> Option<str> needs { std.os.Libc } fails { x11.Unavailable } {
+/// Handle one event. Returns text another X11 client put on the clipboard,
+/// which is only asked for when the consumer `wanted` it.
+pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8], wanted: bool) -> Option<str> needs { std.os.Libc } fails { x11.Unavailable } {
     if !c.available() {
         return .None
     }
     let kind = x11.event_kind(event)
     if kind == c.xfixes_event && event.load_u32_le(12) == c.selection {
         if event.load_u32_le(8) != c.window {
-            c.owned = .None
-            c.request(mut d, event.load_u32_le(20))?
+            c.forget_unless_owner(mut d)?
+            if wanted {
+                c.request(mut d, event.load_u32_le(20))?
+            }
         }
     } else if kind == SELECTION_NOTIFY && event.load_u32_le(8) == c.window &&
         event.load_u32_le(12) == c.selection && event.load_u32_le(20) != 0 {
@@ -92,14 +95,26 @@ pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8]) -> Op
     } else if kind == SELECTION_REQUEST && event.load_u32_le(8) == c.window && event.load_u32_le(16) == c.selection {
         c.answer(mut d, event)?
     } else if kind == SELECTION_CLEAR && event.load_u32_le(8) == c.window && event.load_u32_le(12) == c.selection {
-        c.owned = .None
+        c.forget_unless_owner(mut d)?
     }
     .None
+}
+
+/// An ownership event can be stale: consumer text may have taken the selection
+/// back since it was sent.
+priv fn Clipboard.forget_unless_owner(mut c: Clipboard, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    if x11.selection_owner(mut d, c.selection)? != c.window {
+        c.owned = .None
+    }
 }
 
 priv fn Clipboard.take_reply(c: Clipboard, mut d: x11.Display) -> Option<str> needs { std.os.Libc } fails { x11.Unavailable } {
     let words = (protocol.MAX_CLIPBOARD / 4 + 1).to_u32()
     let .Some(reply) = x11.get_property(mut d, c.window, c.property, 0, words, true)? else { return .None }
+    // Consumer text that arrived since the request is newer than this reply.
+    if x11.selection_owner(mut d, c.selection)? == c.window {
+        return .None
+    }
     // INCR transfers and non-UTF-8 targets are skipped.
     if reply.typ != c.utf8 || reply.bytes_after != 0 || reply.value.len() > protocol.MAX_CLIPBOARD {
         return .None

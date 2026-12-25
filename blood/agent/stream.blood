@@ -110,6 +110,8 @@ priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fail
         }
         .Clipboard(text) => {
             if (s.accepted & protocol.CAP_CLIPBOARD) == 0 { fail .Invalid }
+            // Guest text still waiting to be sent is older than this.
+            s.copied = .None
             .Copy(text.clone())
         }
         .Input(input) => {
@@ -231,10 +233,9 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
     for event in x11.take_events(mut d) {
         let view = event.view_of()
         let kind = x11.event_kind(view)
-        if board.handle(mut d, view)? is .Some(text) {
-            if (s.accepted & protocol.CAP_CLIPBOARD) != 0 {
-                s.copied = .Some(text.clone())
-            }
+        let wanted = (s.accepted & protocol.CAP_CLIPBOARD) != 0
+        if board.handle(mut d, view, wanted)? is .Some(text) {
+            s.copied = .Some(text.clone())
         }
         if kind == capture.damage_event {
             if !x11.acknowledge_damage(mut d, capture)? {
