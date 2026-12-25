@@ -65,6 +65,15 @@ priv fn scan_rejects(data: [u8], limit: u32) -> bool {
     }
 }
 
+priv fn stream_rejects(data: [u8], limit: u32) -> bool {
+    try {
+        let _ = scan(data, false, limit)?
+        false
+    } catch {
+        Error.Invalid | Error.Closed | Error.Unsupported | Error.Blocked => true
+    }
+}
+
 test "roundtrip and all truncations" {
     let p = sample()
     let out = std.bytes.Bytes.new()
@@ -108,7 +117,8 @@ test "consumer limit rejects before reading body" {
     // The unmodified 12-byte body passes under a 64-byte limit.
     assert scan(bytes.view_of(), true, 64)? is .Ready { .. }
     bytes.put_u32_le(8, 65)
-    assert scan_rejects(bytes.view_of(), 64)
+    // Without EOF a short body would only be Incomplete, so the limit must reject.
+    assert stream_rejects(bytes.view_of(), 64)
 }
 
 test "incomplete stream needs more bytes until EOF" {
