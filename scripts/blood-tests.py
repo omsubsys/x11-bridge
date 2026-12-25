@@ -73,6 +73,17 @@ def wait_for_windows(env, count, timeout=30):
     raise AssertionError("fixture windows did not appear")
 
 
+def wait_for_title(env, title, timeout=30):
+    """Wait for one fixture window and return its XID."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for xid, _, _, name in wait_for_windows(env, 1):
+            if name == title:
+                return xid
+        time.sleep(0.1)
+    raise AssertionError(f"window {title} did not appear")
+
+
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
 VIEW, CONTROL = 1, 1 | 2 | 4
 
@@ -164,7 +175,7 @@ def check_streaming(env, spawn):
         title = f"blood-stream-{rgb[0]}"
         child = spawn(["xlogo", "-title", title, "-bg", color, "-fg", color,
                        "-geometry", "120x90+10+10"])
-        xid = next(w[0] for w in wait_for_windows(env, 3) if w[3] == title)
+        xid = wait_for_title(env, title)
         stream = Stream(env, xid)
         assert stream.quiet(), "frames sent before the consumer handshake"
         stream.send(HELLO, window=0, payload=struct.pack("<I", 1))
@@ -221,7 +232,7 @@ def check_input(env, spawn, work):
             env=env, stdout=output, stderr=subprocess.STDOUT,
         )
     try:
-        xid = next(w[0] for w in wait_for_windows(env, 3) if w[3] == "blood-input")
+        xid = wait_for_title(env, "blood-input")
 
         def xdotool(*args):
             subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
@@ -277,7 +288,7 @@ def check_input(env, spawn, work):
         wait_log(saw("KeyRelease", "Control_L"), "pause did not release the held key")
         stream.send(RESUME)
 
-        other = next(w[0] for w in wait_for_windows(env, 3) if w[3] != "blood-input")
+        other = wait_for_title(env, "blood-fixture-a")
         stream.send(INPUT, payload=key(0x62, 1))
         wait_log(saw("KeyPress", "keysym 0x62, b"), "b was not pressed")
         xdotool("windowactivate", "--sync", str(other))
@@ -298,7 +309,7 @@ def check_input(env, spawn, work):
         stream = connect()
         stream.send(INPUT, payload=motion(10, 10))
         cover = spawn(["xlogo", "-title", "blood-cover", "-geometry", "600x500+0+0"])
-        wait_for_windows(env, 4)
+        wait_for_title(env, "blood-cover")
         xdotool("search", "--sync", "--name", "blood-cover", "windowraise")
         xdotool("windowfocus", "--sync", str(xid))
         presses = len(records("ButtonPress"))
@@ -316,7 +327,7 @@ def check_input(env, spawn, work):
 
 def check_stream_errors(env, spawn):
     spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
-    xid = next(w[0] for w in wait_for_windows(env, 3) if w[3] == "blood-errors")
+    xid = wait_for_title(env, "blood-errors")
     hello = struct.pack("<I", 1)
 
     stream = Stream(env, xid)
