@@ -499,9 +499,16 @@ def check_release_paths(env, spawn, work):
         stream.send(INPUT, payload=button(1, 1))
         stream.send(INPUT, payload=button(1, 0))
         settle(lambda: len(target.records("ButtonPress")) == presses + 1, "on-screen click lost")
-        # A drag that ends off screen must still let the button go.
+        # A drag that ends off screen must still let the button go. Resizing lets
+        # the window manager pull the window back, so park it off screen again.
+        xdotool("windowmove", "--sync", str(target.xid), "900", "100")
+        stream.send(INPUT, payload=motion(20, 40))
         stream.send(INPUT, payload=button(1, 1))
         settle(lambda: button_down(env, 1), "button is not held")
+        info = subprocess.check_output(
+            ["xwininfo", "-id", str(target.xid)], env=env, text=True, timeout=5)
+        left = int(re.search(r"Absolute upper-left X:\s+(-?\d+)", info).group(1))
+        assert left + 200 >= 1024, f"the drag target is on screen at {left}"
         stream.send(INPUT, payload=motion(200, 40))
         stream.send(INPUT, payload=button(1, 0))
         resized(stream, 234, 174)
