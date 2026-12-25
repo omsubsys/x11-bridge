@@ -1,0 +1,121 @@
+namespace x11
+
+// Core selection and XFIXES requests used to bridge CLIPBOARD.
+
+// Stays well inside the 16-bit request length without BIG-REQUESTS.
+const PROPERTY_CHUNK: u64 = 65536
+
+/// Negotiate XFIXES and return its first event code, or None without it.
+pub fn start_xfixes(mut d: Display) -> Option<(u8, u8)> needs { std.os.Libc } fails { Unavailable } {
+    let xfixes = try { query_extension(mut d, "XFIXES")? } catch {
+        Unavailable { .. } => return .None
+    }
+    let .Some(_) = call(mut d, request(xfixes.major, 0, [1u32, 0]))? else { fail Unavailable {} }
+    .Some((xfixes.major, xfixes.first_event))
+}
+
+/// Report every change of `selection` ownership to `window`.
+pub fn watch_selection(mut d: Display, xfixes: u8, window: u32, selection: u32) needs { std.os.Libc } fails { Unavailable } {
+    // SelectSelectionInput with SetSelectionOwnerNotifyMask.
+    if checked(mut d, request(xfixes, 2, [window, selection, 1]))? != 0 {
+        fail Unavailable {}
+    }
+}
+
+/// An unmapped InputOnly window to own and receive selections.
+pub fn create_hidden_window(mut d: Display) -> u32 needs { std.os.Libc } fails { Unavailable } {
+    let id = d.generate_id()
+    let packet = std.bytes.Bytes.with_capacity(36)
+    packet.push_byte(1)
+    packet.push_byte(0)
+    packet.push_u16_le(9)
+    packet.push_u32_le(id)
+    packet.push_u32_le(d.root)
+    // Position (-1, -1), size 1x1, no border, InputOnly, parent visual.
+    packet.push_u16_le(0xffff)
+    packet.push_u16_le(0xffff)
+    packet.push_u16_le(1)
+    packet.push_u16_le(1)
+    packet.push_u16_le(0)
+    packet.push_u16_le(2)
+    packet.push_u32_le(0)
+    // Value list: override_redirect.
+    packet.push_u32_le(0x200)
+    packet.push_u32_le(1)
+    if checked(mut d, packet)? != 0 {
+        fail Unavailable {}
+    }
+    id
+}
+
+pub fn set_selection_owner(mut d: Display, window: u32, selection: u32) needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, request(22, 0, [window, selection, 0]))? != 0 {
+        fail Unavailable {}
+    }
+}
+
+pub fn selection_owner(mut d: Display, selection: u32) -> u32 needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(23, 0, [selection]))? else { fail Unavailable {} }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    std.bytes.load_u32_le(reply.view_of(), 8)
+}
+
+pub fn convert_selection(mut d: Display, window: u32, selection: u32, target: u32, property: u32, time: u32) needs { std.os.Libc } fails { Unavailable } {
+    let _ = send_request(mut d, request(24, 0, [window, selection, target, property, time]))?
+}
+
+/// Replace a property, appending in chunks so large values need no BIG-REQUESTS.
+/// Returns false if the window vanished.
+pub fn set_property(mut d: Display, window: u32, property: u32, typ: u32, format: u8, data: [u8]) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + PROPERTY_CHUNK, data.len())
+        let length = end - at
+        let packet = std.bytes.Bytes.with_capacity(28 + length)
+        packet.push_byte(18)
+        // Replace first, then Append.
+        packet.push_byte(if at == 0 { 0u8 } else { 2u8 })
+        packet.push_u16_le(0)
+        packet.push_u32_le(window)
+        packet.push_u32_le(property)
+        packet.push_u32_le(typ)
+        packet.push_byte(format)
+        packet.push_byte(0)
+        packet.push_u16_le(0)
+        packet.push_u32_le((length / (format / 8).to_u64()).to_u32())
+        packet.push_bytes(data[at..end])
+        pad4(mut packet, length)
+        set_length(mut packet)
+        if checked(mut d, packet)? != 0 {
+            return false
+        }
+        at = end
+        if at >= data.len() {
+            return true
+        }
+    }
+}
+
+/// Answer a SelectionRequest. A property of 0 tells the requestor it failed.
+/// A requestor that has vanished is not an error.
+pub fn notify_selection(mut d: Display, requestor: u32, selection: u32, target: u32, property: u32, time: u32) needs { std.os.Libc } fails { Unavailable } {
+    let packet = std.bytes.Bytes.with_capacity(44)
+    packet.push_byte(25)
+    packet.push_byte(0)
+    packet.push_u16_le(11)
+    packet.push_u32_le(requestor)
+    packet.push_u32_le(0)
+    packet.push_byte(31)
+    packet.push_byte(0)
+    packet.push_u16_le(0)
+    packet.push_u32_le(time)
+    packet.push_u32_le(requestor)
+    packet.push_u32_le(selection)
+    packet.push_u32_le(target)
+    packet.push_u32_le(property)
+    packet.push_u32_le(0)
+    packet.push_u32_le(0)
+    let _ = checked(mut d, packet)?
+}

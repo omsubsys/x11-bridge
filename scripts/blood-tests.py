@@ -85,7 +85,8 @@ def wait_for_title(env, title, timeout=30):
 
 
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
-VIEW, CONTROL = 1, 1 | 2 | 4
+CLIPBOARD = 10
+VIEW, CONTROL = 1, 1 | 2 | 4 | 8
 
 
 def packet(kind, generation, window, payload=b""):
@@ -342,6 +343,47 @@ def check_input(env, spawn, work):
         children.wait(timeout=5)
 
 
+def check_clipboard(env, spawn):
+    """Copy text in both directions, larger than one X request."""
+    spawn(["xlogo", "-title", "blood-clip", "-geometry", "100x80+10+10"])
+    xid = wait_for_title(env, "blood-clip")
+
+    def copy(text):
+        # xclip stays alive to serve the selection it owns.
+        owner = spawn(["xclip", "-quiet", "-selection", "clipboard", "-target", "UTF8_STRING", "-in"],
+                      stdin=subprocess.PIPE)
+        owner.stdin.write(text.encode())
+        owner.stdin.close()
+
+    def paste(expected):
+        deadline = time.monotonic() + 10
+        while True:
+            result = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+                env=env, capture_output=True, timeout=5)
+            if result.stdout == expected.encode():
+                return
+            assert time.monotonic() < deadline, f"paste returned {len(result.stdout)} bytes"
+            time.sleep(0.1)
+
+    def received(stream, text):
+        stream.until(lambda p: p[0] == CLIPBOARD and p[2] == 1 and p[3] == text.encode())
+
+    copy("copied before connect")
+    time.sleep(0.5)
+    stream = Stream(env, xid, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    received(stream, "copied before connect")
+    for text in ("from consumer \u2713", "large " * 100_000):
+        stream.send(CLIPBOARD, payload=text.encode())
+        paste(text)
+    for text in ("from x11 \u2713", "wide " * 60_000):
+        copy(text)
+        received(stream, text)
+    assert stream.close() == 0
+    print("clipboard text flows both ways")
+
+
 def check_stream_errors(env, spawn):
     spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
     xid = wait_for_title(env, "blood-errors")
@@ -418,14 +460,15 @@ def main():
             assert f"Height: {height}" in map(str.strip, info.splitlines())
         print("catalogue matches xwininfo")
 
-        def spawn(command):
-            child = subprocess.Popen(command, env=env, stdout=log, stderr=log)
+        def spawn(command, **options):
+            child = subprocess.Popen(command, env=env, stdout=log, stderr=log, **options)
             children.append(child)
             return child
 
         check_streaming(env, spawn)
         check_stream_errors(env, spawn)
         check_input(env, spawn, work)
+        check_clipboard(env, spawn)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)
