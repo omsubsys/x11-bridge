@@ -254,7 +254,7 @@ def check_input(env, spawn, work):
 
         def key_down(keycode):
             state = subprocess.check_output(
-                ["xinput", "query-state", "Virtual core keyboard"], env=env, text=True, timeout=5)
+                ["xinput", "query-state", "3"], env=env, text=True, timeout=5)
             return f"key[{keycode}]=down" in state
 
         def connect():
