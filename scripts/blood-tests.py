@@ -4,12 +4,28 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 BLOOD_AGENT = "/usr/local/bin/x11-bridge-agent"
 DISPLAY = ":99"
+
+# Withdraw or map another client's window; no installed X tool can do both.
+REMAP = """
+import ctypes, sys
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+display = ctypes.c_void_p(x11.XOpenDisplay(None))
+assert display.value, "cannot open display"
+window = ctypes.c_ulong(int(sys.argv[2]))
+if sys.argv[1] == "withdraw":
+    x11.XWithdrawWindow(display, window, x11.XDefaultScreen(display))
+else:
+    x11.XMapWindow(display, window)
+x11.XCloseDisplay(display)
+"""
 
 
 def parse_packets(data):
@@ -90,26 +106,27 @@ def wait_for_clients(env, count, timeout=15):
 
 def check_minimised_and_order(env, children, log):
     """Minimised windows are listed, in the window manager's order."""
-    def start(title, *options):
-        child = subprocess.Popen(
-            ["xterm", *options, "-title", title], env=env, stdout=log, stderr=log,
-        )
-        children.append(child)
-        return child
-
-    # The X server reuses a departed client's XID range. Freeing an early one
-    # makes the newest window sort first by XID but last in the client list.
     before = len(client_list(env))
-    spacer = start("blood-spacer")
+    children.append(subprocess.Popen(
+        ["xterm", "-iconic", "-title", "blood-minimised"],
+        env=env, stdout=log, stderr=log,
+    ))
     wait_for_clients(env, before + 1)
-    start("blood-minimised", "-iconic")
-    wait_for_clients(env, before + 2)
-    spacer.terminate()
-    spacer.wait(timeout=5)
+
+    # The window manager lists a remanaged window last. Remanaging the lowest
+    # XID makes the list order differ from XID order.
+    lowest = min(client_list(env))
+
+    def remap(action):
+        subprocess.run(
+            [sys.executable, "-c", REMAP, action, str(lowest)],
+            env=env, check=True, timeout=5,
+        )
+
+    remap("withdraw")
+    wait_for_clients(env, before)
+    remap("map")
     wait_for_clients(env, before + 1)
-    start("blood-late")
-    # Let it connect before other short-lived clients can take the free range.
-    wait_for_clients(env, before + 2)
 
     ids = client_list(env)
     assert ids != sorted(ids), f"fixture does not distinguish order: {ids}"
