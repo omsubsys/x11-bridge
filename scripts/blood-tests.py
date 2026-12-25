@@ -253,9 +253,15 @@ def check_input(env, spawn, work):
             return lambda _: any(text in r for r in records(kind))
 
         def key_down(keycode):
-            state = subprocess.check_output(
-                ["xinput", "query-state", "3"], env=env, text=True, timeout=5)
-            return f"key[{keycode}]=down" in state
+            # XQueryKeymap in a fresh client, independent of the agent.
+            probe = (
+                "import ctypes as c; x=c.CDLL('libX11.so.6'); "
+                "x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(None)); "
+                "k=(c.c_ubyte*32)(); x.XQueryKeymap(d,k); "
+                f"print(k[{keycode // 8}] >> {keycode % 8} & 1)"
+            )
+            return subprocess.check_output(
+                ["python3", "-I", "-c", probe], env=env, text=True, timeout=5).strip() == "1"
 
         def connect():
             xdotool("windowactivate", "--sync", str(xid))
