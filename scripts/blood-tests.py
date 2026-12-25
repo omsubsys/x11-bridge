@@ -755,7 +755,7 @@ def check_clipboard_order(env, spawn):
         return stream
 
     # A forged SelectionNotify must not send text nobody negotiated.
-    stream = Stream(env, xid, allow_input=True)
+    stream = connect(7)
     tree = subprocess.check_output(
         ["xwininfo", "-root", "-children"], env=env, text=True, timeout=5)
     hidden = [line.split()[0] for line in tree.splitlines() if "1x1+-1+-1" in line]
@@ -775,7 +775,6 @@ def check_clipboard_order(env, spawn):
         )
         server_query(env, "\n" + forge)
     sync(stream)
-    stream.send(HELLO, window=0, payload=struct.pack("<I", 7))
     assert drain(stream) == [], "forged text reached the consumer"
     assert stream.close() == 0
     print("a forged selection reply is ignored")
