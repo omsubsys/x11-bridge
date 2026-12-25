@@ -331,6 +331,14 @@ def check_stream_errors(env, spawn):
     stream.process.stderr.close()
     print("a vanished consumer is reported")
 
+    spawn(["xlogo", "-title", "blood-huge", "-geometry", "4000x3000+0+0"])
+    stream = Stream(env, wait_for_title(env, "blood-huge"))
+    stream.send(HELLO, window=0, payload=hello)
+    assert stream.process.wait(timeout=10) == 1, stream.process.returncode
+    assert b"window exceeds frame limit" in stream.process.stderr.read()
+    stream.close()
+    print("an oversized window is reported")
+
     info = subprocess.check_output(["xwininfo", "-root"], env=env, text=True, timeout=5)
     root = next(word for word in info.split() if word.startswith("0x"))
     for missing in ("0x7fffffff", root):

@@ -33,6 +33,8 @@ pub enum Shot {
     Frame { width: u32, height: u32, rgba: Vec<u8> }
     Hidden
     Gone
+    /// Larger than one Frame packet can carry.
+    TooLarge
     /// GetImage and NameWindowPixmap can race a resize or unmap.
     Raced
 }
@@ -157,9 +159,12 @@ pub fn shoot(mut d: Display, c: Capture) -> Shot needs { std.os.Libc } fails { U
     // A window destroyed since the attributes reply is BadDrawable here.
     let .Some(geometry) = get_geometry(mut d, c.window)? else { return race_or_fail(d.last_error)? }
     let area = geometry.width.to_u64() * geometry.height.to_u64()
-    if area == 0 || geometry.width > MAX_DIMENSION || geometry.height > MAX_DIMENSION ||
-        area > (protocol.MAX_PAYLOAD - 8).to_u64() / 4 {
+    if area == 0 {
         fail Unavailable {}
+    }
+    if geometry.width > MAX_DIMENSION || geometry.height > MAX_DIMENSION ||
+        area > (protocol.MAX_PAYLOAD - 8).to_u64() / 4 {
+        return .TooLarge
     }
     let .Some(visual) = d.visual(attrs.visual) else { fail Unavailable {} }
     let .Some(format) = d.format(geometry.depth) else { fail Unavailable {} }
