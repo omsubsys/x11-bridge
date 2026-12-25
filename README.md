@@ -11,7 +11,7 @@ pass and release publishing resumes.
 Run `sh scripts/test-blood-e2e.sh` with Docker on Linux ARM64 or x86-64.
 The image pins Blood 0.0.19, runs both packages' tests, checks and lint,
 and verifies that the agent is statically linked. The isolated Xvfb test
-checks catalogue output against xwininfo and rejects invalid options and
+checks catalogue output against xwininfo and `_NET_CLIENT_LIST`, and rejects invalid options and
 missing X authority.
 
 To extract the binary for the Docker host architecture, run
@@ -23,7 +23,8 @@ docker rm "$id"
 ```
 
 On Linux, run `./x11-bridge-agent --display "$DISPLAY" > catalogue.bin`
-with the display owner's X authority. Stdout carries binary Hello and Window
+with the display owner's X authority. Only local displays (`:0`, `:0.0`) are
+supported; TCP displays are rejected. Stdout carries binary Hello and Window
 packets. Catalogue window identities are XIDs.
 
 ## Protocol
