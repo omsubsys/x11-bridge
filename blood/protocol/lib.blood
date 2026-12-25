@@ -3,7 +3,10 @@ namespace protocol
 pub const MAX_PAYLOAD: u32 = 33554432
 pub const HEADER_LEN: u64 = 32
 
-/// Mirrors the Rust codec's io::ErrorKind distinctions that consumers check.
+/// Failures consumers can tell apart. Invalid, Closed, Unsupported and Blocked
+/// stand in for the Rust client's InvalidData, NotConnected, Unsupported and
+/// WouldBlock. Rust's other I/O kinds have no equivalent: this package does no
+/// I/O, so truncation and remote agent errors are Invalid too.
 @derive(Copy, Eq)
 pub enum Error {
     Invalid
