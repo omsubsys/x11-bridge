@@ -1,5 +1,6 @@
 """Check the Blood agent on authenticated Xvfb."""
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -72,6 +73,57 @@ def wait_for_windows(env, count, timeout=30):
     raise AssertionError("fixture windows did not appear")
 
 
+def client_list(env):
+    output = subprocess.check_output(
+        ["xprop", "-root", "_NET_CLIENT_LIST"], env=env, text=True, timeout=5
+    )
+    return [int(xid, 16) for xid in re.findall(r"0x[0-9a-fA-F]+", output)]
+
+
+def wait_for_clients(env, count, timeout=15):
+    deadline = time.monotonic() + timeout
+    while len(ids := client_list(env)) != count:
+        assert time.monotonic() < deadline, f"expected {count} clients, got {ids}"
+        time.sleep(0.1)
+    return ids
+
+
+def check_minimised_and_order(env, children, log):
+    """Minimised windows are listed, in the window manager's order."""
+    def start(title, *options):
+        child = subprocess.Popen(
+            ["xterm", *options, "-title", title], env=env, stdout=log, stderr=log,
+        )
+        children.append(child)
+        return child
+
+    # The X server reuses a departed client's XID range. Freeing an early one
+    # makes the newest window sort first by XID but last in the client list.
+    before = len(client_list(env))
+    spacer = start("blood-spacer")
+    wait_for_clients(env, before + 1)
+    start("blood-minimised", "-iconic")
+    wait_for_clients(env, before + 2)
+    spacer.terminate()
+    spacer.wait(timeout=5)
+    wait_for_clients(env, before + 1)
+    start("blood-late")
+    # Let it connect before other short-lived clients can take the free range.
+    wait_for_clients(env, before + 2)
+
+    ids = client_list(env)
+    assert ids != sorted(ids), f"fixture does not distinguish order: {ids}"
+    windows = decode_catalogue(run_agent(BLOOD_AGENT, env, []).stdout)
+    assert [w[0] for w in windows] == ids, f"catalogue {windows} != {ids}"
+    minimised = [w[0] for w in windows if w[3] == "blood-minimised"]
+    assert len(minimised) == 1, windows
+    info = subprocess.check_output(
+        ["xwininfo", "-id", str(minimised[0])], env=env, text=True, timeout=5
+    )
+    assert "IsViewable" not in info, info
+    print("catalogue matches _NET_CLIENT_LIST, including a minimised window")
+
+
 def main():
     work = tempfile.mkdtemp(prefix="blood-e2e.")
     log = open(os.path.join(work, "servers.log"), "wb")
@@ -119,6 +171,8 @@ def main():
             assert f"Width: {width}" in map(str.strip, info.splitlines())
             assert f"Height: {height}" in map(str.strip, info.splitlines())
         print("catalogue matches xwininfo")
+
+        check_minimised_and_order(env, children, log)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)

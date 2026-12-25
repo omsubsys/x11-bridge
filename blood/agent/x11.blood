@@ -11,6 +11,8 @@ const MAX_SETUP_BYTES: u64 = 4_194_304
 const MAX_WINDOWS: u64 = 4096
 const TITLE_WORDS: u32 = 1024
 const AUTH_NAME: str = "MIT-MAGIC-COOKIE-1"
+const FAMILY_LOCAL: u16 = 256
+const FAMILY_WILD: u16 = 65535
 const POLLIN: i16 = 1
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
@@ -224,21 +226,19 @@ priv fn read_cookie(display_number: u64) -> Option<Vec<u8>> needs { std.sys.Env,
     let file = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => return .None
     }
-    find_cookie(file.view_of(), display_number)
+    let hostname = read_hostname()
+    find_cookie(file.view_of(), hostname.view_of(), display_number)
 }
 
-priv fn digits_to_u64(bytes: [u8]) -> Option<u64> {
-    if bytes.len() == 0 || bytes.len() > 5 {
-        return .None
+/// The kernel's node name, as gethostname reports it; empty when unreadable.
+priv fn read_hostname() -> Vec<u8> needs { std.sys.Fs } {
+    let name = std.sys.Fs.read("/proc/sys/kernel/hostname") catch {
+        std.sys.IoError { .. } => return Vec.new<u8>()
     }
-    let value: u64 = 0
-    for byte in bytes {
-        if byte < '0' || byte > '9' {
-            return .None
-        }
-        value = value * 10 + (byte - '0').to_u64()
+    if name.len() > 0 && name[name.len() - 1] == '\n' {
+        let _ = name.pop() ?? 0u8
     }
-    .Some(value)
+    name
 }
 
 priv fn bytes_eq_str(bytes: [u8], text: str) -> bool {
@@ -253,9 +253,15 @@ priv fn bytes_eq_str(bytes: [u8], text: str) -> bool {
     true
 }
 
-priv fn find_cookie(data: [u8], display_number: u64) -> Option<Vec<u8>> {
+/// Pick the first entry for this local display, with the matching rules of
+/// x11rb: a local entry for this host or a wildcard entry, and an empty
+/// display number matches any display.
+priv fn find_cookie(data: [u8], hostname: [u8], display_number: u64) -> Option<Vec<u8>> {
+    let display: str = ""
+    std.text.push_u64(mut display, display_number)
     let at: u64 = 0
     while at + 2 <= data.len() {
+        let family = std.bytes.load_u16_be(data, at)
         at += 2
         if at + 2 > data.len() {
             return .None
@@ -265,6 +271,7 @@ priv fn find_cookie(data: [u8], display_number: u64) -> Option<Vec<u8>> {
         if at + address_len > data.len() {
             return .None
         }
+        let address = data[at..at + address_len]
         at += address_len
         if at + 2 > data.len() {
             return .None
@@ -296,11 +303,10 @@ priv fn find_cookie(data: [u8], display_number: u64) -> Option<Vec<u8>> {
         }
         let value_bytes = data[at..at + value_len]
         at += value_len
-        let matches_display = match digits_to_u64(display_bytes) {
-            .Some(number) => number == display_number
-            .None => false
-        }
-        if matches_display && bytes_eq_str(name_bytes, AUTH_NAME) {
+        let matches_host = family == FAMILY_WILD ||
+            (family == FAMILY_LOCAL && std.bytes.eq(address, hostname))
+        let matches_display = display_bytes.len() == 0 || bytes_eq_str(display_bytes, display)
+        if matches_host && matches_display && bytes_eq_str(name_bytes, AUTH_NAME) {
             return .Some(value_bytes.to_vec())
         }
     }
@@ -846,7 +852,6 @@ priv fn fetch_ids(mut d: Display) -> Vec<u32> needs { std.os.Libc } fails { Unav
     for index in 0..value_len {
         ids.push(std.bytes.load_u32_le(clients_view, 32 + index * 4))
     }
-    ids.sort()
     ids
 }
 
@@ -881,56 +886,66 @@ pub fn window_title(mut d: Display, id: u32) -> Option<str> needs { std.os.Libc 
     .Some(std.text.from_utf8_lossy(title_reply.view_range(32, 32 + title_length)))
 }
 
-/// Enumerate visible client windows with geometry and titles, as the
-/// catalogue mode reports them.
+/// Enumerate every _NET_CLIENT_LIST window, minimised ones included, in the
+/// window manager's order. Windows whose geometry or title fails are skipped.
 pub fn catalogue(mut d: Display) -> Vec<Window> needs { std.os.Libc } fails { Unavailable } {
     let ids = fetch_ids(mut d)?
     let windows = Vec.new<Window>()
-    let index: u64 = 0
-    while index < ids.len() {
-        let id = ids[index]
-        let duplicate = index > 0 && id == ids[index - 1]
-        if id != d.root && !duplicate {
-            if windows.len() >= MAX_WINDOWS {
-                break
-            }
-            let .Some(attrs) = get_window_attributes(mut d, id)? else {
-                index += 1
-                continue
-            }
-            let visible = attrs.class == 1u16 && attrs.map_state == 2u8 && attrs.override_redirect == 0u8
-            if visible {
-                let .Some(geometry) = get_geometry(mut d, id)? else {
-                    index += 1
-                    continue
-                }
-                let title = window_title(mut d, id)? ?? ""
-                windows.push(Window { id: id, width: geometry.width, height: geometry.height, title: title })
-            }
-        }
-        index += 1
+    for id in ids.view_of() {
+        let .Some(geometry) = get_geometry(mut d, id)? else { continue }
+        let .Some(title) = window_title(mut d, id)? else { continue }
+        windows.push(Window { id: id, width: geometry.width, height: geometry.height, title: title })
     }
     windows
 }
 
+priv fn push_field(mut data: std.bytes.Bytes, value: str) {
+    data.push_u16_be(value.len().to_u16())
+    data.push_str(value)
+}
+
+priv fn push_entry(mut data: std.bytes.Bytes, family: u16, host: str, number: str, secret: str) {
+    data.push_u16_be(family)
+    push_field(mut data, host)
+    push_field(mut data, number)
+    push_field(mut data, AUTH_NAME)
+    push_field(mut data, secret)
+}
+
+priv fn cookie_is(data: [u8], display_number: u64, secret: str) -> bool {
+    let host = std.bytes.of_str("guest")
+    let .Some(cookie) = find_cookie(data, host.view_of(), display_number) else { return false }
+    let expected = std.bytes.of_str(secret)
+    std.bytes.eq(cookie.view_of(), expected.view_of())
+}
+
 test "authority cookie matches display and protocol name" {
     let data = std.bytes.Bytes.new()
-    data.push_u16_be(256)
-    let host = "guest"
-    data.push_u16_be(host.len().to_u16())
-    data.push_str(host)
-    let display = "99"
-    data.push_u16_be(display.len().to_u16())
-    data.push_str(display)
-    data.push_u16_be(AUTH_NAME.len().to_u16())
-    data.push_str(AUTH_NAME)
-    data.push_u16_be(6)
-    data.push_str("secret")
-    let found = find_cookie(data.view_of(), 99)
-    let .Some(cookie) = found else { assert false; return }
-    let expected = std.bytes.of_str("secret")
-    assert std.bytes.eq(cookie.view_of(), expected.view_of())
-    assert find_cookie(data.view_of(), 100).is_none()
+    push_entry(mut data, FAMILY_LOCAL, "guest", "99", "secret")
+    assert cookie_is(data.view_of(), 99, "secret")
+    let host = std.bytes.of_str("guest")
+    assert find_cookie(data.view_of(), host.view_of(), 100).is_none()
+}
+
+test "authority cookie skips entries for other hosts and families" {
+    let data = std.bytes.Bytes.new()
+    push_entry(mut data, FAMILY_LOCAL, "old-host", "99", "stale")
+    // An IPv4 entry never matches a local connection, whatever its address.
+    push_entry(mut data, 0, "guest", "99", "tcp")
+    let host = std.bytes.of_str("guest")
+    assert find_cookie(data.view_of(), host.view_of(), 99).is_none()
+    push_entry(mut data, FAMILY_LOCAL, "guest", "99", "right")
+    assert cookie_is(data.view_of(), 99, "right")
+}
+
+test "authority cookie accepts wildcard family and empty display number" {
+    let wild = std.bytes.Bytes.new()
+    push_entry(mut wild, FAMILY_WILD, "", "99", "wild")
+    assert cookie_is(wild.view_of(), 99, "wild")
+    let any = std.bytes.Bytes.new()
+    push_entry(mut any, FAMILY_LOCAL, "guest", "", "any")
+    assert cookie_is(any.view_of(), 99, "any")
+    assert cookie_is(any.view_of(), 0, "any")
 }
 
 test "local display requires a local X11 address" {
