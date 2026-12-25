@@ -1,0 +1,137 @@
+namespace pixels
+
+/// X11 ZPixmap layout. Alpha is never inferred from unused visual bits.
+@derive(Copy)
+pub struct Layout {
+    pub bits: u8
+    pub pad: u8
+    pub little_endian: bool
+    pub red: u32
+    pub green: u32
+    pub blue: u32
+}
+
+@derive(Copy)
+priv struct Channel {
+    mask: u32
+    shift: u32
+    max: u64
+}
+
+/// A channel mask must be one non-empty run of bits inside the pixel.
+priv fn channel(mask: u32, bits: u8) -> Option<Channel> {
+    if mask == 0 || (bits < 32 && (mask >> bits.to_u32()) != 0) {
+        return .None
+    }
+    let shift: u32 = 0
+    while (mask >> shift) & 1 == 0 {
+        shift += 1
+    }
+    let max = (mask >> shift).to_u64()
+    if max & (max + 1) != 0 {
+        return .None
+    }
+    .Some(Channel { mask: mask, shift: shift, max: max })
+}
+
+priv fn scale(value: u32, c: Channel) -> u8 {
+    let component = ((value & c.mask) >> c.shift).to_u64()
+    ((component * 255 + c.max / 2) / c.max).to_u8()
+}
+
+/// Convert to opaque RGBA8. None for unsupported or truncated input.
+pub fn convert(layout: Layout, width: u32, height: u32, data: [u8]) -> Option<Vec<u8>> {
+    let bits = layout.bits
+    let pad = layout.pad
+    if !(bits == 16 || bits == 24 || bits == 32) || !(pad == 8 || pad == 16 || pad == 32) {
+        return .None
+    }
+    if (layout.red & layout.green) != 0 || (layout.red & layout.blue) != 0 || (layout.green & layout.blue) != 0 {
+        return .None
+    }
+    let .Some(red) = channel(layout.red, bits) else { return .None }
+    let .Some(green) = channel(layout.green, bits) else { return .None }
+    let .Some(blue) = channel(layout.blue, bits) else { return .None }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return .None
+    }
+    let size = w * h * 4
+    if size > (protocol.MAX_PAYLOAD - 8).to_u64() {
+        return .None
+    }
+    let step = bits.to_u64() / 8
+    let pad_bits = pad.to_u64()
+    let stride = (w * bits.to_u64() + pad_bits - 1) / pad_bits * pad_bits / 8
+    if data.len() < stride * h {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(size)
+    let packed = bits == 32 && layout.little_endian &&
+        layout.red == 0xff0000 && layout.green == 0xff00 && layout.blue == 0xff
+    for y in 0..h {
+        let start = y * stride
+        for x in 0..w {
+            let at = start + x * step
+            if packed {
+                out.push(data[at + 2])
+                out.push(data[at + 1])
+                out.push(data[at])
+                out.push(255u8)
+                continue
+            }
+            let value: u32 = 0
+            for i in 0..step {
+                let offset = if layout.little_endian { step - 1 - i } else { i }
+                value = (value << 8) | data[at + offset].to_u32()
+            }
+            out.push(scale(value, red))
+            out.push(scale(value, green))
+            out.push(scale(value, blue))
+            out.push(255u8)
+        }
+    }
+    .Some(move out)
+}
+
+test "packed little-endian rows ignore the unused byte" {
+    let layout = Layout { bits: 32, pad: 32, little_endian: true, red: 0xff0000, green: 0xff00, blue: 0xff }
+    let data: Vec<u8> = [3u8, 2, 1, 99, 6, 5, 4, 0]
+    let .Some(rgba) = convert(layout, 2, 1, data.view_of()) else { assert false; return }
+    let expected: Vec<u8> = [1u8, 2, 3, 255, 4, 5, 6, 255]
+    assert std.bytes.eq(rgba.view_of(), expected.view_of())
+    assert convert(layout, 2, 2, data.view_of()).is_none()
+}
+
+test "byte order and scanline padding" {
+    for little in [false, true] {
+        let layout = Layout { bits: 24, pad: 32, little_endian: little, red: 0xff0000, green: 0xff00, blue: 0xff }
+        let data: Vec<u8> = if little {
+            [0u8, 0, 255, 42, 0, 255, 0, 42]
+        } else {
+            [255u8, 0, 0, 42, 0, 255, 0, 42]
+        }
+        let .Some(rgba) = convert(layout, 1, 2, data.view_of()) else { assert false; return }
+        let expected: Vec<u8> = [255u8, 0, 0, 255, 0, 255, 0, 255]
+        assert std.bytes.eq(rgba.view_of(), expected.view_of())
+    }
+}
+
+test "rgb565 scales each channel to full range" {
+    let layout = Layout { bits: 16, pad: 16, little_endian: true, red: 0xf800, green: 0x7e0, blue: 0x1f }
+    let data: Vec<u8> = [255u8, 255]
+    let .Some(rgba) = convert(layout, 1, 1, data.view_of()) else { assert false; return }
+    let expected: Vec<u8> = [255u8, 255, 255, 255]
+    assert std.bytes.eq(rgba.view_of(), expected.view_of())
+}
+
+test "invalid masks and oversized frames are rejected" {
+    let data = std.bytes.Bytes.zeroed(8)
+    for red in [0u32, 0xff, 0x550000] {
+        let layout = Layout { bits: 32, pad: 32, little_endian: true, red: red, green: 0xff00, blue: 0xff }
+        assert convert(layout, 1, 1, data.view_of()).is_none()
+    }
+    let layout = Layout { bits: 32, pad: 32, little_endian: true, red: 0xff0000, green: 0xff00, blue: 0xff }
+    assert convert(layout, 65535, 65535, data.view_of()).is_none()
+}

@@ -517,21 +517,21 @@ priv fn parse_setup(setup: std.bytes.Bytes, screen_number: u64, fd: i32) -> Disp
     }
 }
 
-priv fn Display.visual(d: Display, id: u32) -> Option<Visual> {
+fn Display.visual(d: Display, id: u32) -> Option<Visual> {
     for v in d.visuals.view_of() {
         if v.id == id { return .Some(v) }
     }
     .None
 }
 
-priv fn Display.format(d: Display, depth: u8) -> Option<Format> {
+fn Display.format(d: Display, depth: u8) -> Option<Format> {
     for f in d.formats.view_of() {
         if f.depth == depth { return .Some(f) }
     }
     .None
 }
 
-priv fn Display.generate_id(mut d: Display) -> u32 {
+fn Display.generate_id(mut d: Display) -> u32 {
     let id = d.id_base | (d.id_mask & d.next_id)
     d.next_id += 1
     id
@@ -591,10 +591,8 @@ priv fn next_packet(mut d: Display, timeout_ms: i32) -> Option<std.bytes.Bytes> 
             return .None
         }
         if n < 0i64 {
-            if d.inbuf.len() > 0 {
-                fail Unavailable {}
-            }
-            return .None
+            // The server closed the connection.
+            fail Unavailable {}
         }
         d.inbuf.push_bytes(scratch.view_range(0, n.to_u64()))
     }
@@ -628,13 +626,10 @@ priv fn call(mut d: Display, packet: std.bytes.Bytes) -> Option<std.bytes.Bytes>
 }
 
 /// Read queued X11 events without blocking. Returns the number available.
-pub fn poll_events(mut d: Display) -> u64 needs { std.os.Libc } {
+pub fn poll_events(mut d: Display) -> u64 needs { std.os.Libc } fails { Unavailable } {
     let count: u64 = 0
     loop {
-        let packet = next_packet(mut d, 0) catch {
-            Unavailable { .. } => return count
-        }
-        match packet {
+        match next_packet(mut d, 0)? {
             .Some(p) => {
                 d.events.push(p)
                 count += 1
@@ -693,6 +688,10 @@ priv fn change_window_attributes_request(id: u32, mask: u32, value: u32) -> std.
     packet.push_u32_le(mask)
     packet.push_u32_le(value)
     packet
+}
+
+pub fn select_events(id: u32, mask: u32) -> std.bytes.Bytes {
+    change_window_attributes_request(id, CW_EVENT_MASK, mask)
 }
 
 pub fn set_event_mask(mut d: Display, id: u32, mask: u32) needs { std.os.Libc } fails { Unavailable } {
