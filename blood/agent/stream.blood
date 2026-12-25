@@ -70,6 +70,10 @@ priv fn Session.send(mut s: Session, move message: protocol.Message) fails { pro
 }
 
 priv fn Session.destroy(mut s: Session) fails { protocol.Error } {
+    // A copy still waiting behind a frame would otherwise be lost.
+    if std.mem.take(mut s.copied) is .Some(text) {
+        s.send(protocol.Message.Clipboard(text.clone()))?
+    }
     s.send(protocol.Message.Destroy)?
     s.closing = true
 }

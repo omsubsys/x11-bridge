@@ -728,16 +728,16 @@ def check_clipboard_order(env, spawn):
             assert time.monotonic() < deadline, f"paste returned {result.stdout[:40]!r}"
             time.sleep(0.1)
 
-    def window_size():
-        info = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+    def window_size(window):
+        info = subprocess.check_output(["xwininfo", "-id", str(window)], env=env, text=True, timeout=5)
         fields = dict(line.strip().split(": ", 1) for line in info.splitlines() if ": " in line)
         return int(fields["Width"]), int(fields["Height"])
 
-    def sync(stream):
+    def sync(stream, window=None):
         """Two resizes: the agent has then handled every event queued before."""
         for size in ((602, 402), (600, 400)):
             stream.send(RESIZE, payload=struct.pack("<II", *size))
-            settle(lambda: window_size() == size, "resize was not applied")
+            settle(lambda: window_size(window or xid) == size, "resize was not applied")
 
     def drain(stream):
         """Every clipboard packet the agent still has for the consumer."""
@@ -753,6 +753,32 @@ def check_clipboard_order(env, spawn):
         stream.send(HELLO, window=0, payload=struct.pack("<I", capabilities))
         stream.frame()
         return stream
+
+    # A forged SelectionNotify must not send text nobody negotiated.
+    stream = Stream(env, xid, allow_input=True)
+    tree = subprocess.check_output(
+        ["xwininfo", "-root", "-children"], env=env, text=True, timeout=5)
+    hidden = [line.split()[0] for line in tree.splitlines() if "1x1+-1+-1" in line]
+    assert hidden, tree
+    for window in hidden:
+        forge = (
+            "class E(c.Structure): _fields_=[('type',c.c_int),('serial',c.c_ulong),"
+            "('send_event',c.c_int),('display',c.c_void_p),('requestor',c.c_ulong),"
+            "('selection',c.c_ulong),('target',c.c_ulong),('property',c.c_ulong),"
+            "('time',c.c_ulong),('pad',c.c_long*15)]\n"
+            "x.XInternAtom.restype=c.c_ulong\n"
+            "a=lambda n: c.c_ulong(x.XInternAtom(d,n,0))\n"
+            f"w=c.c_ulong({int(window, 16)}); p=a(b'X11_BRIDGE_CLIPBOARD'); u=a(b'UTF8_STRING')\n"
+            "x.XChangeProperty(d,w,p,u,8,0,b'forged',6)\n"
+            "e=E(type=31,requestor=w.value,selection=a(b'CLIPBOARD').value,target=u.value,property=p.value)\n"
+            "x.XSendEvent(d,w,0,0,c.byref(e)); x.XSync(d,0)\n"
+        )
+        server_query(env, "\n" + forge)
+    sync(stream)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", 7))
+    assert drain(stream) == [], "forged text reached the consumer"
+    assert stream.close() == 0
+    print("a forged selection reply is ignored")
 
     # A consumer without the capability is never sent guest text.
     stream = connect(7)
@@ -793,6 +819,30 @@ def check_clipboard_order(env, spawn):
     paste("newer consumer text")
     assert stream.close() == 0
     print("queued guest text is dropped by newer consumer text")
+
+    # The window goes away while a copy still waits behind a frame.
+    doomed = spawn(["xlogo", "-title", "blood-doomed", "-geometry", "600x400+10+10"])
+    doomed_id = wait_for_title(env, "blood-doomed")
+    stream = Stream(env, doomed_id, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    stream.frame()
+    drain(stream)
+    stream.send(PAUSE)
+    stream.send(RESUME)
+    assert select.select([stream.process.stdout], [], [], 10)[0], "no frame pending"
+    served = copy("copied before close", "-loops", "1")
+    served.wait(timeout=10)
+    sync(stream, doomed_id)
+    doomed.terminate()
+    doomed.wait(timeout=5)
+    received = []
+    while not received or received[-1][0] != DESTROY:
+        kind, _, _, payload = stream.read()
+        received.append((kind, payload))
+    assert (CLIPBOARD, b"copied before close") in received, "the copy was lost on close"
+    assert stream.process.wait(timeout=10) == 0
+    stream.close()
+    print("a waiting copy is sent before Destroy")
 
     # The guest already holds text and the consumer connects with its own.
     served = copy("already in the guest")

@@ -89,7 +89,7 @@ pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8], wante
                 c.request(mut d, event.load_u32_le(20))?
             }
         }
-    } else if kind == SELECTION_NOTIFY && event.load_u32_le(8) == c.window &&
+    } else if wanted && kind == SELECTION_NOTIFY && event.load_u32_le(8) == c.window &&
         event.load_u32_le(12) == c.selection && event.load_u32_le(20) != 0 {
         return c.take_reply(mut d)?
     } else if kind == SELECTION_REQUEST && event.load_u32_le(8) == c.window && event.load_u32_le(16) == c.selection {
