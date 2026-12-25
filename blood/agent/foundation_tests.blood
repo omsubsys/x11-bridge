@@ -1,0 +1,25 @@
+namespace agent
+
+test "protocol codec is reusable from the agent package" {
+    let h = protocol.Header { kind: 1, size: 4, generation: 7, window: 0 }
+    let wire = protocol.encode(h).get()?
+    assert protocol.decode(wire.view_of(), 4).is_some()
+}
+
+test "poll and fcntl wire the event loop" {
+    provide { std.os.Libc } {
+        let fds = std.os.poll_batch(0, std.os.POLLIN)
+        fds.items[1] = std.os.PollFd { fd: 1, events: std.os.POLLIN, revents: 0 }
+        let n = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), 0)?
+        assert n >= 0
+        let flags = std.os.Libc.fcntl(0, 3, 0)?
+        assert flags >= 0
+    }
+}
+
+test "timer measures capture pacing" {
+    provide { std.sys.Host } {
+        let t = std.time.Timer.start()
+        assert t.elapsed_ms() < 1000
+    }
+}

@@ -1,0 +1,232 @@
+namespace protocol
+
+pub const MAX_PAYLOAD: u32 = 33554432
+pub const HEADER_LEN: u64 = 32
+
+/// Failures consumers can tell apart. Invalid, Closed, Unsupported and Blocked
+/// stand in for the Rust client's InvalidData, NotConnected, Unsupported and
+/// WouldBlock. Rust's other I/O kinds have no equivalent: this package does no
+/// I/O, so truncation and remote agent errors are Invalid too.
+@derive(Copy, Eq)
+pub enum Error {
+    Invalid
+    Closed
+    Unsupported
+    Blocked
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Hello
+    Window
+    Destroy
+    Frame
+    Input
+    Pause
+    Resume
+    Error
+    Resize
+    Clipboard
+}
+
+pub fn Kind.wire(k: Kind) -> u16 {
+    match k {
+        .Hello => 1
+        .Window => 2
+        .Destroy => 3
+        .Frame => 4
+        .Input => 5
+        .Pause => 6
+        .Resume => 7
+        .Error => 8
+        .Resize => 9
+        .Clipboard => 10
+    }
+}
+
+pub fn Kind.from_wire(v: u16) -> Option<Kind> {
+    match v {
+        1 => .Some(.Hello)
+        2 => .Some(.Window)
+        3 => .Some(.Destroy)
+        4 => .Some(.Frame)
+        5 => .Some(.Input)
+        6 => .Some(.Pause)
+        7 => .Some(.Resume)
+        8 => .Some(.Error)
+        9 => .Some(.Resize)
+        10 => .Some(.Clipboard)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+pub struct Header {
+    pub kind: u16
+    pub size: u32
+    pub generation: u64
+    pub window: u64
+}
+
+@derive(Eq)
+pub struct Packet {
+    pub kind: Kind
+    pub generation: u64
+    pub window: u64
+    pub payload: Vec<u8>
+}
+
+priv fn valid(h: Header) -> bool {
+    if h.kind < 1 || h.kind > 10 || h.generation == 0 || h.size > MAX_PAYLOAD {
+        return false
+    }
+    // Only Hello and Error may omit window identity.
+    if h.window == 0 && h.kind != 1 && h.kind != 8 {
+        return false
+    }
+    // Destroy, Pause and Resume carry no body.
+    h.size == 0 || (h.kind != 3 && h.kind != 6 && h.kind != 7)
+}
+
+// Validate exactly one v1 header before allocating the body.
+pub fn decode(data: [u8], limit: u32) -> Option<Header> {
+    if data.len() != 32 || data.load_u32_le(0) != 0x4d414553 ||
+        data.load_u16_le(4) != 1 || data.load_u32_le(12) != 0 {
+        return .None
+    }
+    let h = Header {
+        kind: data.load_u16_le(6)
+        size: data.load_u32_le(8)
+        generation: data.load_u64_le(16)
+        window: data.load_u64_le(24)
+    }
+    if h.size > limit || !valid(h) { return .None }
+    .Some(h)
+}
+
+pub fn encode(h: Header) -> Option<Vec<u8>> {
+    if !valid(h) { return .None }
+    let out: Vec<u8> = b"SEAM"
+    out.push_u16_le(1)
+    out.push_u16_le(h.kind)
+    out.push_u32_le(h.size)
+    out.push_u32_le(0)
+    out.push_u64_le(h.generation)
+    out.push_u64_le(h.window)
+    .Some(move out)
+}
+
+/// Full packet validation, matching the Rust Packet::validate rules.
+priv fn validate(p: Packet) fails { Error } {
+    if p.generation == 0 || p.payload.len() > MAX_PAYLOAD.to_u64() {
+        fail .Invalid
+    }
+    if p.window == 0 && !(p.kind is .Hello | .Error) {
+        fail .Invalid
+    }
+    if p.kind is .Destroy | .Pause | .Resume {
+        if p.payload.len() != 0 { fail .Invalid }
+    }
+    if p.kind is .Frame {
+        let _ = p.frame_dims()?
+    }
+}
+
+/// Frame dimensions, rejecting zero, overflow and pixel-length mismatches
+/// before any multiplication can overflow.
+pub fn Packet.frame_dims(p: Packet) -> (u32, u32) fails { Error } {
+    if !(p.kind is .Frame) || p.payload.len() < 8 {
+        fail .Invalid
+    }
+    let w = p.payload.view_of().load_u32_le(0)
+    let h = p.payload.view_of().load_u32_le(4)
+    if w == 0 || h == 0 { fail .Invalid }
+    if h.to_u64() > (MAX_PAYLOAD - 8).to_u64() / 4 / w.to_u64() {
+        fail .Invalid
+    }
+    if w.to_u64() * h.to_u64() * 4 != p.payload.len() - 8 {
+        fail .Invalid
+    }
+    (w, h)
+}
+
+pub fn Packet.header(p: Packet) -> Header {
+    Header {
+        kind: p.kind.wire()
+        size: p.payload.len().to_u32()
+        generation: p.generation
+        window: p.window
+    }
+}
+
+/// Append one validated packet, header then payload.
+pub fn Packet.write(p: Packet, mut out: std.bytes.Bytes) fails { Error } {
+    validate(p)?
+    let .Some(header) = encode(p.header()) else { fail .Invalid }
+    out.push_bytes(header.view_of())
+    out.push_bytes(p.payload.view_of())
+}
+
+pub fn Packet.bytes(p: Packet) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    p.write(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incremental framing result. `Empty` is a clean EOF between packets;
+/// `Incomplete` needs more bytes; partial headers or bodies at EOF fail.
+pub enum Scan {
+    Empty
+    Incomplete
+    Ready { packet: Packet, consumed: u64 }
+}
+
+/// Validate the header and payload bounds before the body is consumed,
+/// mirroring Rust Packet::read_limited. `eof` marks the end of the stream.
+pub fn scan(data: [u8], eof: bool, limit: u32) -> Scan fails { Error } {
+    if data.len() == 0 {
+        if eof { return .Empty }
+        return .Incomplete
+    }
+    if data.len() < HEADER_LEN {
+        if eof { fail .Invalid }
+        return .Incomplete
+    }
+    let .Some(h) = decode(data[..HEADER_LEN], limit) else { fail .Invalid }
+    let total = HEADER_LEN + h.size.to_u64()
+    if data.len() < total {
+        if eof { fail .Invalid }
+        return .Incomplete
+    }
+    let .Some(kind) = Kind.from_wire(h.kind) else { fail .Invalid }
+    let packet = Packet {
+        kind: kind
+        generation: h.generation
+        window: h.window
+        payload: data[HEADER_LEN..total].to_vec()
+    }
+    validate(packet)?
+    .Ready { packet: packet, consumed: total }
+}
+
+/// Coordinates use a top-left origin and AppKit points, not backing pixels.
+/// Returns None for letterbox margins and invalid or nonfinite geometry.
+pub fn map_pointer(view: (f64, f64), remote: (u32, u32), point: (f64, f64)) -> Option<(u32, u32)> {
+    let vw = view.0
+    let vh = view.1
+    let rw = remote.0
+    let rh = remote.1
+    let x = point.0
+    let y = point.1
+    if !std.f64.is_finite(vw) || !std.f64.is_finite(vh) || !std.f64.is_finite(x) ||
+        !std.f64.is_finite(y) || vw <= 0.0 || vh <= 0.0 || rw == 0 || rh == 0 {
+        return .None
+    }
+    let scale = std.f64.min(vw / rw.to_f64(), vh / rh.to_f64())
+    let px = (x - (vw - rw.to_f64() * scale) / 2.0) / scale
+    let py = (y - (vh - rh.to_f64() * scale) / 2.0) / scale
+    if px < 0.0 || py < 0.0 || px >= rw.to_f64() || py >= rh.to_f64() {
+        return .None
+    }
+    .Some((px.floor().to_u32(), py.floor().to_u32()))
+}

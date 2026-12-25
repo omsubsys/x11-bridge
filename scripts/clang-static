@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+for argument do
+    case "$argument" in
+        -c|-S|-E|--version|-dumpmachine|-print-*) exec clang-16 "$@" ;;
+    esac
+done
+exec clang-16 -static "$@"

@@ -1,0 +1,1011 @@
+namespace x11
+
+const ATOM_STRING: u32 = 31
+const ATOM_WINDOW: u32 = 33
+const ATOM_WM_NAME: u32 = 39
+const CW_EVENT_MASK: u32 = 0x800
+const EVENT_MASK_NO_EVENT: u32 = 0
+const EVENT_MASK_STRUCTURE_NOTIFY: u32 = 0x20000
+const MAX_PACKET_BYTES: u64 = 67_108_864
+const MAX_SETUP_BYTES: u64 = 4_194_304
+const MAX_WINDOWS: u64 = 4096
+const TITLE_WORDS: u32 = 1024
+const AUTH_NAME: str = "MIT-MAGIC-COOKIE-1"
+const FAMILY_LOCAL: u16 = 256
+const FAMILY_WILD: u16 = 65535
+const POLLIN: i16 = 1
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i32 = 2048
+const EAGAIN: i32 = 11
+const EINTR: i32 = 4
+
+@derive(Copy)
+pub struct Unavailable {}
+
+@derive(Copy)
+pub struct Visual {
+    pub id: u32
+    pub class: u8
+    pub red_mask: u32
+    pub green_mask: u32
+    pub blue_mask: u32
+}
+
+@derive(Copy)
+pub struct Format {
+    pub depth: u8
+    pub bits: u8
+    pub pad: u8
+}
+
+@derive(Copy)
+pub struct Geometry {
+    pub depth: u8
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+    pub border: u16
+}
+
+@derive(Copy)
+pub struct Attributes {
+    pub class: u16
+    pub visual: u32
+    pub map_state: u8
+    pub override_redirect: u8
+}
+
+pub struct PropReply {
+    pub typ: u32
+    pub format: u8
+    pub bytes_after: u32
+    pub value: std.bytes.Bytes
+}
+
+pub struct Window {
+    pub id: u32
+    pub width: u16
+    pub height: u16
+    pub title: str
+}
+
+pub struct Display {
+    priv fd: i32
+    pub root: u32
+    priv root_visual: u32
+    pub screen_width: u16
+    pub screen_height: u16
+    pub image_byte_order: u8
+    priv formats: Vec<Format>
+    priv visuals: Vec<Visual>
+    pub min_keycode: u8
+    pub max_keycode: u8
+    pub max_request_bytes: u64
+    priv id_base: u32
+    priv id_mask: u32
+    priv next_id: u32
+    priv sequence: u16
+    priv events: Vec<std.bytes.Bytes>
+    priv inbuf: std.bytes.Bytes
+    priv last_error: u8
+}
+
+pub fn Display.closed() -> Display {
+    Display {
+        fd: -1
+        root: 0
+        root_visual: 0
+        screen_width: 0
+        screen_height: 0
+        image_byte_order: 0
+        formats: Vec.new<Format>()
+        visuals: Vec.new<Visual>()
+        min_keycode: 0
+        max_keycode: 0
+        max_request_bytes: 0
+        id_base: 0
+        id_mask: 0
+        next_id: 0
+        sequence: 0
+        events: Vec.new<std.bytes.Bytes>()
+        inbuf: std.bytes.Bytes.new()
+        last_error: 0
+    }
+}
+
+pub fn Display.is_open(d: Display) -> bool {
+    d.fd >= 0
+}
+
+pub fn local_display(display: str) -> bool {
+    parse_display(display).is_some()
+}
+
+@derive(Copy)
+priv struct DisplayAddr {
+    number: u64
+    screen: u64
+}
+
+priv fn parse_display(display: str) -> Option<DisplayAddr> {
+    let length = display.len()
+    if length < 2 || display.byte(0) != ':' {
+        return .None
+    }
+    let at: u64 = 1
+    let start = at
+    let number: u64 = 0
+    while at < length && display.byte(at) != '.' {
+        let c = display.byte(at)
+        if c < '0' || c > '9' || at - start >= 5 {
+            return .None
+        }
+        number = number * 10 + (c - '0').to_u64()
+        at += 1
+    }
+    if at == start {
+        return .None
+    }
+    let screen: u64 = 0
+    if at < length {
+        at += 1
+        let screen_start = at
+        while at < length {
+            let c = display.byte(at)
+            if c < '0' || c > '9' || at - screen_start >= 5 {
+                return .None
+            }
+            screen = screen * 10 + (c - '0').to_u64()
+            at += 1
+        }
+        if at == screen_start {
+            return .None
+        }
+    }
+    .Some(DisplayAddr { number: number, screen: screen })
+}
+
+priv fn close_raw(fd: i32) needs { std.os.Libc } {
+    std.os.close_quiet(move std.os.from_raw(fd))
+}
+
+pub fn close(mut d: Display) needs { std.os.Libc } {
+    if d.fd >= 0 {
+        close_raw(d.fd)
+        d.fd = -1
+    }
+    d.events.clear()
+    d.inbuf.clear()
+}
+
+pub fn open(display: str) -> Option<Display> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let d = open_inner(display) catch {
+        Unavailable { .. } => return .None
+    }
+    .Some(d)
+}
+
+priv fn open_inner(display: str) -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Unavailable } {
+    let .Some(addr) = parse_display(display) else { fail Unavailable {} }
+    let path: str = "/tmp/.X11-unix/X"
+    std.text.push_u64(mut path, addr.number)
+    let socket = std.os.unix_connect(path) catch {
+        std.os.Errno { .. } => fail Unavailable {}
+    }
+    let fd = std.os.into_raw(socket)
+    errdefer close_raw(fd)
+    // Non-blocking reads let one loop serve both the X socket and stdin.
+    let flags = std.os.Libc.fcntl(fd, F_GETFL, 0) catch {
+        std.os.Errno { .. } => fail Unavailable {}
+    }
+    let _ = std.os.Libc.fcntl(fd, F_SETFL, flags | O_NONBLOCK) catch {
+        std.os.Errno { .. } => fail Unavailable {}
+    }
+    let cookie = read_cookie(addr.number)
+    send_handshake(fd, cookie)?
+    let setup = read_setup(fd)?
+    let d = parse_setup(setup, addr.screen, fd)?
+    d
+}
+
+priv fn authority_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XAUTHORITY") {
+        .Some(path) => return .Some(path)
+        .None => ()
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => .Some(std.path.join(home, ".Xauthority"))
+        .None => .None
+    }
+}
+
+priv fn read_cookie(display_number: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = authority_path() else { return .None }
+    let file = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let hostname = read_hostname()
+    find_cookie(file.view_of(), hostname.view_of(), display_number)
+}
+
+/// The kernel's node name, as gethostname reports it; empty when unreadable.
+priv fn read_hostname() -> Vec<u8> needs { std.sys.Fs } {
+    let name = std.sys.Fs.read("/proc/sys/kernel/hostname") catch {
+        std.sys.IoError { .. } => return Vec.new<u8>()
+    }
+    if name.len() > 0 && name[name.len() - 1] == '\n' {
+        let _ = name.pop() ?? 0u8
+    }
+    name
+}
+
+priv fn bytes_eq_str(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() {
+        return false
+    }
+    for index in 0..bytes.len() {
+        if bytes[index] != text.byte(index) {
+            return false
+        }
+    }
+    true
+}
+
+/// Pick the first entry for this local display, with the matching rules of
+/// x11rb: a local entry for this host or a wildcard entry, and an empty
+/// display number matches any display.
+priv fn find_cookie(data: [u8], hostname: [u8], display_number: u64) -> Option<Vec<u8>> {
+    let display: str = ""
+    std.text.push_u64(mut display, display_number)
+    let at: u64 = 0
+    while at + 2 <= data.len() {
+        let family = std.bytes.load_u16_be(data, at)
+        at += 2
+        if at + 2 > data.len() {
+            return .None
+        }
+        let address_len = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+        if at + address_len > data.len() {
+            return .None
+        }
+        let address = data[at..at + address_len]
+        at += address_len
+        if at + 2 > data.len() {
+            return .None
+        }
+        let display_len = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+        if at + display_len > data.len() {
+            return .None
+        }
+        let display_bytes = data[at..at + display_len]
+        at += display_len
+        if at + 2 > data.len() {
+            return .None
+        }
+        let name_len = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+        if at + name_len > data.len() {
+            return .None
+        }
+        let name_bytes = data[at..at + name_len]
+        at += name_len
+        if at + 2 > data.len() {
+            return .None
+        }
+        let value_len = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+        if at + value_len > data.len() {
+            return .None
+        }
+        let value_bytes = data[at..at + value_len]
+        at += value_len
+        let matches_host = family == FAMILY_WILD ||
+            (family == FAMILY_LOCAL && std.bytes.eq(address, hostname))
+        let matches_display = display_bytes.len() == 0 || bytes_eq_str(display_bytes, display)
+        if matches_host && matches_display && bytes_eq_str(name_bytes, AUTH_NAME) {
+            return .Some(value_bytes.to_vec())
+        }
+    }
+    .None
+}
+
+priv fn pad4(mut bytes: std.bytes.Bytes, length: u64) {
+    let rem = length % 4
+    if rem != 0 {
+        let pad = 4 - rem
+        let index: u64 = 0
+        while index < pad {
+            bytes.push_byte(0)
+            index += 1
+        }
+    }
+}
+
+priv fn padded4(length: u64) -> u64 {
+    let rem = length % 4
+    if rem == 0 {
+        length
+    } else {
+        length + (4 - rem)
+    }
+}
+
+priv fn write_all_raw(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Unavailable } {
+    std.os.write_raw_all(fd, bytes) catch {
+        std.os.Errno { .. } => fail Unavailable {}
+    }
+}
+
+/// Read whatever is available now. Returns 0 when nothing is ready, -1 at EOF.
+priv fn read_available(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 needs { std.os.Libc } fails { Unavailable } {
+    loop {
+        let fds = std.os.poll_batch(fd, POLLIN)
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+            std.os.Errno { code } => if code == EINTR { continue } else { fail Unavailable {} }
+        }
+        if ready < 0 {
+            fail Unavailable {}
+        }
+        if ready == 0 || (fds.items[0].revents & POLLIN) == 0 {
+            return 0
+        }
+        let rc = std.os.Libc.read(fd, mut buf) catch {
+            std.os.Errno { code } => {
+                if code == EINTR || code == EAGAIN { continue }
+                fail Unavailable {}
+            }
+        }
+        if rc == 0i64 {
+            return -1
+        }
+        return rc
+    }
+}
+
+priv fn read_exact_blocking(fd: i32, mut buf: std.bytes.Bytes, from: u64, count: u64) needs { std.os.Libc } fails { Unavailable } {
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let at: u64 = 0
+    while at < count {
+        let want = std.num.min(count - at, 65536)
+        let dst = scratch.slice_mut(0, want)
+        let n = read_available(fd, mut dst, -1)?
+        if n <= 0i64 {
+            fail Unavailable {}
+        }
+        let chunk = scratch.view_range(0, n.to_u64())
+        buf.copy_from_slice(from + at, chunk, 0, n.to_u64())
+        at += n.to_u64()
+    }
+}
+
+priv fn send_handshake(fd: i32, cookie: Option<Vec<u8>>) needs { std.os.Libc } fails { Unavailable } {
+    let request = std.bytes.Bytes.with_capacity(64)
+    request.push_byte(0x6c)
+    request.push_byte(0)
+    request.push_u16_le(11)
+    request.push_u16_le(0)
+    if cookie is .Some(data) {
+        request.push_u16_le(AUTH_NAME.len().to_u16())
+        request.push_u16_le(data.len().to_u16())
+        request.push_u16_le(0)
+        request.push_str(AUTH_NAME)
+        pad4(mut request, AUTH_NAME.len())
+        request.push_bytes(data.view_of())
+        pad4(mut request, data.len())
+    } else {
+        request.push_u16_le(0)
+        request.push_u16_le(0)
+        request.push_u16_le(0)
+    }
+    write_all_raw(fd, request.view_of())?
+}
+
+priv fn read_setup(fd: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
+    let setup = std.bytes.Bytes.zeroed(8)
+    read_exact_blocking(fd, mut setup, 0, 8)?
+    if setup.byte(0) != 1u8 {
+        fail Unavailable {}
+    }
+    let words = std.bytes.load_u16_le(setup.view_of(), 6).to_u64()
+    let extra = words * 4
+    if extra > MAX_SETUP_BYTES {
+        fail Unavailable {}
+    }
+    if extra > 0 {
+        setup.resize(8 + extra, 0)
+        read_exact_blocking(fd, mut setup, 8, extra)?
+    }
+    setup
+}
+
+priv fn parse_setup(setup: std.bytes.Bytes, screen_number: u64, fd: i32) -> Display fails { Unavailable } {
+    let view = setup.view_of()
+    if setup.len() < 40 {
+        fail Unavailable {}
+    }
+    let max_request_words = std.bytes.load_u16_le(view, 26).to_u64()
+    let roots_len = view[28].to_u64()
+    let formats_len = view[29].to_u64()
+    let image_byte_order = view[30]
+    let min_keycode = view[34]
+    let max_keycode = view[35]
+    let id_base = std.bytes.load_u32_le(view, 12)
+    let id_mask = std.bytes.load_u32_le(view, 16)
+    let vendor_len = std.bytes.load_u16_le(view, 24).to_u64()
+    let formats_at: u64 = 40 + padded4(vendor_len)
+    if formats_at + formats_len * 8 > setup.len() || screen_number >= roots_len {
+        fail Unavailable {}
+    }
+    let formats = Vec.with_capacity<Format>(formats_len)
+    for index in 0..formats_len {
+        let at = formats_at + index * 8
+        formats.push(Format { depth: view[at], bits: view[at + 1], pad: view[at + 2] })
+    }
+    let at = formats_at + formats_len * 8
+    let position = at
+    let index: u64 = 0
+    let root: u32 = 0
+    let root_visual: u32 = 0
+    let screen_width: u16 = 0
+    let screen_height: u16 = 0
+    let visuals = Vec.new<Visual>()
+    while index < roots_len {
+        if position + 40 > setup.len() {
+            fail Unavailable {}
+        }
+        let this_root = std.bytes.load_u32_le(view, position)
+        let this_visual = std.bytes.load_u32_le(view, position + 32)
+        let this_width = std.bytes.load_u16_le(view, position + 20)
+        let this_height = std.bytes.load_u16_le(view, position + 22)
+        let depths = view[position + 39].to_u64()
+        position += 40
+        let depth_index: u64 = 0
+        while depth_index < depths {
+            if position + 8 > setup.len() {
+                fail Unavailable {}
+            }
+            let visual_count = std.bytes.load_u16_le(view, position + 2).to_u64()
+            let block = 8 + visual_count * 24
+            if position + block > setup.len() {
+                fail Unavailable {}
+            }
+            if index == screen_number {
+                let visual_index: u64 = 0
+                while visual_index < visual_count {
+                    let at = position + 8 + visual_index * 24
+                    visuals.push(Visual {
+                        id: std.bytes.load_u32_le(view, at)
+                        class: view[at + 4]
+                        red_mask: std.bytes.load_u32_le(view, at + 8)
+                        green_mask: std.bytes.load_u32_le(view, at + 12)
+                        blue_mask: std.bytes.load_u32_le(view, at + 16)
+                    })
+                    visual_index += 1
+                }
+            }
+            position += block
+            depth_index += 1
+        }
+        if index == screen_number {
+            root = this_root
+            root_visual = this_visual
+            screen_width = this_width
+            screen_height = this_height
+        }
+        index += 1
+    }
+    if root == 0 {
+        fail Unavailable {}
+    }
+    Display {
+        fd: fd
+        root: root
+        root_visual: root_visual
+        screen_width: screen_width
+        screen_height: screen_height
+        image_byte_order: image_byte_order
+        formats: formats
+        visuals: visuals
+        min_keycode: min_keycode
+        max_keycode: max_keycode
+        max_request_bytes: max_request_words * 4
+        id_base: id_base
+        id_mask: id_mask
+        next_id: 0
+        sequence: 0
+        events: Vec.new<std.bytes.Bytes>()
+        inbuf: std.bytes.Bytes.new()
+        last_error: 0
+    }
+}
+
+priv fn Display.visual(d: Display, id: u32) -> Option<Visual> {
+    for v in d.visuals.view_of() {
+        if v.id == id { return .Some(v) }
+    }
+    .None
+}
+
+priv fn Display.format(d: Display, depth: u8) -> Option<Format> {
+    for f in d.formats.view_of() {
+        if f.depth == depth { return .Some(f) }
+    }
+    .None
+}
+
+priv fn Display.generate_id(mut d: Display) -> u32 {
+    let id = d.id_base | (d.id_mask & d.next_id)
+    d.next_id += 1
+    id
+}
+
+pub fn Display.last_error(d: Display) -> u8 {
+    d.last_error
+}
+
+priv fn bump_sequence(mut d: Display) -> u16 {
+    if d.sequence == 65535u16 {
+        d.sequence = 0u16
+    } else {
+        d.sequence += 1u16
+    }
+    d.sequence
+}
+
+priv fn send_request(mut d: Display, packet: std.bytes.Bytes) -> u16 needs { std.os.Libc } fails { Unavailable } {
+    if packet.len() < 4 || packet.len() % 4 != 0 {
+        fail Unavailable {}
+    }
+    let words = packet.len() / 4
+    if words > 65535 || packet.len() > d.max_request_bytes {
+        fail Unavailable {}
+    }
+    let sequence = bump_sequence(mut d)
+    write_all_raw(d.fd, packet.view_of())?
+    sequence
+}
+
+/// Parse one complete packet from the buffered stream. None means no complete
+/// packet is available; a partial packet at EOF fails.
+priv fn next_packet(mut d: Display, timeout_ms: i32) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    loop {
+        if d.inbuf.len() >= 32 {
+            let kind = d.inbuf.byte(0)
+            let total: u64 = 32
+            if kind == 1u8 || kind == 35u8 {
+                let words = std.bytes.load_u32_le(d.inbuf.view_of(), 4).to_u64()
+                if words > MAX_PACKET_BYTES / 4 {
+                    fail Unavailable {}
+                }
+                total += words * 4
+            }
+            if d.inbuf.len() >= total {
+                let packet = std.bytes.Bytes.new()
+                packet.push_bytes(d.inbuf.view_range(0, total))
+                d.inbuf.consume(total)
+                return .Some(packet)
+            }
+        }
+        let dst = scratch.slice_mut(0, 65536)
+        let n = read_available(d.fd, mut dst, timeout_ms)?
+        if n == 0i64 {
+            return .None
+        }
+        if n < 0i64 {
+            if d.inbuf.len() > 0 {
+                fail Unavailable {}
+            }
+            return .None
+        }
+        d.inbuf.push_bytes(scratch.view_range(0, n.to_u64()))
+    }
+}
+
+/// Send a request and wait for its reply. Errors return None and set
+/// last_error; unrelated events queue for take_events.
+priv fn call(mut d: Display, packet: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
+    let sequence = send_request(mut d, packet)?
+    loop {
+        let .Some(reply_packet) = next_packet(mut d, -1)? else {
+            fail Unavailable {}
+        }
+        let kind = reply_packet.byte(0)
+        let response_sequence = std.bytes.load_u16_le(reply_packet.view_of(), 2)
+        if kind == 0u8 {
+            if response_sequence == sequence {
+                d.last_error = reply_packet.byte(1)
+                return .None
+            }
+            continue
+        }
+        if kind == 1u8 {
+            if response_sequence == sequence {
+                return .Some(reply_packet)
+            }
+            continue
+        }
+        d.events.push(reply_packet)
+    }
+}
+
+/// Read queued X11 events without blocking. Returns the number available.
+pub fn poll_events(mut d: Display) -> u64 needs { std.os.Libc } {
+    let count: u64 = 0
+    loop {
+        let packet = next_packet(mut d, 0) catch {
+            Unavailable { .. } => return count
+        }
+        match packet {
+            .Some(p) => {
+                d.events.push(p)
+                count += 1
+            }
+            .None => return count
+        }
+    }
+}
+
+pub fn take_events(mut d: Display) -> Vec<std.bytes.Bytes> {
+    let events = std.mem.take(mut d.events)
+    events
+}
+
+pub fn event_kind(packet: [u8]) -> u8 {
+    packet[0] & 0x7fu8
+}
+
+priv fn set_length(mut packet: std.bytes.Bytes) {
+    let words = (packet.len() / 4).to_u16()
+    packet.put_u16_le(2, words)
+}
+
+priv fn intern_atom_request(name: str, only_if_exists: bool) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(8 + name.len())
+    packet.push_byte(16)
+    packet.push_byte(if only_if_exists { 1u8 } else { 0u8 })
+    packet.push_u16_le(0)
+    packet.push_u16_le(name.len().to_u16())
+    packet.push_u16_le(0)
+    packet.push_str(name)
+    pad4(mut packet, name.len())
+    set_length(mut packet)
+    packet
+}
+
+pub fn intern_atom(mut d: Display, name: str) -> u32 needs { std.os.Libc } fails { Unavailable } {
+    let packet = intern_atom_request(name, false)
+    let .Some(reply_packet) = call(mut d, packet)? else { fail Unavailable {} }
+    if reply_packet.len() < 12 {
+        fail Unavailable {}
+    }
+    let atom = std.bytes.load_u32_le(reply_packet.view_of(), 8)
+    if atom == 0u32 {
+        fail Unavailable {}
+    }
+    atom
+}
+
+priv fn change_window_attributes_request(id: u32, mask: u32, value: u32) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(16)
+    packet.push_byte(2)
+    packet.push_byte(0)
+    packet.push_u16_le(4)
+    packet.push_u32_le(id)
+    packet.push_u32_le(mask)
+    packet.push_u32_le(value)
+    packet
+}
+
+pub fn set_event_mask(mut d: Display, id: u32, mask: u32) needs { std.os.Libc } fails { Unavailable } {
+    let packet = change_window_attributes_request(id, CW_EVENT_MASK, mask)
+    let _ = send_request(mut d, packet)?
+}
+
+priv fn get_window_attributes_request(id: u32) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(3)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_u32_le(id)
+    packet
+}
+
+pub fn get_window_attributes(mut d: Display, id: u32) -> Option<Attributes> needs { std.os.Libc } fails { Unavailable } {
+    let packet = get_window_attributes_request(id)
+    let .Some(reply) = call(mut d, packet)? else { return .None }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    let view = reply.view_of()
+    .Some(Attributes {
+        class: std.bytes.load_u16_le(view, 12)
+        visual: std.bytes.load_u32_le(view, 8)
+        map_state: view[26]
+        override_redirect: view[27]
+    })
+}
+
+priv fn get_geometry_request(id: u32) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(14)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_u32_le(id)
+    packet
+}
+
+pub fn get_geometry(mut d: Display, id: u32) -> Option<Geometry> needs { std.os.Libc } fails { Unavailable } {
+    let packet = get_geometry_request(id)
+    let .Some(reply) = call(mut d, packet)? else { return .None }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    let view = reply.view_of()
+    .Some(Geometry {
+        depth: view[1]
+        x: std.bytes.load_u16_le(view, 12).to_i16()
+        y: std.bytes.load_u16_le(view, 14).to_i16()
+        width: std.bytes.load_u16_le(view, 16)
+        height: std.bytes.load_u16_le(view, 18)
+        border: std.bytes.load_u16_le(view, 20)
+    })
+}
+
+priv fn query_tree_request(root: u32) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(15)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_u32_le(root)
+    packet
+}
+
+priv fn get_property_request(window: u32, property: u32, typ: u32, long_length: u32, delete: bool) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(24)
+    packet.push_byte(20)
+    packet.push_byte(if delete { 1u8 } else { 0u8 })
+    packet.push_u16_le(6)
+    packet.push_u32_le(window)
+    packet.push_u32_le(property)
+    packet.push_u32_le(typ)
+    packet.push_u32_le(0)
+    packet.push_u32_le(long_length)
+    packet
+}
+
+pub fn get_property(mut d: Display, window: u32, property: u32, typ: u32, long_length: u32, delete: bool) -> Option<PropReply> needs { std.os.Libc } fails { Unavailable } {
+    let packet = get_property_request(window, property, typ, long_length, delete)
+    let .Some(reply) = call(mut d, packet)? else { return .None }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    let view = reply.view_of()
+    let format = reply.byte(1)
+    let value_len = std.bytes.load_u32_le(view, 16).to_u64()
+    let raw_length = if format == 8u8 {
+        value_len
+    } else if format == 16u8 {
+        value_len * 2
+    } else if format == 32u8 {
+        value_len * 4
+    } else {
+        0
+    }
+    let available = if reply.len() > 32 { reply.len() - 32 } else { 0 }
+    let length = if raw_length < available { raw_length } else { available }
+    let value = std.bytes.Bytes.new()
+    value.push_bytes(reply.view_range(32, 32 + length))
+    .Some(PropReply {
+        typ: std.bytes.load_u32_le(view, 8)
+        format: format
+        bytes_after: std.bytes.load_u32_le(view, 12)
+        value: value
+    })
+}
+
+priv fn get_input_focus_request() -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(4)
+    packet.push_byte(43)
+    packet.push_byte(0)
+    packet.push_u16_le(1)
+    packet
+}
+
+pub fn get_input_focus(mut d: Display) -> u32 needs { std.os.Libc } fails { Unavailable } {
+    let packet = get_input_focus_request()
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    if reply.len() < 12 {
+        fail Unavailable {}
+    }
+    std.bytes.load_u32_le(reply.view_of(), 8)
+}
+
+/// Synchronize: the reply to GetInputFocus proves prior requests were processed.
+pub fn sync(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
+    let _ = get_input_focus(mut d)?
+}
+
+priv fn fetch_ids(mut d: Display) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
+    let clients = intern_atom(mut d, "_NET_CLIENT_LIST")?
+    let clients_request = get_property_request(d.root, clients, ATOM_WINDOW, MAX_WINDOWS.to_u32(), false)
+    let .Some(clients) = call(mut d, clients_request)? else { fail Unavailable {} }
+    if clients.len() < 32 {
+        fail Unavailable {}
+    }
+    let clients_view = clients.view_of()
+    if std.bytes.load_u32_le(clients_view, 12) != 0u32 {
+        fail Unavailable {}
+    }
+    if clients.byte(1) != 32u8 {
+        fail Unavailable {}
+    }
+    let value_len = std.bytes.load_u32_le(clients_view, 16).to_u64()
+    if value_len > MAX_WINDOWS || 32 + value_len * 4 > clients.len() {
+        fail Unavailable {}
+    }
+    let ids = Vec.with_capacity<u32>(value_len)
+    for index in 0..value_len {
+        ids.push(std.bytes.load_u32_le(clients_view, 32 + index * 4))
+    }
+    ids
+}
+
+/// Read a window title, preferring _NET_WM_NAME/UTF8_STRING over WM_NAME.
+pub fn window_title(mut d: Display, id: u32) -> Option<str> needs { std.os.Libc } fails { Unavailable } {
+    let title_atom = intern_atom(mut d, "_NET_WM_NAME")?
+    let utf8_atom = intern_atom(mut d, "UTF8_STRING")?
+    let title_request = get_property_request(id, title_atom, utf8_atom, TITLE_WORDS, false)
+    let .Some(first_reply) = call(mut d, title_request)? else { return .None }
+    let first_type = std.bytes.load_u32_le(first_reply.view_of(), 8)
+    let title_reply = if first_type == 0u32 {
+        let fallback_request = get_property_request(id, ATOM_WM_NAME, ATOM_STRING, TITLE_WORDS, false)
+        let .Some(fallback) = call(mut d, fallback_request)? else { return .None }
+        fallback
+    } else {
+        first_reply
+    }
+    let format = title_reply.byte(1)
+    let title_view = title_reply.view_of()
+    let value_len = std.bytes.load_u32_le(title_view, 16).to_u64()
+    let raw_length = if format == 8u8 {
+        value_len
+    } else if format == 16u8 {
+        value_len * 2
+    } else if format == 32u8 {
+        value_len * 4
+    } else {
+        0
+    }
+    let available = if title_reply.len() > 32 { title_reply.len() - 32 } else { 0 }
+    let title_length = if raw_length < available { raw_length } else { available }
+    .Some(std.text.from_utf8_lossy(title_reply.view_range(32, 32 + title_length)))
+}
+
+/// Enumerate every _NET_CLIENT_LIST window, minimised ones included, in the
+/// window manager's order. Windows whose geometry or title fails are skipped.
+pub fn catalogue(mut d: Display) -> Vec<Window> needs { std.os.Libc } fails { Unavailable } {
+    let ids = fetch_ids(mut d)?
+    let windows = Vec.new<Window>()
+    for id in ids.view_of() {
+        let .Some(geometry) = get_geometry(mut d, id)? else { continue }
+        let .Some(title) = window_title(mut d, id)? else { continue }
+        windows.push(Window { id: id, width: geometry.width, height: geometry.height, title: title })
+    }
+    windows
+}
+
+priv fn push_field(mut data: std.bytes.Bytes, value: str) {
+    data.push_u16_be(value.len().to_u16())
+    data.push_str(value)
+}
+
+priv fn push_entry(mut data: std.bytes.Bytes, family: u16, host: str, number: str, secret: str) {
+    data.push_u16_be(family)
+    push_field(mut data, host)
+    push_field(mut data, number)
+    push_field(mut data, AUTH_NAME)
+    push_field(mut data, secret)
+}
+
+priv fn cookie_is(data: [u8], display_number: u64, secret: str) -> bool {
+    let host = std.bytes.of_str("guest")
+    let .Some(cookie) = find_cookie(data, host.view_of(), display_number) else { return false }
+    let expected = std.bytes.of_str(secret)
+    std.bytes.eq(cookie.view_of(), expected.view_of())
+}
+
+test "authority cookie matches display and protocol name" {
+    let data = std.bytes.Bytes.new()
+    push_entry(mut data, FAMILY_LOCAL, "guest", "99", "secret")
+    assert cookie_is(data.view_of(), 99, "secret")
+    let host = std.bytes.of_str("guest")
+    assert find_cookie(data.view_of(), host.view_of(), 100).is_none()
+}
+
+test "authority cookie skips entries for other hosts and families" {
+    let data = std.bytes.Bytes.new()
+    push_entry(mut data, FAMILY_LOCAL, "old-host", "99", "stale")
+    // An IPv4 entry never matches a local connection, whatever its address.
+    push_entry(mut data, 0, "guest", "99", "tcp")
+    let host = std.bytes.of_str("guest")
+    assert find_cookie(data.view_of(), host.view_of(), 99).is_none()
+    push_entry(mut data, FAMILY_LOCAL, "guest", "99", "right")
+    assert cookie_is(data.view_of(), 99, "right")
+}
+
+test "authority cookie accepts wildcard family and empty display number" {
+    let wild = std.bytes.Bytes.new()
+    push_entry(mut wild, FAMILY_WILD, "", "99", "wild")
+    assert cookie_is(wild.view_of(), 99, "wild")
+    let any = std.bytes.Bytes.new()
+    push_entry(mut any, FAMILY_LOCAL, "guest", "", "any")
+    assert cookie_is(any.view_of(), 99, "any")
+    assert cookie_is(any.view_of(), 0, "any")
+}
+
+test "local display requires a local X11 address" {
+    assert local_display(":0")
+    assert local_display(":99.0")
+    assert !local_display(":")
+    assert !local_display(":99.")
+    assert !local_display("localhost:99")
+}
+
+test "setup parsing extracts screens, visuals and formats" {
+    let extra = std.bytes.Bytes.new()
+    extra.push_str("Test")
+    // One pixmap format: depth 24, 32 bits, 32-bit scanline pad.
+    extra.push_bytes([24u8, 32, 32, 0, 0, 0, 0, 0])
+    // One screen: 1024x768, root 0x111, root visual 0x21, one depth.
+    let screen = std.bytes.Bytes.zeroed(40)
+    screen.put_u32_le(0, 0x111)
+    screen.put_u16_le(20, 1024)
+    screen.put_u16_le(22, 768)
+    screen.put_u32_le(32, 0x21)
+    screen.set(38, 24)
+    screen.set(39, 1)
+    extra.push_bytes(screen.view_of())
+    // Depth 24 with two visuals.
+    extra.push_bytes([24u8, 0, 2, 0, 0, 0, 0, 0])
+    for id in [0x21u32, 0x22] {
+        let visual = std.bytes.Bytes.zeroed(24)
+        visual.put_u32_le(0, id)
+        visual.set(4, 4)
+        visual.put_u32_le(8, 0xff0000)
+        visual.put_u32_le(12, 0xff00)
+        visual.put_u32_le(16, 0xff)
+        extra.push_bytes(visual.view_of())
+    }
+    let full = std.bytes.Bytes.zeroed(40)
+    full.set(0, 1)
+    full.put_u32_le(12, 0x00200000)
+    full.put_u32_le(16, 0x001fffff)
+    full.put_u16_le(24, 4)
+    full.put_u16_le(26, 65535)
+    full.set(28, 1)
+    full.set(29, 1)
+    full.set(30, 0)
+    full.set(34, 8)
+    full.set(35, 255)
+    full.push_bytes(extra.view_of())
+    full.put_u16_le(6, ((full.len() - 8) / 4).to_u16())
+    let d = parse_setup(full, 0, -1)?
+    assert d.root == 0x111
+    assert d.screen_width == 1024 && d.screen_height == 768
+    assert d.min_keycode == 8 && d.max_keycode == 255
+    assert d.max_request_bytes == 65535 * 4
+    assert d.image_byte_order == 0
+    let .Some(format) = d.format(24) else { assert false; return }
+    assert format.bits == 32 && format.pad == 32
+    let .Some(visual) = d.visual(0x21) else { assert false; return }
+    assert visual.class == 4 && visual.red_mask == 0xff0000
+    assert d.visual(0x22).is_some()
+    assert d.visual(0x99).is_none()
+    assert d.generate_id() == 0x00200000
+    assert d.generate_id() == 0x00200001
+}

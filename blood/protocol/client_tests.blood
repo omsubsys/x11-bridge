@@ -1,0 +1,298 @@
+namespace protocol
+
+priv fn wire(move messages: Vec<(u64, u64, Message)>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for item in move messages {
+        let g = item.0
+        let w = item.1
+        let m = item.2
+        Message.packet(move m, g, w)?.write(mut out)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hello(caps: u32) -> (u64, u64, Message) {
+    (7, 0, .Hello { capabilities: caps })
+}
+
+priv fn window() -> (u64, u64, Message) {
+    (7, 1, .Window { width: 1, height: 1, title: "fixture" })
+}
+
+priv fn frame() -> (u64, u64, Message) {
+    (7, 1, .Frame { width: 1, height: 1, rgba: [255u8, 0, 0, 255] })
+}
+
+priv fn connect_rejects(move input: Vec<u8>, required: u32, optional: u32) -> bool {
+    try {
+        let _ = Session.connect(move input, required, optional)?
+        false
+    } catch {
+        Error.Invalid | Error.Closed | Error.Unsupported | Error.Blocked => true
+    }
+}
+
+priv fn next_event_rejects(mut s: Session) -> bool {
+    try {
+        let _ = s.next_event()?
+        false
+    } catch {
+        Error.Invalid | Error.Closed | Error.Unsupported | Error.Blocked => true
+    }
+}
+
+priv fn input_error(mut s: Session, move i: Input) -> Option<Error> {
+    try {
+        s.input(move i)?
+        .None
+    } catch {
+        Error.Invalid => .Some(.Invalid)
+        Error.Closed => .Some(.Closed)
+        Error.Unsupported => .Some(.Unsupported)
+        Error.Blocked => .Some(.Blocked)
+    }
+}
+
+priv fn pause_error(mut s: Session) -> Option<Error> {
+    try {
+        s.pause()?
+        .None
+    } catch {
+        Error.Invalid => .Some(.Invalid)
+        Error.Closed => .Some(.Closed)
+        Error.Unsupported => .Some(.Unsupported)
+        Error.Blocked => .Some(.Blocked)
+    }
+}
+
+priv fn feed_error(mut s: Session) -> Option<Error> {
+    try {
+        s.feed([0u8])?
+        .None
+    } catch {
+        Error.Invalid => .Some(.Invalid)
+        Error.Closed => .Some(.Closed)
+        Error.Unsupported => .Some(.Unsupported)
+        Error.Blocked => .Some(.Blocked)
+    }
+}
+
+priv fn resume_error(mut s: Session) -> Option<Error> {
+    try {
+        s.resume()?
+        .None
+    } catch {
+        Error.Invalid => .Some(.Invalid)
+        Error.Closed => .Some(.Closed)
+        Error.Unsupported => .Some(.Unsupported)
+        Error.Blocked => .Some(.Blocked)
+    }
+}
+
+priv fn clipboard_error(mut s: Session, move text: str) -> Option<Error> {
+    try {
+        s.clipboard(move text)?
+        .None
+    } catch {
+        Error.Invalid => .Some(.Invalid)
+        Error.Closed => .Some(.Closed)
+        Error.Unsupported => .Some(.Unsupported)
+        Error.Blocked => .Some(.Blocked)
+    }
+}
+
+priv fn catalogue_rejects(data: [u8]) -> bool {
+    try {
+        let _ = read_catalogue(data)?
+        false
+    } catch {
+        Error.Invalid | Error.Closed | Error.Unsupported | Error.Blocked => true
+    }
+}
+
+/// Decode every packet in a control-side output buffer for comparison.
+priv fn sent_messages(data: [u8]) -> Vec<Message> fails { Error } {
+    let messages = Vec.new<Message>()
+    let at: u64 = 0
+    loop {
+        match scan(data[at..], true, MAX_PAYLOAD)? {
+            .Empty => break
+            .Incomplete => fail .Invalid
+            .Ready { packet, consumed } => {
+                messages.push(Message.decode(packet)?)
+                at += consumed
+            }
+        }
+    }
+    messages
+}
+
+test "handshake frames controls and eof" {
+    let data = wire([hello(3), window(), frame()])?
+    let s = Session.connect(move data, 3, 0)?
+    assert s.info().generation == 7
+    assert input_error(mut s, .Motion { x: 0, y: 0 }) == .Some(.Blocked)
+    assert s.next_event()? is .Some(.Window(_))
+    assert s.next_event()? is .Some(.Frame { .. })
+    s.input(.Motion { x: 0, y: 0 })?
+    assert input_error(mut s, .Motion { x: 1, y: 0 }) == .Some(.Invalid)
+    s.pause()?
+    s.input(.ReleaseAll)?
+    assert input_error(mut s, .Key { keysym: 0x61, pressed: true }) == .Some(.Blocked)
+    s.resume()?
+    assert s.next_event()?.is_none()
+    assert pause_error(mut s) == .Some(.Closed)
+    let expected: Vec<Message> = [
+        .Hello { capabilities: 3 }
+        .Input(.Motion { x: 0, y: 0 })
+        .Pause
+        .Input(.ReleaseAll)
+        .Resume
+    ]
+    assert sent_messages(s.output_view())? == expected
+}
+
+test "hide remap destroy and paused frames" {
+    let data = wire([
+        hello(1)
+        window()
+        frame()
+        (7, 1, .Pause)
+        window()
+        frame()
+        (7, 1, .Destroy)
+    ])?
+    let s = Session.connect(move data, 1, 0)?
+    assert s.next_event()? is .Some(.Window(_))
+    assert s.next_event()? is .Some(.Frame { .. })
+    assert s.next_event()? == .Some(.Hidden)
+    s.pause()?
+    assert s.next_event()? is .Some(.Window(_))
+    // The paused frame is discarded; Destroy still arrives.
+    assert s.next_event()? == .Some(.Destroyed)
+    assert s.next_event()?.is_none()
+    assert resume_error(mut s) == .Some(.Closed)
+}
+
+test "clipboard flows both ways only when negotiated" {
+    let copied: (u64, u64, Message) = (7, 1, .Clipboard("from linux"))
+    let data = wire([hello(CAP_CAPTURE | CAP_CLIPBOARD), copied.clone()])?
+    let s = Session.connect(move data, CAP_CAPTURE, CAP_CLIPBOARD)?
+    assert s.next_event()? == .Some(.Clipboard("from linux"))
+    s.clipboard("from mac")?
+    let expected: Vec<Message> = [
+        .Hello { capabilities: CAP_CAPTURE | CAP_CLIPBOARD }
+        .Clipboard("from mac")
+    ]
+    assert sent_messages(s.output_view())? == expected
+
+    // An older agent does not offer the capability.
+    let data = wire([hello(CAP_CAPTURE), copied])?
+    let s = Session.connect(move data, CAP_CAPTURE, CAP_CLIPBOARD)?
+    assert clipboard_error(mut s, "x") == .Some(.Unsupported)
+    assert next_event_rejects(mut s)
+}
+
+test "rejects capabilities and bad handshakes" {
+    assert connect_rejects(wire([hello(0)])?, 1, 0)
+    assert connect_rejects(wire([hello(1)])?, 3, 0)
+    assert connect_rejects(wire([hello(3)])?, 0, 0)
+    assert connect_rejects(wire([hello(3)])?, 5, 0)
+    assert connect_rejects(wire([window()])?, 1, 0)
+    let data = wire([hello(1), window(), frame()])?
+    let s = Session.connect(move data, 1, 0)?
+    assert s.next_event()? is .Some(.Window(_))
+    assert s.next_event()? is .Some(.Frame { .. })
+    assert input_error(mut s, .ReleaseAll) == .Some(.Unsupported)
+}
+
+test "invalid agent packets invalidate the session" {
+    let invalid: Vec<(u64, u64, Message)> = [
+        (8, 1, .Pause)
+        (7, 2, .Pause)
+        (7, 1, .Resume)
+        hello(1)
+        frame()
+        (7, 1, .Error("private remote diagnostic"))
+    ]
+    for bad in move invalid {
+        let data = wire([hello(1), bad])?
+        let s = Session.connect(move data, 1, 0)?
+        assert next_event_rejects(mut s)
+        assert resume_error(mut s) == .Some(.Closed)
+        assert s.next_event()?.is_none()
+    }
+    let bad_frame: (u64, u64, Message) = (7, 1, .Frame { width: 2, height: 1, rgba: [0u8, 0, 0, 0, 0, 0, 0, 0] })
+    let data = wire([hello(1), window(), bad_frame])?
+    let s = Session.connect(move data, 1, 0)?
+    assert s.next_event()? is .Some(.Window(_))
+    assert next_event_rejects(mut s)
+}
+
+test "live stream accepts packets after a Hello-only start" {
+    let s = Session.connect_live(wire([hello(3)])?, 3, 0)?
+    assert s.next_event()?.is_none()
+    s.feed(wire([window(), frame()])?.view_of())?
+    assert s.next_event()? is .Some(.Window(_))
+    assert s.next_event()? is .Some(.Frame { .. })
+    assert s.next_event()?.is_none()
+    s.input(.Motion { x: 0, y: 0 })?
+    s.finish()
+    assert s.next_event()?.is_none()
+    assert resume_error(mut s) == .Some(.Closed)
+}
+
+test "live stream reassembles a split packet" {
+    let data = wire([window()])?
+    // Splits inside the header, at its end and inside the body.
+    for split in [1u64, 31, 32, 33, data.len() - 1] {
+        let s = Session.connect_live(wire([hello(1)])?, 1, 0)?
+        s.feed(data.view_of()[..split])?
+        assert s.next_event()?.is_none()
+        s.feed(data.view_of()[split..])?
+        assert s.next_event()? is .Some(.Window(_))
+    }
+}
+
+test "live stream truncation invalidates the session only at EOF" {
+    let data = wire([window()])?
+    data.pop()?
+    let s = Session.connect_live(wire([hello(1)])?, 1, 0)?
+    s.feed(data.view_of())?
+    assert s.next_event()?.is_none()
+    s.pause()?
+    s.finish()
+    assert feed_error(mut s) == .Some(.Closed)
+    assert next_event_rejects(mut s)
+    assert resume_error(mut s) == .Some(.Closed)
+}
+
+test "truncation and close invalidate controls" {
+    let data = wire([hello(3), window()])?
+    data.pop()?
+    let s = Session.connect(move data, CAP_CAPTURE | CAP_INPUT, 0)?
+    assert next_event_rejects(mut s)
+    assert input_error(mut s, .ReleaseAll) == .Some(.Closed)
+    let s = Session.connect(wire([hello(1)])?, 1, 0)?
+    s.close()
+    assert resume_error(mut s) == .Some(.Closed)
+}
+
+test "catalogue checks generation identity direction and limits" {
+    let valid = wire([hello(0), window()])?
+    let catalogue = read_catalogue(valid.view_of())?
+    assert catalogue.len() == 1
+    assert catalogue[0].title == "fixture"
+    assert catalogue[0].id == 1
+    assert catalogue_rejects(wire([hello(1)])?.view_of())
+    assert catalogue_rejects(wire([hello(0), window(), window()])?.view_of())
+    let stale: (u64, u64, Message) = (8, 2, .Window { width: 1, height: 1, title: "" })
+    assert catalogue_rejects(wire([hello(0), window(), stale])?.view_of())
+    assert catalogue_rejects(wire([hello(0), frame()])?.view_of())
+    let out = std.bytes.Bytes.new()
+    Message.Hello { capabilities: 0 }.packet(7, 0)?.write(mut out)?
+    for id in 1..=4097u64 {
+        Message.Window { width: 1, height: 1, title: "" }.packet(7, id)?.write(mut out)?
+    }
+    assert catalogue_rejects(out.view_of())
+}

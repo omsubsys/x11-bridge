@@ -7,3 +7,4 @@
 *.local
 __pycache__/
 /catalogue.bin
+.blood/
