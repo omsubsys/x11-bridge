@@ -17,7 +17,9 @@ priv fn parse_window(text: str) -> Option<u32> {
     .Some(value.to_u32())
 }
 
-priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno } {
+priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock, std.sys.Process } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno, stream.Stopped } {
+    // A vanished consumer must surface as a write error, so cleanup still runs.
+    std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
     let display: Option<str> = .None
     let window: Option<u32> = .None
@@ -88,8 +90,8 @@ priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock } fails { 
     0
 }
 
-priv fn report_failure() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("x11-bridge-agent: request failed")
+priv fn report_failure(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("x11-bridge-agent: $reason")
     1
 }
 
@@ -98,8 +100,11 @@ pub fn main() -> u8 {
         try {
             work()?
         } catch {
-            x11.Unavailable { .. } | std.sys.IoError { .. } | std.os.Errno { .. } |
-            protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => report_failure()
+            stream.Stopped { reason } => report_failure(reason)
+            x11.Unavailable { .. } => report_failure("X11 request failed")
+            std.sys.IoError { .. } => report_failure("output transport closed")
+            std.os.Errno { .. } => report_failure("system call failed")
+            protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => report_failure("protocol error")
         }
     }
 }

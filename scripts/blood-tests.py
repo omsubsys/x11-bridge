@@ -217,7 +217,8 @@ class Stream:
                 return found
 
     def quiet(self, seconds=0.5):
-        return not self.fill(len(self.pending) + 1, time.monotonic() + seconds)
+        """Nothing is buffered and nothing arrives."""
+        return not self.pending and not self.fill(1, time.monotonic() + seconds)
 
     def close(self):
         """Close the consumer side and return the exit status."""
@@ -235,6 +236,17 @@ def solid(rgba, color):
     return rgba == bytes(color + (255,)) * (len(rgba) // 4)
 
 
+def repaint(env, xid, pixel):
+    """Recolour a window without any geometry, map or property change."""
+    paint = (
+        "import ctypes as c; x=c.CDLL('libX11.so.6'); "
+        "x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(None)); "
+        f"w=c.c_ulong({xid}); x.XSetWindowBackground(d,w,c.c_ulong({pixel})); "
+        "x.XClearWindow(d,w); x.XCloseDisplay(d)"
+    )
+    subprocess.run([sys.executable, "-I", "-c", paint], env=env, check=True, timeout=5)
+
+
 def check_streaming(env, spawn):
     """Stream a solid-colour window through its whole lifecycle."""
     for color, rgb in (("red", (255, 0, 0)), ("#102030", (16, 32, 48))):
@@ -249,6 +261,17 @@ def check_streaming(env, spawn):
         assert got_title == title and size == (120, 90), (got_title, size)
         assert solid(rgba, rgb), f"wrong pixels for {color}: {rgba[:8]!r}"
         print(f"{color} frame matches")
+
+        while not stream.quiet():
+            stream.read()
+        # xlogo draws in a child that covers the client window.
+        tree = subprocess.check_output(
+            ["xwininfo", "-children", "-id", str(xid)], env=env, text=True, timeout=5)
+        canvas = int(re.search(r"child.*\n\s+(0x[0-9a-f]+)", tree).group(1), 16)
+        for painted in ((0, 255, 0), rgb):
+            repaint(env, canvas, int.from_bytes(bytes(painted), "big"))
+            stream.until(lambda p: p[0] == FRAME and solid(p[3][8:], painted), timeout=5)
+        print("damage alone sends a new frame")
 
         stream.send(PAUSE)
         time.sleep(0.2)
@@ -297,6 +320,16 @@ def check_stream_errors(env, spawn):
         send(stream)
         assert stream.process.wait(timeout=10) != 0, "invalid input must end the transport"
         stream.close()
+
+    # A consumer that stops reading: the next frame must fail, not kill the agent.
+    stream = Stream(env, xid)
+    stream.process.stdout.close()
+    stream.send(HELLO, window=0, payload=hello)
+    assert stream.process.wait(timeout=10) == 1, stream.process.returncode
+    assert b"output transport closed" in stream.process.stderr.read()
+    stream.process.stdin.close()
+    stream.process.stderr.close()
+    print("a vanished consumer is reported")
 
     info = subprocess.check_output(["xwininfo", "-root"], env=env, text=True, timeout=5)
     root = next(word for word in info.split() if word.startswith("0x"))
