@@ -260,7 +260,7 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
     }
 }
 
-priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error, Stopped } {
     match x11.shoot(mut d, capture)? {
         .Frame { width, height, rgba } => {
             let .Some(title) = x11.window_title(mut d, window)? else {
@@ -277,6 +277,7 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
             injector.release(mut d)?
             s.destroy()?
         }
+        .TooLarge => fail Stopped { reason: "window exceeds frame limit" }
         .Raced => {
             s.failures += 1
             if s.failures >= 3 { fail x11.Unavailable {} }
@@ -397,8 +398,9 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
             100
         }
         if s.closing {
-            // Nothing else is read now, so waiting on it would spin.
-            wait_writable(signal_fd, timeout)?
+            // Nothing else is read now, so waiting on it would spin. Queued X
+            // events are never drained here, so they must not shorten the wait.
+            wait_writable(signal_fd, 100)?
             continue
         }
         if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {

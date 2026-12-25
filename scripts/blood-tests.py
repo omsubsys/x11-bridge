@@ -458,7 +458,18 @@ def check_release_paths(env, spawn, work):
             stream.close()
         finally:
             xdotool("keyup", "Shift_L")
-        print("keys held elsewhere are left alone")
+        stream = connect(target)
+        stream.send(INPUT, payload=motion(30, 40))
+        resized(stream, 224, 164)
+        xdotool("mousedown", "3")
+        try:
+            stream.send(INPUT, payload=button(3, 1))
+            assert stream.process.wait(timeout=10) != 0, "adopted a button held elsewhere"
+            assert button_down(env, 3), "released a button held elsewhere"
+            stream.close()
+        finally:
+            xdotool("mouseup", "3")
+        print("keys and buttons held elsewhere are left alone")
 
         stream = connect(target)
         stream.send(INPUT, payload=motion(30, 40))
@@ -488,6 +499,13 @@ def check_release_paths(env, spawn, work):
         stream.send(INPUT, payload=button(1, 1))
         stream.send(INPUT, payload=button(1, 0))
         settle(lambda: len(target.records("ButtonPress")) == presses + 1, "on-screen click lost")
+        # A drag that ends off screen must still let the button go.
+        stream.send(INPUT, payload=button(1, 1))
+        settle(lambda: button_down(env, 1), "button is not held")
+        stream.send(INPUT, payload=motion(200, 40))
+        stream.send(INPUT, payload=button(1, 0))
+        resized(stream, 234, 174)
+        assert not button_down(env, 1), "a drag off screen left the button down"
         stream.close()
         print("off-screen motion is ignored")
 
@@ -814,6 +832,14 @@ def check_stream_errors(env, spawn):
     stream.process.stdin.close()
     stream.process.stderr.close()
     print("a vanished consumer is reported")
+
+    spawn(["xlogo", "-title", "blood-huge", "-geometry", "4000x3000+0+0"])
+    stream = Stream(env, wait_for_title(env, "blood-huge"))
+    stream.send(HELLO, window=0, payload=hello)
+    assert stream.process.wait(timeout=10) == 1, stream.process.returncode
+    assert b"window exceeds frame limit" in stream.process.stderr.read()
+    stream.close()
+    print("an oversized window is reported")
 
     info = subprocess.check_output(["xwininfo", "-root"], env=env, text=True, timeout=5)
     root = next(word for word in info.split() if word.startswith("0x"))
