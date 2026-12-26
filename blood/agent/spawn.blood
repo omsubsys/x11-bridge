@@ -1,7 +1,7 @@
 namespace spawn
 
 // Child processes through posix_spawnp. The standard library's own runner does
-// not compile on Linux with Blood 0.0.19 (undeclared llvm.fshr.i64).
+// not compile with Blood 0.0.19 and clang 16 (undeclared llvm.fshr.i64).
 
 const FLAG_SIGDEF: i16 = 4
 const FLAG_SIGMASK: i16 = 8
