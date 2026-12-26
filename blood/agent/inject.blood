@@ -94,6 +94,8 @@ pub fn Injector.lose_focus(mut i: Injector, mut d: x11.Display) needs { std.os.L
 /// Release held input once the window no longer has keyboard focus. A desktop
 /// click does not need focus, so there only held keys count.
 pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    // Focus that was only slow is waited for again. Its event wakes the caller.
+    if i.no_wait_until != 0 && i.has_focus(mut d)? { i.no_wait_until = 0 }
     let needed = if i.desktop { i.keys.len() > 0 } else { i.holding() }
     if needed && !i.has_focus(mut d)? {
         i.lose_focus(mut d)?
@@ -176,9 +178,10 @@ pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protoc
     let geometry = x11.get_geometry(mut d, i.window)?
     let .Some(attrs) = attrs else { fail x11.Unavailable {} }
     let .Some(geometry) = geometry else { fail x11.Unavailable {} }
+    // Input for a closed menu is dropped: toolkits map the same window again.
     if attrs.map_state != MAP_STATE_VIEWABLE {
         i.release(mut d)?
-        fail x11.Unavailable {}
+        return
     }
     match input {
         .Motion { x, y } => if i.desktop {

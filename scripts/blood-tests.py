@@ -1506,6 +1506,7 @@ hl = {
     focus = action("focus", function(xid)
       -- "late": the focus change lands after the reply.
       if mode == "ignore" then return
+      elseif mode == "very late" then run("(sleep 0.4; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
       elseif mode == "late" then run("(sleep 0.1; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
       else run("xdotool windowfocus --sync %d", xid) end
     end),
@@ -1909,6 +1910,28 @@ def check_click_focus(env, work, wm):
         assert stream.close() == 0
         print("a focus loss still queued does not release the next press")
 
+        # One slow focus change does not end the waiting for later clicks.
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = desktop()
+        unfocus()
+        mode("very late")
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        settle(lambda: get_focus(env) == target.xid, "focus never arrived")
+        time.sleep(0.3)
+        processed(stream)
+        unfocus()
+        mode("late")
+        stream.process.stdin.write(b"".join(
+            packet(INPUT, stream.generation, 1, payload)
+            for payload in (button(1, 1), button(1, 0), key(ord("s"), 1), key(ord("s"), 0))))
+        stream.process.stdin.flush()
+        settle(lambda: typed("s"), "a key after a click was lost once focus had been slow")
+        assert stream.close() == 0
+        print("focus that was once slow is waited for again")
+
         stream = desktop()
         unfocus()
         mode("ignore")
@@ -1973,6 +1996,27 @@ def check_click_focus(env, work, wm):
         assert not button_down(env, 1), "another desktop pressed at a forgotten position"
         assert stream.close() == 0
         print("other desktops press only after a new motion")
+
+        # A menu's window is unmapped when it closes and mapped again later.
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = desktop(env)
+        subprocess.run(["xdotool", "windowunmap", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        time.sleep(0.5)
+        assert stream.process.poll() is None, "input for an unmapped window ended the stream"
+        assert not button_down(env, 1), "a button was pressed for an unmapped window"
+        subprocess.run(["xdotool", "windowmap", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+        time.sleep(0.5)
+        presses = len(target.records("ButtonPress"))
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        settle(lambda: len(target.records("ButtonPress")) > presses, "the mapped window was not clicked")
+        assert stream.close() == 0
+        print("input for an unmapped window is dropped and the stream carries on")
 
         wm.send_signal(signal.SIGCONT)
         set_focus(env, target.xid)
