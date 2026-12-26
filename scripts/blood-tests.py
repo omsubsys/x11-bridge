@@ -74,6 +74,26 @@ print(*[w.value for w in ids], flush=True)
 time.sleep(120)
 """
 
+# Windows nested in one another, deeper than the agent walks.
+DEEP = """
+import ctypes as c, sys, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+w = c.c_ulong(int(sys.argv[1]))
+# The parent may redirect map requests, which override-redirect avoids.
+attributes = (c.c_long * 15)()
+attributes[11] = 1
+for _ in range(70):
+    w = c.c_ulong(x.XCreateSimpleWindow(d, w, 0, 0, 1, 1, 0, c.c_ulong(0), c.c_ulong(0)))
+    x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+    x.XMapWindow(d, w)
+x.XSync(d, 0)
+print(w.value, flush=True)
+time.sleep(60)
+"""
+
 # Keep destroying the focused child while the agent walks up from it.
 CHURN = """
 x.XCreateSimpleWindow.restype = c.c_ulong
@@ -503,10 +523,12 @@ def check_release_paths(env, spawn, work):
         xdotool("keydown", "Shift_L")
         try:
             stream = connect(target)
+            # The press is ignored, and the stream carries on.
             stream.send(INPUT, payload=key(0xffe1, 1))
-            assert stream.process.wait(timeout=10) != 0, "adopted a key held elsewhere"
+            stream.send(INPUT, payload=key(0xffe1, 0))
+            resized(stream, 218, 158)
             assert key_down(env, code), "released a key held elsewhere"
-            stream.close()
+            assert stream.close() == 0, "a key held elsewhere ended the stream"
         finally:
             xdotool("keyup", "Shift_L")
         stream = connect(target)
@@ -515,9 +537,10 @@ def check_release_paths(env, spawn, work):
         xdotool("mousedown", "3")
         try:
             stream.send(INPUT, payload=button(3, 1))
-            assert stream.process.wait(timeout=10) != 0, "adopted a button held elsewhere"
+            stream.send(INPUT, payload=button(3, 0))
+            resized(stream, 230, 170)
             assert button_down(env, 3), "released a button held elsewhere"
-            stream.close()
+            assert stream.close() == 0, "a button held elsewhere ended the stream"
         finally:
             xdotool("mouseup", "3")
         print("keys and buttons held elsewhere are left alone")
@@ -728,6 +751,100 @@ def check_child_focus(env, work, wm):
         family.stdout.close()
 
 
+# Another window takes a keyboard grab, as a menu does, until killed.
+GRAB = """
+import ctypes as c, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+w = c.c_ulong(x.XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, c.c_ulong(0), c.c_ulong(0)))
+attributes = (c.c_long * 15)()
+attributes[11] = 1
+x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+x.XMapRaised(d, w)
+x.XSync(d, 0)
+assert x.XGrabKeyboard(d, w, 0, 1, 1, c.c_ulong(0)) == 0
+x.XSync(d, 0)
+print("grabbed", flush=True)
+time.sleep(60)
+"""
+
+
+def check_grabs(env, work):
+    """A keyboard grab releases keys, not the button that may be dragging."""
+    target = Events(env, work, "blood-grab", "200x150+50+50")
+    other = Events(env, work, "blood-grab-other", "200x150+400+50")
+    grab = None
+    try:
+        def xdotool(*args):
+            subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+        xdotool("windowactivate", "--sync", str(target.xid))
+        xdotool("windowfocus", "--sync", str(target.xid))
+        stream = Stream(env, target.xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+
+        tree = subprocess.check_output(
+            ["xwininfo", "-children", "-id", str(target.xid)], env=env, text=True, timeout=5)
+        entry = int(re.search(r"child.*\n\s+(0x[0-9a-f]+)", tree).group(1), 16)
+        events = os.path.join(work, "grab-focus")
+        watcher = spawn_logged(env, ["stdbuf", "-oL", "xev", "-id", str(target.xid), "-event", "focus"], events)
+        time.sleep(0.5)
+        code = int(server_query(env, (
+            "x.XKeysymToKeycode.restype=c.c_ubyte; print(x.XKeysymToKeycode(d,c.c_ulong(0xffe1)))")))
+
+        def hold():
+            stream.send(INPUT, payload=motion(30, 40))
+            stream.send(INPUT, payload=button(1, 1))
+            stream.send(INPUT, payload=key(0xffe1, 1))
+            settle(lambda: button_down(env, 1) and key_down(env, code), "input is not held")
+            # The window manager focuses the top-level window on a click, so
+            # move the focus to the child once that is done.
+            time.sleep(0.3)
+            set_focus(env, entry)
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-c", GRAB], env=env, stdout=subprocess.PIPE, text=True)
+            assert process.stdout.readline().strip() == "grabbed"
+            settle(lambda: not key_down(env, code), "a keyboard grab left a key held")
+            time.sleep(0.3)
+            assert button_down(env, 1), "a keyboard grab released the button"
+            return process
+
+        def end(process):
+            process.terminate()
+            process.wait(timeout=5)
+            process.stdout.close()
+
+        grab = hold()
+        settle(lambda: "NotifyGrab, detail NotifyNonlinearVirtual" in Path(events).read_text(),
+               "the grab does not look like a context menu's")
+        watcher.terminate()
+        watcher.wait(timeout=5)
+        releases = len(target.records("ButtonRelease"))
+        stream.send(INPUT, payload=motion(90, 100))
+        stream.send(INPUT, payload=button(1, 0))
+        settle(lambda: not button_down(env, 1), "the drag did not end")
+        settle(lambda: len(target.records("ButtonRelease")) > releases, "the release was not delivered")
+        assert "(90,100)" in target.records("ButtonRelease")[-1]
+        end(grab)
+        print("a drag survives a keyboard grab")
+
+        # A real focus change during a grab still releases everything.
+        grab = hold()
+        xdotool("windowfocus", "--sync", str(other.xid))
+        settle(lambda: not button_down(env, 1), "focus loss during a grab left the button held")
+        assert stream.close() == 0
+        print("focus loss during a grab releases the button")
+    finally:
+        if grab and grab.poll() is None:
+            grab.terminate()
+        target.stop()
+        other.stop()
+
+
 def check_input(env, spawn, work):
     """Inject into one focused window and release held input on every exit."""
     events = os.path.join(work, "xev.log")
@@ -836,23 +953,337 @@ def check_input(env, spawn, work):
             assert stream.process.wait(timeout=10) != 0, f"accepted {bad!r}"
             stream.close()
 
+        # A click under a menu is dropped, and the stream carries on.
         stream = connect()
         stream.send(INPUT, payload=motion(10, 10))
-        cover = Events(env, work, "blood-cover", "600x500+0+0")
-        xdotool("search", "--sync", "--name", "blood-cover", "windowraise")
-        xdotool("windowfocus", "--sync", str(xid))
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        wait_log(saw("KeyPress", "Shift_L"), "shift was not pressed")
+        shift = int([r for r in records("KeyPress") if "Shift_L" in r][-1].split("keycode ")[1].split()[0])
+        menu = subprocess.Popen(
+            [sys.executable, "-I", "-c", POPUP], env=env, stdout=subprocess.PIPE, text=True)
+        assert menu.stdout.readline().strip() == "mapped"
         presses = len(records("ButtonPress"))
         stream.send(INPUT, payload=button(1, 1))
-        assert stream.process.wait(timeout=10) != 0, "clicked through a covering window"
+        settle(lambda: not key_down(shift), "a dropped click left a key held")
         time.sleep(0.3)
-        assert len(records("ButtonPress")) == presses
-        assert not cover.records("ButtonPress"), "clicked the covering window"
-        stream.close()
-        cover.stop()
-        print("invalid and obscured input is rejected")
+        assert stream.process.poll() is None, "a click under a menu ended the stream"
+        assert not button_down(env, 1) and len(records("ButtonPress")) == presses, "clicked through a menu"
+        menu.terminate()
+        menu.wait(timeout=5)
+        menu.stdout.close()
+        stream.send(INPUT, payload=button(1, 0))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        wait_log(lambda _: len(records("ButtonPress")) == presses + 1, "no click once the menu closed")
+        assert stream.close() == 0
+        print("invalid input is rejected and a covered click is dropped")
     finally:
         children.terminate()
         children.wait(timeout=5)
+
+
+LOCK_WATCHER = """
+import ctypes as c
+x = c.CDLL('libX11.so.6')
+x.XOpenDisplay.restype = c.c_void_p
+d = c.c_void_p(x.XOpenDisplay(None))
+class State(c.Structure):
+    _fields_ = [('type', c.c_int), ('serial', c.c_ulong), ('send_event', c.c_int), ('display', c.c_void_p),
+                ('time', c.c_ulong), ('xkb_type', c.c_int), ('device', c.c_int), ('changed', c.c_uint),
+                ('groups', c.c_int * 4), ('mods', c.c_uint), ('base_mods', c.c_uint),
+                ('latched_mods', c.c_uint), ('locked_mods', c.c_uint)]
+x.XkbSelectEvents.argtypes = [c.c_void_p, c.c_uint, c.c_ulong, c.c_ulong]
+x.XkbSelectEvents(d, 0x100, 1 << 2, 1 << 2)
+x.XSync.argtypes = [c.c_void_p, c.c_int]
+x.XSync(d, 0)
+print('ready', flush=True)
+event = (c.c_long * 24)()
+while True:
+    x.XNextEvent(d, c.byref(event))
+    state = c.cast(event, c.POINTER(State)).contents
+    if state.xkb_type == 2:
+        print(state.locked_mods, flush=True)
+"""
+
+
+def modifiers(env):
+    """The modifiers in effect and those locked."""
+    return tuple(map(int, server_query(env, (
+        "s=(c.c_ubyte*32)(); x.XkbGetState.argtypes=[c.c_void_p,c.c_uint,c.c_void_p]; "
+        "x.XkbGetState(d,0x100,s); print(s[6], s[9])")).split()))
+
+
+def repeating_keys(env):
+    """Which keys the server repeats while they are held."""
+    return server_query(env, (
+        "s=(c.c_char*88)(); x.XGetKeyboardControl.argtypes=[c.c_void_p,c.c_void_p]; "
+        "x.XGetKeyboardControl(d,s); print(bytes(s)[28:60].hex())"))
+
+
+def lock_modifiers(env, affect, values):
+    server_query(env, (
+        "x.XkbLockModifiers.argtypes=[c.c_void_p,c.c_uint,c.c_uint,c.c_uint]; "
+        "x.XSync.argtypes=[c.c_void_p,c.c_int]; "
+        f"x.XkbLockModifiers(d,0x100,{affect},{values}); x.XSync(d,0)"))
+
+
+def check_modifiers(env, work):
+    """Held modifiers reach every event, on Xorg and on a server whose XTEST
+    keys set no modifier state, as XWayland 26.1 behaves."""
+    shift, control, alt, super_, alt_gr = 0xffe1, 0xffe3, 0xffe9, 0xffeb, 0xfe03
+    target = Events(env, work, "blood-modifiers", "200x150+50+50")
+
+    def xdotool(*args):
+        subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+    def connect():
+        xdotool("windowactivate", "--sync", str(target.xid))
+        xdotool("windowfocus", "--sync", str(target.xid))
+        stream = Stream(env, target.xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream
+
+    def state(record):
+        return int(re.search(r"state 0x([0-9a-f]+)", record).group(1), 16)
+
+    def last(kind):
+        return state(target.records(kind)[-1])
+
+    def send(stream, kind, *payloads):
+        count = len(target.records(kind))
+        for payload in payloads:
+            stream.send(INPUT, payload=payload)
+        settle(lambda: len(target.records(kind)) > count, f"no {kind}")
+        return last(kind)
+
+    def held(stream, keysyms, bits):
+        """Every kind of event carries `bits` while `keysyms` are held."""
+        for keysym in keysyms:
+            send(stream, "KeyPress", key(keysym, 1))
+        seen = {
+            "key press": send(stream, "KeyPress", key(0x61, 1)),
+            "key repeat": send(stream, "KeyPress", key(0x61, 1)),
+            "key release": send(stream, "KeyRelease", key(0x61, 0)),
+            "motion": send(stream, "MotionNotify", motion(60, 70)),
+        }
+        # Openbox takes clicks with Alt or Super for itself.
+        if not bits & 0x48:
+            seen["button press"] = send(stream, "ButtonPress", button(1, 1))
+            # A drag: state is read on motion, with the button's own bit.
+            seen["drag"] = send(stream, "MotionNotify", motion(90, 70)) & 0xff
+            seen["button release"] = send(stream, "ButtonRelease", button(1, 0)) & 0xff
+            seen["wheel"] = send(stream, "ButtonPress", button(4, 1))
+            send(stream, "ButtonRelease", button(4, 0))
+        assert seen == dict.fromkeys(seen, bits), f"held {keysyms}: {seen}"
+        for keysym in reversed(keysyms):
+            send(stream, "KeyRelease", key(keysym, 0))
+        assert send(stream, "KeyPress", key(0x62, 1)) == 0, "a modifier outlived its key"
+        send(stream, "KeyRelease", key(0x62, 0))
+        send(stream, "MotionNotify", motion(30, 40))
+
+    watcher = subprocess.Popen([sys.executable, "-I", "-c", LOCK_WATCHER], env=env,
+                               stdout=subprocess.PIPE, text=True)
+    assert watcher.stdout.readline().strip() == "ready"
+    stream = connect()
+    send(stream, "MotionNotify", motion(30, 40))
+    held(stream, [shift], 1)
+    held(stream, [control, shift], 5)
+    stream.close()
+    watcher.terminate()
+    locks = set(watcher.stdout.read().split())
+    watcher.wait(timeout=5)
+    assert locks <= {"0"}, f"the agent locked modifiers on Xorg: {locks}"
+    print("modifiers on Xorg come from the XTEST keys alone")
+
+    original, emulated = Path(work, "original.xkb"), Path(work, "no-actions.xkb")
+    subprocess.run(["xkbcomp", "-xkb", env["DISPLAY"], str(original)], env=env, check=True, timeout=10,
+                   stderr=subprocess.DEVNULL)
+    emulated.write_text(re.sub(r"SetMods\([^)]*\)", "NoAction()", original.read_text()))
+
+    def load(path):
+        subprocess.run(["xkbcomp", str(path), env["DISPLAY"]], env=env, check=True, timeout=10,
+                       stderr=subprocess.DEVNULL)
+
+    try:
+        # Under a group toggle, Shift with Alt held sets no modifier on Xorg.
+        subprocess.run(["setxkbmap", "-layout", "us,ru", "-option", "grp:alt_shift_toggle"],
+                       env=env, check=True, timeout=10)
+        watcher = subprocess.Popen([sys.executable, "-I", "-c", LOCK_WATCHER], env=env,
+                                   stdout=subprocess.PIPE, text=True)
+        assert watcher.stdout.readline().strip() == "ready"
+        stream = connect()
+        send(stream, "KeyPress", key(alt, 1))
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        assert stream.close() == 0
+        time.sleep(0.2)
+        watcher.terminate()
+        locks = set(watcher.stdout.read().split())
+        watcher.wait(timeout=5)
+        assert locks <= {"0"}, f"the agent locked modifiers under a group toggle: {locks}"
+        print("a layout toggle gets no added modifier")
+
+        load(emulated)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        count = len(target.records("KeyPress"))
+        xdotool("key", "shift+a")
+        settle(lambda: len(target.records("KeyPress")) >= count + 2, "no keys from xdotool")
+        assert last("KeyPress") == 0, "the emulation does not hold: XTEST still sets modifiers"
+
+        stream = connect()
+        send(stream, "MotionNotify", motion(30, 40))
+        for keysyms, bits in (([shift], 1), ([control], 4), ([alt], 8), ([super_], 0x40),
+                              ([alt_gr], 0x80), ([control, shift], 5), ([control, alt, shift], 13)):
+            held(stream, keysyms, bits)
+            assert modifiers(env) == (0, 0), f"left in effect after {keysyms}: {modifiers(env)}"
+        print("held modifiers are added to each event and do not linger")
+
+        # A held key does not repeat on its own without its modifiers, the
+        # consumer's repeats carry them, and the key repeats again afterwards.
+        before = repeating_keys(env)
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        repeated = lambda: sum("keysym 0x41, A" in r for r in target.records("KeyPress"))
+        count = repeated()
+        time.sleep(1.2)
+        assert repeated() == count, "the server repeated a shifted key"
+        assert repeating_keys(env) != before
+        for _ in range(3):
+            count = repeated()
+            stream.send(INPUT, payload=key(0x61, 1))
+            settle(lambda: repeated() > count, "the consumer's repeat did not type a capital")
+        send(stream, "KeyRelease", key(0x61, 0))
+        send(stream, "KeyRelease", key(shift, 0))
+        assert repeating_keys(env) == before, "repeat was not restored"
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        stream.send(PAUSE)
+        settle(lambda: repeating_keys(env) == before, "Pause did not restore repeat")
+        stream.send(RESUME)
+        stream.frame()
+        print("a shifted key repeats only as the consumer repeats it")
+
+        # The repeats go on after Shift is let go.
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        stream.send(INPUT, payload=key(shift, 0))
+        plain = lambda: sum("keysym 0x61, a" in r for r in target.records("KeyPress"))
+        for _ in range(3):
+            count = plain()
+            stream.send(INPUT, payload=key(0x61, 1))
+            settle(lambda: plain() > count, "a repeat was lost after Shift was released")
+        send(stream, "KeyRelease", key(0x61, 0))
+        assert repeating_keys(env) == before, "repeat was not restored"
+        print("a key held past Shift still repeats")
+
+        # A key the user stopped from repeating stays that way.
+        def set_repeats(keycode, on):
+            server_query(env, (
+                f"v=(c.c_int*8)(0,0,0,0,0,0,{keycode},{int(on)}); "
+                "x.XChangeKeyboardControl.argtypes=[c.c_void_p,c.c_ulong,c.c_void_p]; "
+                "x.XSync.argtypes=[c.c_void_p,c.c_int]; "
+                "x.XChangeKeyboardControl(d,0xc0,v); x.XSync(d,0)"))
+
+        letter = int(server_query(env, "x.XKeysymToKeycode.restype=c.c_ubyte; "
+                                       "print(x.XKeysymToKeycode(d,c.c_ulong(0x61)))"))
+        set_repeats(letter, False)
+        off = repeating_keys(env)
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        send(stream, "KeyRelease", key(0x61, 0))
+        send(stream, "KeyRelease", key(shift, 0))
+        assert repeating_keys(env) == off, "the user's repeat setting was changed"
+        set_repeats(letter, True)
+        print("a key that does not repeat is left that way")
+
+        # A killed agent's key repeats again once another agent starts, but
+        # not while the agent that turned it off is alive.
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        held_off = repeating_keys(env)
+        assert held_off != before
+        other = connect()
+        assert repeating_keys(env) == held_off, "another agent's key was restored"
+        assert other.close() == 0
+        stream.process.kill()
+        stream.process.wait(timeout=5)
+        stream.close()
+        code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+        xdotool("keyup", str(code), "keyup", "Shift_L")
+        assert repeating_keys(env) == held_off
+        stream = connect()
+        send(stream, "MotionNotify", motion(30, 40))
+        assert repeating_keys(env) == before, "a killed agent's key still does not repeat"
+        print("the next agent restores the repeat a killed agent turned off")
+
+        # Num Lock and Scroll Lock keys are never turned into locked modifiers.
+        inert = re.sub(r"LockMods\([^)]*\)", "NoAction()", emulated.read_text())
+        mapped = inert.replace("modifier_map Shift {", "modifier_map Mod3 { <SCLK> };\n    modifier_map Shift {", 1)
+        assert mapped != inert, "this keymap lists modifiers differently"
+        locking = Path(work, "lock-keys.xkb")
+        locking.write_text(mapped)
+        load(locking)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        send(stream, "KeyPress", key(0xff7f, 1))
+        send(stream, "KeyPress", key(0xff14, 1))
+        assert send(stream, "KeyPress", key(0x62, 1)) == 0, "a lock key became a modifier"
+        for keysym in (0x62, 0xff14, 0xff7f):
+            send(stream, "KeyRelease", key(keysym, 0))
+        load(emulated)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        print("Num Lock and Scroll Lock keys add no modifier")
+
+        # Locks that are not ours stay: Caps Lock, Num Lock and Shift.
+        for bit in (2, 0x10, 1):
+            lock_modifiers(env, bit, bit)
+            send(stream, "KeyPress", key(shift, 1))
+            assert send(stream, "KeyPress", key(0x61, 1)) == bit | 1
+            send(stream, "KeyRelease", key(0x61, 0))
+            send(stream, "KeyRelease", key(shift, 0))
+            assert modifiers(env) == (bit, bit), (bit, modifiers(env))
+            lock_modifiers(env, bit, 0)
+        print("locks set by others are left alone")
+
+        # A Caps Lock option can list the left Shift under Lock.
+        listed = re.sub(r"modifier_map Shift \{ <LFSH> \};", "modifier_map Lock { <LFSH> };", emulated.read_text())
+        assert listed != emulated.read_text(), "this keymap lists modifiers differently"
+        moved = Path(work, "shift-as-lock.xkb")
+        moved.write_text(listed)
+        load(moved)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        send(stream, "KeyPress", key(shift, 1))
+        assert send(stream, "KeyPress", key(0x61, 1)) & 1, "no Shift from a key listed under Lock"
+        send(stream, "KeyRelease", key(0x61, 0))
+        send(stream, "KeyRelease", key(shift, 0))
+        load(emulated)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        print("the left Shift is Shift however the keymap lists it")
+        assert stream.close() == 0
+
+        # Killed at any moment, no lock stays behind.
+        keycode = {}
+        for attempt in range(60):
+            stream = connect()
+            send(stream, "KeyPress", key(shift, 1))
+            keycode[shift] = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+            burst = b"".join(packet(INPUT, stream.generation, 1, key(0x61, down))
+                             for _ in range(40) for down in (1, 0))
+            stream.process.stdin.write(burst)
+            stream.process.stdin.flush()
+            time.sleep(attempt % 20 * 0.002)
+            stream.process.kill()
+            stream.process.wait(timeout=5)
+            stream.process.stdin.close()
+            stream.process.stdout.close()
+            stream.process.stderr.close()
+            found = modifiers(env)
+            assert found == (0, 0), f"attempt {attempt}: SIGKILL left {found}"
+            xdotool("keyup", str(keycode[shift]), "keyup", "a")
+        print("SIGKILL leaves no modifier locked")
+    finally:
+        load(original)
+        target.stop()
 
 
 def check_clipboard(env, spawn):
@@ -1162,11 +1593,11 @@ def check_stream_errors(env, spawn):
 class Watch:
     """A desktop operation that prints one window identity per line."""
 
-    def __init__(self, env, *args, blocked=()):
+    def __init__(self, env, *args, blocked=(), **options):
         self.process = subprocess.Popen(
             [BLOOD_AGENT, "--desktop", *args], env=env,
             preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, blocked),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.pending = b""
 
     def window(self, timeout=15):
@@ -1408,6 +1839,8 @@ log:write("call\n")
 if mode == "fail" then os.exit(1) end
 if mode == "hang" then os.execute("exec sleep 30") end
 if mode == "slow" then os.execute("sleep 0.4") end
+-- "ignore": answers ok, but the focus never arrives.
+if mode == "ignore" then os.execute("sleep 0.1") end
 assert(arg[1] == "eval" and #arg == 2)
 local state = dofile(dir .. "/state.lua")
 local function run(...) assert(os.execute(string.format(...))) end
@@ -1433,7 +1866,9 @@ hl = {
   dsp = {
     focus = action("focus", function(xid)
       -- "late": the focus change lands after the reply.
-      if mode == "late" then run("(sleep 0.1; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
+      if mode == "ignore" then return
+      elseif mode == "very late" then run("(sleep 0.4; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
+      elseif mode == "late" then run("(sleep 0.1; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
       else run("xdotool windowfocus --sync %d", xid) end
     end),
     window = {
@@ -1592,6 +2027,18 @@ def check_hyprland(env, work):
         assert actions() == [f"resize {target.xid} {width}.00 150.00"], (raw, actions())
     odd = kept
 
+    # Hyprland ignores a title of another type and takes WM_NAME.
+    server_query(env, (
+        "x.XInternAtom.restype=c.c_ulong; a=lambda n: c.c_ulong(x.XInternAtom(d,n,0)); "
+        f"w=c.c_ulong({target.xid}); "
+        "x.XChangeProperty(d,w,a(b'_NET_WM_NAME'),a(b'CARDINAL'),8,0,b'junk',4); "
+        "x.XChangeProperty(d,w,a(b'WM_NAME'),a(b'STRING'),8,0,b'plain',5); x.XSync(d,0)"))
+    mode("ok")
+    now = place(target.xid)
+    describe([(1, pid, "junk", now), (target.xid, pid, "plain", now)])
+    resize(stream, 224, 150)
+    assert actions() == [f"resize {target.xid} 224.00 150.00"], actions()
+
     # Only the newest of several waiting resizes is carried out.
     mode("slow")
     for width in range(231, 240):
@@ -1688,15 +2135,15 @@ def check_click_focus(env, work, wm):
             f" size = {{x = {width}, y = {height}}}, monitor = monitor}}}}}}")
         raised = [f"focus {target.xid}", f"raise {target.xid}"]
 
-        def attach(command=None):
+        def attach(command=None, session=hyprland):
             mode("ok")
-            stream = Stream(hyprland, target.xid, allow_input=True, command=command)
+            stream = Stream(session, target.xid, allow_input=True, command=command)
             stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
             stream.frame()
             return stream
 
-        def desktop():
-            return attach([BLOOD_AGENT, "--desktop", "attach", token, str(target.xid)])
+        def desktop(session=hyprland):
+            return attach([BLOOD_AGENT, "--desktop", "attach", token, str(target.xid)], session)
 
         barriers = iter(range(1000))
 
@@ -1803,6 +2250,134 @@ def check_click_focus(env, work, wm):
         assert calls() == 1, "a stuck hyprctl was called again"
         assert stream.close() == 0
         print("a failed or paused hyprctl leaves the click as it was")
+
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = desktop()
+        stream.send(INPUT, payload=motion(50, 60))
+        processed(stream)
+        # The focus loss and the press are both waiting when the agent wakes.
+        stream.process.send_signal(signal.SIGSTOP)
+        unfocus()
+        mode("ok")
+        stream.send(INPUT, payload=button(1, 1))
+        stream.process.send_signal(signal.SIGCONT)
+        processed(stream)
+        time.sleep(0.2)
+        processed(stream)
+        assert button_down(env, 1), "an earlier focus loss released a new press"
+        assert calls() == 1 and get_focus(env) == target.xid, log.read_text()
+        stream.send(INPUT, payload=button(1, 0))
+        assert stream.close() == 0
+        print("a focus loss still queued does not release the next press")
+
+        # One slow focus change does not end the waiting for later clicks.
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = desktop()
+        unfocus()
+        mode("very late")
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        settle(lambda: get_focus(env) == target.xid, "focus never arrived")
+        time.sleep(0.3)
+        processed(stream)
+        unfocus()
+        mode("late")
+        stream.process.stdin.write(b"".join(
+            packet(INPUT, stream.generation, 1, payload)
+            for payload in (button(1, 1), button(1, 0), key(ord("s"), 1), key(ord("s"), 0))))
+        stream.process.stdin.flush()
+        settle(lambda: typed("s"), "a key after a click was lost once focus had been slow")
+        assert stream.close() == 0
+        print("focus that was once slow is waited for again")
+
+        stream = desktop()
+        unfocus()
+        mode("ignore")
+        stream.send(INPUT, payload=motion(50, 60))
+        clicks = b"".join(packet(INPUT, stream.generation, 1, button(1, pressed))
+                          for _ in range(10) for pressed in (1, 0))
+        began = time.monotonic()
+        stream.process.stdin.write(clicks)
+        stream.process.stdin.flush()
+        processed(stream)
+        took = time.monotonic() - began
+        # Ten calls of 0.1 s and one wait of 0.2 s, not ten waits.
+        assert calls() == 10 and took < 2.4, f"{calls()} calls in {took:.1f} s"
+        stream.process.stdin.write(clicks * 5)
+        stream.process.stdin.flush()
+        time.sleep(0.3)
+        began = time.monotonic()
+        stream.process.send_signal(signal.SIGTERM)
+        assert stream.process.wait(timeout=30) == 0, stream.process.returncode
+        assert time.monotonic() - began < 2, f"SIGTERM took {time.monotonic() - began:.1f} s"
+        assert not button_down(env, 1), "a button stayed down"
+        stream.close()
+        print("focus that never comes is waited for once, and a signal ends the stream")
+
+        # Focus too deep to count raises no usable event, so only the regular
+        # check releases the key. The pointer position is kept there too.
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = desktop()
+        deep = subprocess.Popen([sys.executable, "-I", "-c", DEEP, str(target.xid)], env=env,
+                                stdout=subprocess.PIPE, text=True)
+        deepest = int(deep.stdout.readline())
+        shift = int(server_query(env, (
+            "x.XKeysymToKeycode.restype=c.c_ubyte; print(x.XKeysymToKeycode(d,c.c_ulong(0xffe1)))")))
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        processed(stream)
+        assert key_down(env, shift), "shift is not held"
+        set_focus(env, deepest)
+        settle(lambda: not key_down(env, shift), "focus deeper than the walk kept the key down")
+        set_focus(env, target.xid)
+        mode("ok")
+        stream.send(INPUT, payload=button(1, 1))
+        processed(stream)
+        assert button_down(env, 1) and calls() == 0, "the pointer position was forgotten"
+        stream.send(INPUT, payload=button(1, 0))
+        assert stream.close() == 0
+        deep.terminate()
+        deep.wait(timeout=5)
+        deep.stdout.close()
+        print("the regular focus check releases keys and keeps the pointer position")
+
+        # Without Hyprland a focus loss still forgets it.
+        set_focus(env, target.xid)
+        stream = desktop(env)
+        stream.send(INPUT, payload=motion(50, 60))
+        processed(stream)
+        set_focus(env, other.xid)
+        processed(stream)
+        stream.send(INPUT, payload=button(1, 1))
+        processed(stream)
+        assert not button_down(env, 1), "another desktop pressed at a forgotten position"
+        assert stream.close() == 0
+        print("other desktops press only after a new motion")
+
+        # A menu's window is unmapped when it closes and mapped again later.
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = desktop(env)
+        subprocess.run(["xdotool", "windowunmap", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        time.sleep(0.5)
+        assert stream.process.poll() is None, "input for an unmapped window ended the stream"
+        assert not button_down(env, 1), "a button was pressed for an unmapped window"
+        subprocess.run(["xdotool", "windowmap", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+        time.sleep(0.5)
+        presses = len(target.records("ButtonPress"))
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        settle(lambda: len(target.records("ButtonPress")) > presses, "the mapped window was not clicked")
+        assert stream.close() == 0
+        print("input for an unmapped window is dropped and the stream carries on")
 
         wm.send_signal(signal.SIGCONT)
         set_focus(env, target.xid)
@@ -1971,6 +2546,88 @@ def check_appimage(env, home, entry, rejected, attach):
         server.wait(timeout=5)
 
 
+def children_of(pid):
+    """The process IDs and states of a process's children, zombies included."""
+    found = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[1]) == pid:
+            found.append((int(stat.parent.name), fields[0]))
+    return found
+
+
+def alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def check_launching(env, work):
+    """What launching leaves behind: processes, descriptors and hangs."""
+    home, tools = Path(work, "launching"), Path(work, "launching/tools")
+    applications = home / "data/applications"
+    applications.mkdir(parents=True)
+    tools.mkdir()
+    env = dict(env, XDG_DATA_HOME=str(home / "data"), XDG_DATA_DIRS="/nowhere")
+    token = "ef" * 16
+    report = home / "descriptors"
+    script = home / "app"
+    script.write_text(f"#!/bin/sh\nls -l /proc/$$/fd > {report}\n"
+                      "exec xev -name blood-reaped -geometry 200x150+300+200\n")
+    script.chmod(0o755)
+    (applications / "bus.desktop").write_text(
+        f"[Desktop Entry]\nType=Application\nName=Bus\nDBusActivatable=true\nExec={script}\n")
+    (applications / "stuck.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Stuck\nExec=true\n")
+
+    # Closing a D-Bus application leaves no zombie while the agent runs on.
+    # The agent's parent also hands it a descriptor that survives exec.
+    secret = os.open(home / "parents-file", os.O_CREAT | os.O_RDONLY, 0o600)
+    bus = Watch(env, "launch", token, "bus.desktop", pass_fds=(secret,))
+    os.close(secret)
+    xid = bus.window()
+    assert "parents-file" not in report.read_text(), report.read_text()
+    assert xid and children_of(bus.process.pid), "nothing was launched"
+    subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5,
+                   stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 2.5
+    while children_of(bus.process.pid):
+        assert time.monotonic() < deadline, f"left behind: {children_of(bus.process.pid)}"
+        time.sleep(0.05)
+    assert bus.process.poll() is None, "the agent ended before the check"
+    assert bus.finish()[0] == 0
+    print("a closed D-Bus application is reaped")
+
+    # Stand-ins that hang. gio's also starts an application, which must survive.
+    def stand_in(name, body):
+        path = tools / name
+        path.write_text(f"#!/bin/sh\necho $$ > {home}/{name}.pid\n{body}exec sleep 600\n")
+        path.chmod(0o755)
+
+    stand_in("systemd-run", "")
+    stand_in("gio", f"sleep 600 >/dev/null 2>&1 &\necho $! > {home}/app.pid\n")
+    env = dict(env, PATH=f"{tools}:{env['PATH']}")
+    remote = dict(env)
+    del remote["DISPLAY"]
+    for helper, session, args, limit in (("systemd-run", remote, ["list"], 10),
+                                         ("gio", env, ["launch", token, "stuck.desktop"], 30)):
+        began = time.monotonic()
+        result = subprocess.run([BLOOD_AGENT, "--desktop", *args], env=session, stdin=subprocess.PIPE,
+                                capture_output=True, timeout=limit + 15)
+        took = time.monotonic() - began
+        assert result.returncode == 1 and helper.encode() in result.stderr and b"seconds" in result.stderr, result
+        assert limit - 1 < took < limit + 5, (helper, took)
+        assert not Path(f"/proc/{(home / (helper + '.pid')).read_text().strip()}").exists(), f"{helper} was left"
+    application = int((home / "app.pid").read_text())
+    assert alive(application), "the launched application was killed with gio"
+    os.kill(application, signal.SIGKILL)
+    print("hung launch helpers are stopped, and what they started is not")
+
+
 def spawn_logged(env, command, path):
     with open(path, "wb") as output:
         return subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -2042,11 +2699,14 @@ def main():
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
+        check_grabs(env, work)
+        check_modifiers(env, work)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
         check_hyprland(env, work)
         check_app_owners(env, work)
+        check_launching(env, work)
         check_click_focus(env, work, wm)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):

@@ -62,14 +62,33 @@ pub fn Display.has_events(d: Display) -> bool {
 pub fn checked(mut d: Display, packet: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { Unavailable } {
     let request = send_request(mut d, packet)?
     let fence = send_request(mut d, get_input_focus_request())?
+    await_fence(mut d, request, 1, fence)?
+}
+
+/// `checked` for `count` requests that must reach the server in one write.
+priv fn checked_together(mut d: Display, mut requests: std.bytes.Bytes, count: u16) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let fence = get_input_focus_request()
+    requests.push_bytes(fence.view_of())
+    let first = bump_sequence(mut d)
+    for _ in 0..count { let _ = bump_sequence(mut d) }
+    let last = d.sequence
+    write_all_raw(d.fd, requests.view_of())?
+    await_fence(mut d, first, count, last)?
+}
+
+/// The first error among the `count` requests from `first`, once the reply to
+/// the request after them arrives.
+priv fn await_fence(mut d: Display, first: u16, count: u16, fence: u16) -> u8 needs { std.os.Libc } fails { Unavailable } {
     let code: u8 = 0
     loop {
         let .Some(reply) = next_packet(mut d, -1)? else { fail Unavailable {} }
         let kind = reply.byte(0)
         let sequence = std.bytes.load_u16_le(reply.view_of(), 2)
         if kind == 0u8 {
-            if sequence == request { code = reply.byte(1) }
             if sequence == fence { fail Unavailable {} }
+            // Sequence numbers wrap.
+            let offset = if sequence >= first { sequence - first } else { 65535u16 - first + sequence + 1u16 }
+            if offset < count && code == 0 { code = reply.byte(1) }
             continue
         }
         if kind == 1u8 {

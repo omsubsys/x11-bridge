@@ -871,13 +871,17 @@ pub fn window_title(mut d: Display, id: u32) -> Option<str> needs { std.os.Libc 
     .Some(property_bytes(title_reply).into_str_lossy())
 }
 
-/// Read a window title as stored, from a property of any type.
+/// Read a window title as stored, the way Hyprland chooses it: _NET_WM_NAME,
+/// else WM_NAME, each only as UTF8_STRING, STRING or TEXT.
 pub fn raw_title(mut d: Display, id: u32) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
     let title_atom = intern_atom(mut d, "_NET_WM_NAME")?
+    let utf8 = intern_atom(mut d, "UTF8_STRING")?
+    let text = intern_atom(mut d, "TEXT")?
     for atom in [title_atom, ATOM_WM_NAME] {
         let request = get_property_request(id, atom, 0, TITLE_WORDS, false)
         let .Some(reply) = call(mut d, request)? else { break }
-        if std.bytes.load_u32_le(reply.view_of(), 8) != 0 { return property_bytes(reply) }
+        let kind = std.bytes.load_u32_le(reply.view_of(), 8)
+        if kind == utf8 || kind == text || kind == ATOM_STRING { return property_bytes(reply) }
     }
     std.bytes.Bytes.new()
 }

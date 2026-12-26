@@ -3,6 +3,8 @@ namespace stream
 const EVENT_FOCUS_OUT: u8 = 10
 // The FocusOut detail for focus that moved to a child of the window.
 const NOTIFY_INFERIOR: u8 = 2
+// The FocusOut mode for a keyboard grab, which leaves the focus where it was.
+const NOTIFY_GRAB: u8 = 1
 const EVENT_DESTROY: u8 = 17
 const EVENT_UNMAP: u8 = 18
 const EVENT_MAP: u8 = 19
@@ -136,7 +138,7 @@ priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fail
     }
 }
 
-priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+priv fn Session.perform(mut s: Session, command: Command, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     match command {
         .Nothing => ()
         .FetchClipboard => board.request(mut d, 0)?
@@ -146,28 +148,48 @@ priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injec
             x11.resize_window(mut d, window, width, height)?
         }
         // Only negotiated when the injector was started with input allowed.
-        .Inject(input) => injector.apply(mut d, input)?
+        .Inject(input) => s.inject(input, mut d, capture, mut injector, mut board, window)?
     }
+}
+
+/// Inject input after the X events that came before it. A focus loss still
+/// waiting to be read would otherwise release what was pressed after it.
+priv fn Session.inject(mut s: Session, input: protocol.Input, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    s.handle_events(mut d, capture, mut injector, mut board, window)?
+    if s.closing || !injector.prepare(mut d, input)? { return }
+    x11.grab_server(mut d)?
+    defer {
+        let _ = x11.ungrab_server(mut d) catch {
+            x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not release the X server grab")
+        }
+    }
+    // Nothing else can change the focus now. A reply follows every earlier
+    // event, so after this round trip they have all arrived.
+    let _ = x11.get_input_focus(mut d)?
+    s.handle_events(mut d, capture, mut injector, mut board, window)?
+    if !s.closing { injector.apply_grabbed(mut d, input)? }
 }
 
 /// Consume every complete packet in `inbox`. Of several resizes in a row only
 /// the last one matters.
-priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32, signals: i32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     let resize = Command.Nothing
     loop {
+        // A backlog of slow input must not delay the end of the stream.
+        if signalled(signals) { return }
         match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
             .Ready { packet, consumed } => {
                 inbox.consume(consumed)
                 let command = s.receive(packet)?
                 if !(command is .Resize { .. }) {
-                    perform(std.mem.replace(mut resize, .Nothing), mut d, mut injector, mut board, window)?
-                    perform(command, mut d, mut injector, mut board, window)?
+                    s.perform(std.mem.replace(mut resize, .Nothing), mut d, capture, mut injector, mut board, window)?
+                    s.perform(command, mut d, capture, mut injector, mut board, window)?
                 } else {
                     resize = command
                 }
             }
             .Empty | .Incomplete => {
-                perform(resize, mut d, mut injector, mut board, window)?
+                s.perform(resize, mut d, capture, mut injector, mut board, window)?
                 return
             }
         }
@@ -202,6 +224,15 @@ priv fn Session.flush(mut s: Session) needs { std.os.Libc } fails { std.os.Errno
     }
     s.out.clear()
     s.sent = 0
+}
+
+/// A termination signal is waiting. It is left for the main loop to take.
+priv fn signalled(signals: i32) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(signals, POLLIN)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    fds.items[0].revents != 0
 }
 
 /// Wait until the consumer, the X server or the capture timer needs attention.
@@ -273,7 +304,13 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
             s.destroy()?
             return
         } else if kind == EVENT_FOCUS_OUT && view[1] != NOTIFY_INFERIOR {
-            injector.lose_focus(mut d)?
+            // A grab takes the keys but not the pointer: a GTK menu takes one
+            // while the button that opened it is still held.
+            if view[8] == NOTIFY_GRAB {
+                injector.release_keys(mut d)?
+            } else {
+                injector.lose_focus(mut d)?
+            }
         } else if kind == EVENT_UNMAP {
             injector.release(mut d)?
             if s.negotiated { s.send(protocol.Message.Pause)? }
@@ -446,7 +483,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         }
         if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {
             let eof = fill(mut inbox, mut scratch)?
-            s.receive_all(mut inbox, eof, mut d, mut injector, mut board, window) catch {
+            s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window, signal_fd) catch {
                 protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
                     fail Stopped { reason: "invalid consumer message or unavailable capability" }
                 x11.Unavailable { .. } => fail Stopped { reason: "X11 request failed" }

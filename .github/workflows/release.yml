@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # Builds and tests without publishing.
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/Dockerfile.blood
+      - scripts/check-release-tag.sh
+      - scripts/release-notices.sh
+      - scripts/test-blood-e2e.sh
+      - scripts/test-check-release-tag.sh
+      - LICENSE
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: sh scripts/test-check-release-tag.sh
+      - if: github.event_name == 'push'
+        run: sh scripts/check-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
+
+  build:
+    name: Agent (${{ matrix.arch }})
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: sh scripts/test-blood-e2e.sh
+      - name: Extract the tested agent
+        env:
+          AGENT: x11-bridge-agent-${{ matrix.arch }}
+        run: |
+          mkdir "$AGENT"
+          container=$(docker create x11-bridge-blood-test)
+          docker cp "$container:/usr/local/bin/x11-bridge-agent" "$AGENT/$AGENT"
+          docker rm "$container"
+          (cd "$AGENT" && sha256sum "$AGENT" > "$AGENT.sha256")
+          # This container has network access, so it only gets its own folder.
+          sh scripts/release-notices.sh notices
+          for file in THIRD-PARTY-NOTICES.txt glibc-source.tar; do
+              cp "notices/$file" "$AGENT/$file"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: x11-bridge-agent-${{ matrix.arch }}
+          path: x11-bridge-agent-${{ matrix.arch }}
+          if-no-files-found: error
+
+  collect:
+    name: Release files
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: x11-bridge-agent-*
+      - name: Check and collect
+        run: |
+          mkdir release
+          for arch in aarch64 x86_64; do
+              (cd "x11-bridge-agent-$arch" && sha256sum --strict --check "x11-bridge-agent-$arch.sha256")
+              cp "x11-bridge-agent-$arch/x11-bridge-agent-$arch"* release/
+          done
+          # One set covers both agents only if they were built from the same packages.
+          for file in THIRD-PARTY-NOTICES.txt glibc-source.tar; do
+              cmp "x11-bridge-agent-aarch64/$file" "x11-bridge-agent-x86_64/$file"
+              cp "x11-bridge-agent-aarch64/$file" release/
+              (cd release && sha256sum "$file" > "$file.sha256")
+          done
+          ls -l release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: collect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: release/*
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for file in release/*; do
+              gh attestation verify "$file" --repo "$GH_REPO" \
+                  --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+                  --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
+          # The tag can have moved while the agents were tested.
+          flags=$(sh scripts/check-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" $flags release/*

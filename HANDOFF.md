@@ -30,8 +30,20 @@ viewers can click an unfocused X11 window. The agent checks the X11 stacking
 order at the requested point before moving the pointer and checks the actual
 target before pressing a button. These checks and injection run under one X
 server grab. It accepts level-zero keysyms with explicit modifiers and core
-buttons 1 through 5. Existing physical key/button presses are rejected rather
-than adopted. Held input is released on pause, unmap, focus loss, protocol
+buttons 1 through 5. A key or button already held elsewhere is not adopted:
+its press is ignored. Held input is released on pause, unmap, focus loss, protocol
 failure and transport EOF. Physical input, grabs by other applications, keyboard
 layouts and compositor policies still affect delivery. Abrupt process
-termination or X server failure cannot guarantee input cleanup.
+termination or X server failure cannot guarantee input cleanup: a killed agent
+leaves its keys down until something releases them. Where it had turned off a
+key's repeat, the next agent to allow input turns it back on.
+
+A keyboard grab by another client leaves the focus where it was, so injected
+keys go to the grabbing client: a screen locker, a launcher such as rofi, or a
+window manager. The agent releases held keys when a grab starts, but keeps held
+buttons, and does not reject later input. It cannot tell such a grab from the
+application's own: a GTK context menu and another client's override-redirect
+window can produce the same FocusOut (mode Grab, detail NonlinearVirtual), and
+X11 has no request that names the holder. A probe grab fails in both cases, and
+when it succeeds it sends focus events to the application. Do not allow input
+while the desktop may be locked.
