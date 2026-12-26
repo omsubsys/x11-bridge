@@ -174,3 +174,44 @@ priv fn undo_left(mut d: Display, xtest: u8, left: Vec<Left>) needs { std.os.Lib
     }
     ungrab_server(mut d)?
 }
+
+/// XWayland 24.1 loses the first XTEST key it is ever sent. Spend one, on a key
+/// that types nothing, once for each server: a root property says it is done.
+/// Its name is not a record's, and it is made when input starts, so it shows
+/// nothing about what was typed.
+pub fn spend_first_key(mut d: Display, xtest: u8) needs { std.os.Libc } fails { Unavailable } {
+    let atom = intern_atom(mut d, "_SEAM_FIRST_KEY")?
+    let .Some(done) = get_property(mut d, d.root, atom, 0, 1, false)? else { fail Unavailable {} }
+    if done.typ != 0 { return }
+    let keys = keyboard(mut d)?
+    let .Some(keycode) = key_without_symbols(keys.map, d.min_keycode) else { return }
+    let tap = batch()
+    tap.add(request(18, 0, [d.root, atom, CARDINAL, 8, 1, 1]))
+    // Core event codes: KeyPress and KeyRelease.
+    tap.input(d.root, xtest, 2, keycode, 0, 0)
+    tap.input(d.root, xtest, 3, keycode, 0, 0)
+    let _ = tap.send(mut d)?
+}
+
+/// The highest keycode that stands for nothing.
+priv fn key_without_symbols(map: Keymap, min_keycode: u8) -> Option<u8> {
+    if map.per == 0 { return .None }
+    let key = map.symbols.len() / map.per
+    while key > 0 {
+        key -= 1
+        let empty = true
+        for n in 0..map.per {
+            if map.symbols[key * map.per + n] != 0 { empty = false }
+        }
+        let code = min_keycode.to_u64() + key
+        if empty && code <= 255 { return .Some(code.to_u8()) }
+    }
+    .None
+}
+
+test "the spare key is the highest without any symbol" {
+    let map = Keymap { per: 2, symbols: [0x61u32, 0x41, 0, 0, 0, 0x42, 0, 0, 0x63, 0] }
+    assert key_without_symbols(map, 8) == .Some(11)
+    assert key_without_symbols(Keymap { per: 1, symbols: [0x61u32] }, 8).is_none()
+    assert key_without_symbols(Keymap { per: 0, symbols: [] }, 8).is_none()
+}

@@ -1502,7 +1502,9 @@ def check_modifiers(env, work):
         # What is typed leaves nothing for a client that connects afterwards.
         # Under Shift on this keymap the letters are also hushed.
         repeats = repeating_keys(env)
-        counter = GrabCounter(env)
+        # As under XWayland, on a server that has not had its spare key yet.
+        subprocess.run(["xprop", "-root", "-remove", "_SEAM_FIRST_KEY"], env=env, check=True, timeout=5)
+        counter = GrabCounter(env, xwayland=True)
         try:
             stream = Stream(env, target.xid, command=[
                 BLOOD_AGENT, "--display", counter.display, "--window", str(target.xid), "--allow-input"],
@@ -1544,6 +1546,11 @@ def check_modifiers(env, work):
 
         # A record is made before its press and dropped after its release, and
         # no key takes a selection.
+        spare = [r for r in counter.requests[:started] if event(r) == 2]
+        assert len(spare) == 1, f"{len(spare)} spare keys went out as input started"
+        assert "_SEAM_FIRST_KEY" in subprocess.check_output(
+            ["xprop", "-root", "_SEAM_FIRST_KEY"], env=env, text=True, timeout=5).split("(")[0]
+        assert not any(event(r) == 2 and r[5] == spare[0][5] for r in counter.requests[started:])
         typed, unrecorded = counter.requests[started:], 0
         assert not any(r[0] == 22 for r in typed), "typing changed a selection's owner"
         for n, sent in enumerate(typed):
@@ -1667,6 +1674,222 @@ def check_modifiers(env, work):
     finally:
         load(original)
         target.stop()
+
+
+def check_input_burst(env, spawn, work):
+    """A long run of queued input holds nothing else back, and all of it lands."""
+    target = Events(env, work, "blood-burst", "300x200+50+50")
+    subprocess.run(["xdotool", "windowfocus", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+    stream = Stream(env, target.xid, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    stream.frame()
+    def queued(kind, payload):
+        return packet(kind, stream.generation, 1, payload)
+
+    def resize(width, height):
+        return queued(RESIZE, struct.pack("<II", width, height))
+
+    # Small enough to be read at once: the first size must be seen before the
+    # second is applied.
+    moves = [queued(INPUT, motion(10 + n % 100, 20)) for n in range(1200)]
+    stream.process.stdin.write(resize(320, 220) + b"".join(moves) + resize(340, 240))
+    stream.process.stdin.flush()
+    sizes = []
+    while (340, 240) not in sizes:
+        kind, _, _, payload = stream.read()
+        if kind == FRAME:
+            sizes.append(struct.unpack_from("<II", payload))
+    assert (320, 220) in sizes, f"no frame until all of the input was handled: {sizes}"
+
+    taps = 3000
+    burst = []
+    for n in range(taps):
+        burst.append(queued(INPUT, motion(10 + n % 100, 20)))
+        burst.append(queued(INPUT, key(0x61, 1)))
+        burst.append(queued(INPUT, key(0x61, 0)))
+    burst.append(queued(INPUT, key(0x7a, 1)))
+    burst.append(queued(INPUT, key(0x7a, 0)))
+
+    def write():
+        stream.process.stdin.write(b"".join(burst))
+        stream.process.stdin.flush()
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    writer.join()
+    # Closing right behind the input loses none of it.
+    stream.process.stdin.close()
+    deadline = time.monotonic() + 60
+    while stream.fill(len(stream.pending) + 1, deadline):
+        stream.pending = b""
+    assert stream.process.wait(timeout=30) == 0
+    settle(lambda: target.saw("KeyRelease", "keysym 0x7a, z"), "the last key was lost")
+    assert len(target.records("KeyPress")) == taps + 1, len(target.records("KeyPress"))
+    presses = [r for r in target.records("KeyPress") if "keysym 0x7a, z" in r]
+    assert target.records("KeyPress")[-1] == presses[0], "input arrived out of order"
+
+    # Nor does a consumer that stops reading too. The resize makes the agent
+    # write a frame, and so find out, with nearly all of the input still queued.
+    stream = Stream(env, target.xid, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    stream.frame()
+    burst = [resize(320, 220)]
+    for n in range(taps):
+        burst.append(queued(INPUT, motion(10 + n % 100, 20)))
+        burst.append(queued(INPUT, key(0x61, 1)))
+        burst.append(queued(INPUT, key(0x61, 0)))
+    stream.process.stdin.write(b"".join(burst))
+    stream.process.stdin.close()
+    stream.process.stdout.close()
+    assert stream.process.wait(timeout=60) == 0, stream.process.stderr.read()
+    stream.process.stderr.close()
+    wanted = 2 * taps + 1
+    settle(lambda: len(target.records("KeyPress")) >= wanted, "queued input was lost")
+    assert len(target.records("KeyPress")) == wanted
+    target.stop()
+    print("a burst of input leaves frames flowing and arrives whole and in order")
+
+
+SERVER_GRAB = '''
+import ctypes as c, sys
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+d = c.c_void_p(x.XOpenDisplay(None))
+x.XGrabServer(d)
+x.XSync(d, 0)
+print("grabbed", flush=True)
+sys.stdin.readline()
+x.XUngrabServer(d)
+x.XSync(d, 0)
+'''
+
+
+class Grab:
+    """Another client holding the whole server, as a screenshot tool may."""
+
+    def __init__(self, env):
+        self.process = subprocess.Popen([sys.executable, "-I", "-c", SERVER_GRAB], env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert self.process.stdout.readline() == "grabbed\n"
+
+    def release(self):
+        self.process.communicate("\n", timeout=10)
+
+
+def keys_down(env):
+    return server_query(env, "k=(c.c_ubyte*32)(); x.XQueryKeymap(d,k); "
+                             "print([i for i in range(256) if k[i//8]>>(i%8)&1])")
+
+
+def check_waiting(env, work, xserver):
+    """No wait for the server has a limit until the agent is told to stop."""
+    target = Events(env, work, "blood-waiting", "200x150+50+50")
+
+    def holding():
+        subprocess.run(["xdotool", "windowfocus", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+        stream = Stream(env, target.xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        stream.send(INPUT, payload=motion(30, 40))
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        stream.send(INPUT, payload=button(1, 1))
+        settle(lambda: button_down(env, 1), "the button was not pressed")
+        return stream
+
+    def queue(stream):
+        for _ in range(200):
+            stream.send(INPUT, payload=motion(31, 41))
+            stream.send(INPUT, payload=key(0x61, 1))
+            stream.send(INPUT, payload=key(0x61, 0))
+
+    def stop(stream, ending):
+        if ending == "SIGTERM":
+            stream.process.terminate()
+        else:
+            stream.process.stdin.close()
+            if ending == "closed pipes":
+                stream.process.stdout.close()
+
+    def nothing_held(why):
+        settle(lambda: not button_down(env, 1) and keys_down(env) == "[]", f"{why}: input stayed down")
+
+    def dispose(stream):
+        if not stream.process.stdin.closed:
+            stream.process.stdin.close()
+        stream.process.stdout.close()
+        stream.process.stderr.close()
+
+    # A long grab is no fault: the stream goes on, with everything still held.
+    stream = holding()
+    grab = Grab(env)
+    queue(stream)
+    time.sleep(5)
+    assert stream.process.poll() is None, "a server grab ended the stream"
+    grab.release()
+    stream.send(INPUT, payload=key(0x7a, 1))
+    stream.send(INPUT, payload=key(0x7a, 0))
+    # Shift is still held, so the z arrives as a capital.
+    settle(lambda: target.saw("KeyRelease", "keysym 0x5a, Z"), "no input after the grab")
+    assert button_down(env, 1) and keys_down(env) != "[]", "held input was released by a grab"
+    stop(stream, "end of input")
+    assert stream.process.wait(timeout=10) == 0
+    nothing_held("closing after a grab")
+    dispose(stream)
+
+    # A grab that ends while the agent is stopping still gets the releases.
+    for ending in ("end of input", "SIGTERM", "closed pipes"):
+        stream = holding()
+        grab = Grab(env)
+        stream.send(INPUT, payload=motion(31, 41))
+        time.sleep(0.2)
+        stop(stream, ending)
+        time.sleep(1)
+        assert stream.process.poll() is None, f"{ending}: gave up on a grab at once"
+        grab.release()
+        stream.process.wait(timeout=8)
+        nothing_held(f"{ending} during a grab")
+        dispose(stream)
+
+    # A server that never answers cannot keep the agent from ending. One silence
+    # is enough, so this takes little more than the limit of 3 seconds.
+    for ending in ("end of input", "SIGTERM", "closed pipes"):
+        for queued in (False, True):
+            stream = holding()
+            xserver.send_signal(signal.SIGSTOP)
+            try:
+                if queued:
+                    queue(stream)
+                began = time.monotonic()
+                stop(stream, ending)
+                stream.process.wait(timeout=5)
+                assert queued or time.monotonic() - began < 5
+            finally:
+                xserver.send_signal(signal.SIGCONT)
+            # The server drops what an agent that has left wrote to it, so the
+            # releases are lost, as when the agent is killed.
+            time.sleep(0.5)
+            assert button_down(env, 1) and keys_down(env) != "[]", "the releases arrived after all"
+            subprocess.run(["xdotool", "mouseup", "1", "keyup", "Shift_L", "keyup", "a"],
+                           env=env, check=True, timeout=5)
+            nothing_held("cleaning up")
+            dispose(stream)
+    # A server frozen before the agent starts must not keep it once its input ends.
+    for args in (["--display", DISPLAY, "--window", str(target.xid)], ["--display", DISPLAY],
+                 ["--desktop", "attach", "ab" * 16, str(target.xid)]):
+        xserver.send_signal(signal.SIGSTOP)
+        try:
+            agent = subprocess.Popen([BLOOD_AGENT, *args], env=env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(0.5)
+            assert agent.poll() is None, (args, agent.stderr.read())
+            agent.stdin.close()
+            assert agent.wait(timeout=5) != 0, args
+            agent.stdout.close()
+            agent.stderr.close()
+        finally:
+            xserver.send_signal(signal.SIGCONT)
+    target.stop()
+    print("waits for the server have no limit until the agent is stopping, and then end")
 
 
 def check_clipboard(env, spawn):
@@ -1953,6 +2176,7 @@ class SpoilingServer:
 
     def __init__(self, env):
         self.spoil, self.spoiled = False, 0
+        self.delay = 0
         self.display = ":96"
         cookie = subprocess.check_output(["xauth", "list", DISPLAY], env=env, text=True).split()[-1]
         subprocess.run(["xauth", "add", self.display, ".", cookie], env=env, check=True)
@@ -1982,9 +2206,11 @@ class SpoilingServer:
             server.sendall(setup + source.read((name + 3 & ~3) + (data + 3 & ~3)))
             while head := source.read(4):
                 body = bytearray(source.read(struct.unpack_from("<H", head, 2)[0] * 4 - 4))
-                if head[0] == 73 and self.spoil:  # GetImage
-                    struct.pack_into("<H", body, 8, 0xffff)
-                    self.spoiled += 1
+                if head[0] == 73:  # GetImage
+                    time.sleep(self.delay)
+                    if self.spoil:
+                        struct.pack_into("<H", body, 8, 0xffff)
+                        self.spoiled += 1
                 server.sendall(head + body)
         except OSError:
             pass  # The agent has gone.
@@ -2023,6 +2249,56 @@ def check_race_limit(env, spawn):
     finally:
         server.close()
     print("captures that keep failing end the stream after a while")
+
+
+def check_slow_refusals(env, spawn):
+    """A slow server that keeps refusing images holds nothing else back, and a
+    window that is hidden meanwhile starts the count of refusals again."""
+    spawn(["xlogo", "-title", "blood-slow", "-geometry", "100x80+10+10"])
+    xid = wait_for_title(env, "blood-slow")
+
+    def connect(server):
+        stream = Stream(env, xid, command=[BLOOD_AGENT, "--display", server.display, "--window", str(xid)])
+        stream.send(HELLO, 0, struct.pack("<I", VIEW))
+        while not stream.quiet():
+            stream.frame()
+        server.spoil = True
+        stream.send(RESUME)  # Asks for a new frame.
+        return stream
+
+    def mapped(how):
+        subprocess.run(["xdotool", how, "--sync", str(xid)], env=env, check=True, timeout=5)
+
+    server = SpoilingServer(env)
+    try:
+        server.delay = 0.1
+        stream = connect(server)
+        time.sleep(0.5)
+        began = time.monotonic()
+        stream.process.stdin.close()
+        assert stream.process.wait(timeout=20) == 0, stream.process.stderr.read()
+        took = time.monotonic() - began
+        assert took < 2, f"input closed, the agent ran on for {took:.1f} s"
+        stream.close()
+    finally:
+        server.close()
+
+    server = SpoilingServer(env)
+    try:
+        stream = connect(server)
+        # About 100 refusals on each side of hiding, and 150 end the stream.
+        for _ in range(2):
+            began = server.spoiled
+            settle(lambda: server.spoiled - began >= 100 or stream.process.poll() is not None, "no refusals")
+            assert stream.process.poll() is None, "the count ran on while the window was hidden"
+            mapped("windowunmap")
+            time.sleep(0.5)
+            mapped("windowmap")
+        assert stream.process.poll() is None, stream.process.stderr.read()
+        stream.close()
+    finally:
+        server.close()
+    print("slow refusals hold nothing back, and hiding the window starts the count again")
 
 
 def check_interrupted_captures(env):
@@ -3205,11 +3481,14 @@ def main():
         check_interrupted_captures(env)
         check_resize_burst(env)
         check_race_limit(env, spawn)
+        check_slow_refusals(env, spawn)
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
         check_grabs(env, work)
         check_modifiers(env, work)
+        check_input_burst(env, spawn, work)
+        check_waiting(env, work, xserver)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)

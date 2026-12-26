@@ -44,7 +44,11 @@ on release. A client that connects afterwards finds no trace of the order or
 choice of keys in the records: they have no selections of their own, whose
 change times the server would keep, and all their names are created at once.
 Keycodes are never logged. A server that ran an agent older than this keeps what
-that one left, until the X server restarts.
+that one left, until the X server restarts. Under XWayland the first agent
+that allows input also leaves `_SEAM_FIRST_KEY` on the root window, which tells
+any client that such an agent has run since the X server started. It is set as
+input starts, after one tap of a key without a symbol, so it says nothing about
+whether or what anyone typed.
 
 A keyboard grab by another client leaves the focus where it was, so injected
 keys go to the grabbing client: a screen locker, a launcher such as rofi, or a

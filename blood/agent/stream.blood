@@ -13,6 +13,9 @@ const EVENT_PROPERTY: u8 = 28
 // StructureNotify, FocusChange and PropertyChange.
 const WINDOW_EVENTS: u32 = 0x620000
 const FRAME_NS: u64 = 33000000
+/// How long queued input is handled before frames, signals and the end of input
+/// get a turn.
+const INPUT_NS: u64 = 10000000
 /// Failed captures in a row before giving up, about 5 seconds' worth. A window
 /// that keeps resizing can spoil many.
 const MAX_RACES: u32 = 150
@@ -21,6 +24,7 @@ const STDIN: i32 = 0
 const STDOUT: i32 = 1
 const POLLIN: i16 = 1
 const POLLOUT: i16 = 4
+const POLLRDHUP: i16 = 0x2000
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const O_NONBLOCK: i32 = 2048
@@ -173,15 +177,26 @@ priv fn Session.inject(mut s: Session, input: protocol.Input, mut d: x11.Display
     if !s.closing { injector.apply_grabbed(mut d, input)? }
 }
 
-/// Consume every complete packet in `inbox`. Of several resizes in a row only
-/// the last one matters.
-priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32, signals: i32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+/// Consume the complete packets in `inbox`, in order, for a short while. True
+/// when some are left. Of several resizes in a row only the last one matters.
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32, signals: i32) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     let resize = Command.Nothing
+    let deadline = std.sys.Clock.now() + INPUT_NS
     loop {
         // A backlog of slow input must not delay the end of the stream.
-        if signalled(signals) { return }
+        if signalled(signals) { return false }
         match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
             .Ready { packet, consumed } => {
+                // A frame is far larger than a pipe holds: keep it moving while
+                // input is handled. The main loop sees to a consumer that left.
+                let left = false
+                s.flush() catch {
+                    std.os.Errno { .. } => { left = true }
+                }
+                if left || std.sys.Clock.now() >= deadline {
+                    s.perform(resize, mut d, capture, mut injector, mut board, window)?
+                    return true
+                }
                 inbox.consume(consumed)
                 let command = s.receive(packet)?
                 if !(command is .Resize { .. }) {
@@ -193,7 +208,7 @@ priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: boo
             }
             .Empty | .Incomplete => {
                 s.perform(resize, mut d, capture, mut injector, mut board, window)?
-                return
+                return false
             }
         }
     }
@@ -232,6 +247,15 @@ priv fn Session.flush(mut s: Session) needs { std.os.Libc } fails { std.os.Errno
 /// A termination signal is waiting. It is left for the main loop to take.
 priv fn signalled(signals: i32) -> bool needs { std.os.Libc } {
     let fds = std.os.poll_batch(signals, POLLIN)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    fds.items[0].revents != 0
+}
+
+/// The other end of `fd` has closed, whatever is still to be read from it.
+priv fn hung_up(fd: i32) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(fd, POLLRDHUP)
     let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
         std.os.Errno { .. } => return false
     }
@@ -375,6 +399,23 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
     if window == d.root {
         fail Stopped { reason: "select a client window, not the root" }
     }
+    // Termination signals become a normal return, so held input is released.
+    // Declared before the release below so that it closes after it. Waits for
+    // the server watch them, and the consumer, from here on.
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Quit]
+    let signals = std.sys.Signals.open(watched) catch {
+        std.sys.IoError { .. } => fail Stopped { reason: "cannot watch termination signals" }
+    }
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => fd.raw_fd()
+        .None => -1
+    }
+    defer {
+        let _ = std.sys.Signals.close(move signals) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore signal handling")
+        }
+    }
+    x11.watch_for_stop(mut d, signal_fd)
     if x11.checked(mut d, x11.select_events(window, WINDOW_EVENTS))? != 0 {
         fail Stopped { reason: "cannot watch the selected window" }
     }
@@ -418,37 +459,36 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         sent: 0
     }
     s.send(protocol.Message.Hello { capabilities: offered })?
-    // Termination signals become a normal return, so held input is released.
-    // Declared before the release below so that it closes after it.
-    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Quit]
-    let signals = std.sys.Signals.open(watched) catch {
-        std.sys.IoError { .. } => fail Stopped { reason: "cannot watch termination signals" }
-    }
-    let signal_fd = match std.sys.Signals.poll_fd(signals) {
-        .Some(fd) => fd.raw_fd()
-        .None => -1
-    }
-    defer {
-        let _ = std.sys.Signals.close(move signals) catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore signal handling")
-        }
-    }
     let inbox = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.zeroed(65536)
     // Release whatever is still held however the stream ends.
     defer {
+        x11.stop(mut d)
         let _ = injector.release(mut d) catch {
             x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not release held input")
         }
     }
     let drain_deadline: u64 = 0
+    // Input read and not yet handled, and whether the consumer has finished.
+    let backlog = false
+    let eof = false
+    // The consumer reads nothing more, but what it sent is still to be handled.
+    let deaf = false
     loop {
         let signal = std.sys.Signals.try_recv(signals) catch {
             std.sys.IoError { .. } => fail Stopped { reason: "cannot read termination signals" }
         }
         if signal is .Some(_) { return }
         s.flush() catch {
-            std.os.Errno { .. } => fail Stopped { reason: "output transport closed" }
+            std.os.Errno { .. } => {
+                if !hung_up(STDIN) { fail Stopped { reason: "output transport closed" } }
+                deaf = true
+                x11.stop(mut d)
+            }
+        }
+        if deaf {
+            s.out.clear()
+            s.sent = 0
         }
         let now = std.sys.Clock.now()
         if s.closing {
@@ -467,14 +507,17 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         }
         // Capture only once earlier output has drained, so a slow consumer
         // always receives the newest frame and never a backlog.
-        let wanted = s.negotiated && s.dirty && !s.paused && !s.closing && s.out.len() == 0
+        let wanted = s.negotiated && s.dirty && !s.paused && !s.closing && !deaf && s.out.len() == 0
         if wanted && now >= s.last_capture + FRAME_NS {
             // Anchor to the start so a slow capture never causes catch-up frames.
             s.last_capture = now
             s.capture(mut d, capture, mut injector, window)?
+            // Without a frame the next attempt waits from now, not from the
+            // start of this one, so a slow failing capture leaves input a turn.
+            if s.dirty { s.last_capture = std.sys.Clock.now() }
             continue
         }
-        let timeout: i32 = if d.has_events() {
+        let timeout: i32 = if d.has_events() || backlog {
             0
         } else if wanted {
             ((s.last_capture + FRAME_NS - now) / 1000000 + 1).to_i32()
@@ -490,14 +533,17 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
             wait_writable(signal_fd, 100)?
             continue
         }
-        if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {
-            let eof = fill(mut inbox, mut scratch)?
-            s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window, signal_fd) catch {
+        let readable = wait(d.socket(), signal_fd, s.out.len() > 0, timeout)?
+        if readable || backlog {
+            // Nothing more is read until what was read is handled, so a fast
+            // consumer waits instead of filling memory.
+            if !backlog { eof = fill(mut inbox, mut scratch)? }
+            backlog = s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window, signal_fd) catch {
                 protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
                     fail Stopped { reason: "invalid consumer message or unavailable capability" }
                 x11.Unavailable { .. } => fail Stopped { reason: "X11 request failed" }
             }
-            if eof { return }
+            if eof && !backlog { return }
         }
         s.handle_events(mut d, capture, mut injector, mut board, window)?
         injector.check_focus(mut d)?
