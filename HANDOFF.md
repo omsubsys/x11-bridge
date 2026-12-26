@@ -35,3 +35,13 @@ than adopted. Held input is released on pause, unmap, focus loss, protocol
 failure and transport EOF. Physical input, grabs by other applications, keyboard
 layouts and compositor policies still affect delivery. Abrupt process
 termination or X server failure cannot guarantee input cleanup.
+
+A keyboard grab by another client leaves the focus where it was, so injected
+keys go to the grabbing client: a screen locker, a launcher such as rofi, or a
+window manager. The agent releases held keys when a grab starts, but keeps held
+buttons, and does not reject later input. It cannot tell such a grab from the
+application's own: a GTK context menu and another client's override-redirect
+window can produce the same FocusOut (mode Grab, detail NonlinearVirtual), and
+X11 has no request that names the holder. A probe grab fails in both cases, and
+when it succeeds it sends focus events to the application. Do not allow input
+while the desktop may be locked.
