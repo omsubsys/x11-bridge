@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -1193,6 +1194,63 @@ def check_modifiers(env, work):
     finally:
         load(original)
         target.stop()
+
+
+def check_input_burst(env, spawn, work):
+    """A long run of queued input holds nothing else back, and all of it lands."""
+    target = Events(env, work, "blood-burst", "300x200+50+50")
+    subprocess.run(["xdotool", "windowfocus", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+    stream = Stream(env, target.xid, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    stream.frame()
+    def queued(kind, payload):
+        return packet(kind, stream.generation, 1, payload)
+
+    def resize(width, height):
+        return queued(RESIZE, struct.pack("<II", width, height))
+
+    # Small enough to be read at once: the first size must be seen before the
+    # second is applied.
+    moves = [queued(INPUT, motion(10 + n % 100, 20)) for n in range(1200)]
+    stream.process.stdin.write(resize(320, 220) + b"".join(moves) + resize(340, 240))
+    stream.process.stdin.flush()
+    sizes = []
+    while (340, 240) not in sizes:
+        kind, _, _, payload = stream.read()
+        if kind == FRAME:
+            sizes.append(struct.unpack_from("<II", payload))
+    assert (320, 220) in sizes, f"no frame until all of the input was handled: {sizes}"
+
+    taps = 3000
+    burst = []
+    for n in range(taps):
+        burst.append(queued(INPUT, motion(10 + n % 100, 20)))
+        burst.append(queued(INPUT, key(0x61, 1)))
+        burst.append(queued(INPUT, key(0x61, 0)))
+    burst.append(queued(INPUT, key(0x7a, 1)))
+    burst.append(queued(INPUT, key(0x7a, 0)))
+
+    def write():
+        stream.process.stdin.write(b"".join(burst))
+        stream.process.stdin.flush()
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    writer.join()
+    # Closing right behind the input loses none of it.
+    stream.process.stdin.close()
+    deadline = time.monotonic() + 60
+    while stream.fill(len(stream.pending) + 1, deadline):
+        stream.pending = b""
+    assert stream.process.wait(timeout=30) == 0
+    settle(lambda: target.saw("KeyRelease", "keysym 0x7a, z"), "the last key was lost")
+    assert len(target.records("KeyPress")) == taps + 1, len(target.records("KeyPress"))
+    presses = [r for r in target.records("KeyPress") if "keysym 0x7a, z" in r]
+    assert target.records("KeyPress")[-1] == presses[0], "input arrived out of order"
+    stream.process.stdout.close()
+    stream.process.stderr.close()
+    target.stop()
+    print("a burst of input leaves frames flowing and arrives whole and in order")
 
 
 def check_clipboard(env, spawn):
@@ -2555,6 +2613,7 @@ def main():
         check_child_focus(env, work, wm)
         check_grabs(env, work)
         check_modifiers(env, work)
+        check_input_burst(env, spawn, work)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)

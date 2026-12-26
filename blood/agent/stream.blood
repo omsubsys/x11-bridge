@@ -13,6 +13,9 @@ const EVENT_PROPERTY: u8 = 28
 // StructureNotify, FocusChange and PropertyChange.
 const WINDOW_EVENTS: u32 = 0x620000
 const FRAME_NS: u64 = 33000000
+/// How long queued input is handled before frames, signals and the end of input
+/// get a turn.
+const INPUT_NS: u64 = 10000000
 const DRAIN_NS: u64 = 2000000000
 const STDIN: i32 = 0
 const STDOUT: i32 = 1
@@ -170,15 +173,20 @@ priv fn Session.inject(mut s: Session, input: protocol.Input, mut d: x11.Display
     if !s.closing { injector.apply_grabbed(mut d, input)? }
 }
 
-/// Consume every complete packet in `inbox`. Of several resizes in a row only
-/// the last one matters.
-priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32, signals: i32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+/// Consume the complete packets in `inbox`, in order, for a short while. True
+/// when some are left. Of several resizes in a row only the last one matters.
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32, signals: i32) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     let resize = Command.Nothing
+    let deadline = std.sys.Clock.now() + INPUT_NS
     loop {
         // A backlog of slow input must not delay the end of the stream.
-        if signalled(signals) { return }
+        if signalled(signals) { return false }
         match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
             .Ready { packet, consumed } => {
+                if std.sys.Clock.now() >= deadline {
+                    s.perform(resize, mut d, capture, mut injector, mut board, window)?
+                    return true
+                }
                 inbox.consume(consumed)
                 let command = s.receive(packet)?
                 if !(command is .Resize { .. }) {
@@ -190,7 +198,7 @@ priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: boo
             }
             .Empty | .Incomplete => {
                 s.perform(resize, mut d, capture, mut injector, mut board, window)?
-                return
+                return false
             }
         }
     }
@@ -418,6 +426,9 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         }
     }
     let drain_deadline: u64 = 0
+    // Input read and not yet handled, and whether the consumer has finished.
+    let backlog = false
+    let eof = false
     loop {
         let signal = std.sys.Signals.try_recv(signals) catch {
             std.sys.IoError { .. } => fail Stopped { reason: "cannot read termination signals" }
@@ -450,7 +461,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
             s.capture(mut d, capture, mut injector, window)?
             continue
         }
-        let timeout: i32 = if d.has_events() {
+        let timeout: i32 = if d.has_events() || backlog {
             0
         } else if wanted {
             ((s.last_capture + FRAME_NS - now) / 1000000 + 1).to_i32()
@@ -466,14 +477,17 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
             wait_writable(signal_fd, 100)?
             continue
         }
-        if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {
-            let eof = fill(mut inbox, mut scratch)?
-            s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window, signal_fd) catch {
+        let readable = wait(d.socket(), signal_fd, s.out.len() > 0, timeout)?
+        if readable || backlog {
+            // Nothing more is read until what was read is handled, so a fast
+            // consumer waits instead of filling memory.
+            if !backlog { eof = fill(mut inbox, mut scratch)? }
+            backlog = s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window, signal_fd) catch {
                 protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
                     fail Stopped { reason: "invalid consumer message or unavailable capability" }
                 x11.Unavailable { .. } => fail Stopped { reason: "X11 request failed" }
             }
-            if eof { return }
+            if eof && !backlog { return }
         }
         s.handle_events(mut d, capture, mut injector, mut board, window)?
         injector.check_focus(mut d)?
