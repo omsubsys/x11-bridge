@@ -108,14 +108,6 @@ pub fn repeats(mut d: Display, keycode: u8) -> bool needs { std.os.Libc } fails 
     (reply.byte(20 + (keycode / 8).to_u64()) & (1u8 << (keycode % 8))) != 0
 }
 
-/// Turn the server's repeat of one key on or off.
-pub fn set_repeat(mut d: Display, keycode: u8, on: bool) needs { std.os.Libc } fails { Unavailable } {
-    // ChangeKeyboardControl with the key and auto-repeat mode.
-    if checked(mut d, request(102, 0, [0xc0, keycode.to_u32(), if on { 1u32 } else { 0u32 }]))? != 0 {
-        fail Unavailable {}
-    }
-}
-
 /// The modifier bits a keycode stands for.
 pub fn modifiers_of(map: ModifierMap, keycode: u8) -> u8 {
     let bits: u8 = 0

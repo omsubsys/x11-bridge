@@ -1,0 +1,55 @@
+namespace x11
+
+// Key repeat that is turned off for a held key is recorded on the server, so a
+// later agent can turn it back on after this one is killed. Each key has a root
+// property as the record and a selection of the same name, which the server
+// drops with the client that owns it.
+
+const CARDINAL: u32 = 6
+
+priv fn hush_name(keycode: u64) -> str {
+    "_X11_BRIDGE_HUSHED_$keycode"
+}
+
+/// Turn the server's repeat of one key off, and record it as `owner`'s doing.
+/// One write carries it all, so a kill cannot leave the key off unrecorded.
+pub fn hush_key(mut d: Display, owner: u32, keycode: u8) needs { std.os.Libc } fails { Unavailable } {
+    let atom = intern_atom(mut d, hush_name(keycode.to_u64()))?
+    let together = request(22, 0, [owner, atom, 0])
+    // A one-byte property, then ChangeKeyboardControl with auto-repeat off.
+    let record = request(18, 0, [d.root, atom, CARDINAL, 8, 1, 1])
+    together.push_bytes(record.view_of())
+    let off = request(102, 0, [0xc0, keycode.to_u32(), 0])
+    together.push_bytes(off.view_of())
+    if checked_together(mut d, mut together, 3)? != 0 {
+        fail Unavailable {}
+    }
+}
+
+/// Turn the repeat of a hushed key back on and drop its record.
+pub fn unhush_key(mut d: Display, keycode: u8) needs { std.os.Libc } fails { Unavailable } {
+    let atom = intern_atom(mut d, hush_name(keycode.to_u64()))?
+    let together = request(102, 0, [0xc0, keycode.to_u32(), 1])
+    let forget = request(19, 0, [d.root, atom])
+    together.push_bytes(forget.view_of())
+    let disown = request(22, 0, [0, atom, 0])
+    together.push_bytes(disown.view_of())
+    if checked_together(mut d, mut together, 3)? != 0 {
+        fail Unavailable {}
+    }
+}
+
+/// Restore the keys whose agent is gone. The caller holds the server grab, so
+/// no live agent is between recording a key and owning it.
+pub fn restore_hushed(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
+    for keycode in d.min_keycode.to_u64()..d.max_keycode.to_u64() + 1 {
+        // An atom that does not exist was never used to record anything.
+        let query = intern_atom_request(hush_name(keycode), true)
+        let .Some(reply) = call(mut d, query)? else { fail Unavailable {} }
+        if reply.len() < 12 { fail Unavailable {} }
+        let atom = std.bytes.load_u32_le(reply.view_of(), 8)
+        if atom == 0 || selection_owner(mut d, atom)? != 0 { continue }
+        let .Some(record) = get_property(mut d, d.root, atom, 0, 1, false)? else { fail Unavailable {} }
+        if record.typ != 0 { unhush_key(mut d, keycode.to_u8())? }
+    }
+}
