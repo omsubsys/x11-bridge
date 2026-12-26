@@ -13,6 +13,8 @@ const FOCUS_WAIT_NS: u64 = 200000000
 const FOCUS_CHECK_MS: i32 = 5
 /// How long presses stop waiting after the focus never came.
 const FOCUS_REST_NS: u64 = 30000000000
+const SHIFT_L: u32 = 0xffe1
+const SHIFT_R: u32 = 0xffe2
 const NUM_LOCK: u32 = 0xff7f
 const SCROLL_LOCK: u32 = 0xff14
 
@@ -310,9 +312,11 @@ priv fn Injector.missing_modifiers(i: Injector, mut d: x11.Display, kind: u8, de
 }
 
 /// The modifiers a key stands for. The lock keys count as none: locking those
-/// would be a different key press.
-priv fn Injector.modifiers_for(i: Injector, mut d: x11.Display, keys: x11.Keymap, keycode: u8) -> u8 needs { std.os.Libc } fails { x11.Unavailable } {
+/// would be a different key press. Shift is Shift even where the keymap lists
+/// the key under Lock, as some Caps Lock options do to the left one.
+priv fn Injector.modifiers_for(i: Injector, mut d: x11.Display, keys: x11.Keymap, keysym: u32, keycode: u8) -> u8 needs { std.os.Libc } fails { x11.Unavailable } {
     if i.xkb == 0 { return 0 }
+    if keysym == SHIFT_L || keysym == SHIFT_R { return 1 }
     let map = x11.modifier_mapping(mut d)?
     let found = x11.modifiers_of(map, keycode)
     if found == 0 { return 0 }
@@ -381,7 +385,7 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     if x11.key_is_down(mut d, keycode)? {
         fail x11.Unavailable {}
     }
-    let modifiers = i.modifiers_for(mut d, map, keycode)?
+    let modifiers = i.modifiers_for(mut d, map, keysym, keycode)?
     i.keys.push(Held { keysym: keysym, keycode: keycode, modifiers: modifiers, hushed: false })
     // The server repeats a held key by itself, and a repeat would not get the
     // modifiers that are locked around this press only.

@@ -1153,6 +1153,21 @@ def check_modifiers(env, work):
             assert modifiers(env) == (bit, bit), (bit, modifiers(env))
             lock_modifiers(env, bit, 0)
         print("locks set by others are left alone")
+
+        # A Caps Lock option can list the left Shift under Lock.
+        listed = re.sub(r"modifier_map Shift \{ <LFSH> \};", "modifier_map Lock { <LFSH> };", emulated.read_text())
+        assert listed != emulated.read_text(), "this keymap lists modifiers differently"
+        moved = Path(work, "shift-as-lock.xkb")
+        moved.write_text(listed)
+        load(moved)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        send(stream, "KeyPress", key(shift, 1))
+        assert send(stream, "KeyPress", key(0x61, 1)) & 1, "no Shift from a key listed under Lock"
+        send(stream, "KeyRelease", key(0x61, 0))
+        send(stream, "KeyRelease", key(shift, 0))
+        load(emulated)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        print("the left Shift is Shift however the keymap lists it")
         assert stream.close() == 0
 
         # Killed at any moment, no lock stays behind.
