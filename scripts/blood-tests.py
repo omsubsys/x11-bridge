@@ -1370,7 +1370,8 @@ ln -sfn "$(cat /proc/sys/kernel/hostname)-$$" "$profile/SingletonLock"
 name=app
 [ -e "$BROWSER_TEST_DIR/generic" ] && name="chromium ($profile)"
 exec env -i DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \\
-    "$BROWSER_TEST_DIR/real/chromium" -name "$name" -title "${0##*/} window" -e sleep 600
+    "$BROWSER_TEST_DIR/real/chromium" -name "$name" -title "${0##*/} window" \\
+    -e sh -c "sleep 600" sh "--user-data-dir=$profile"
 """
 
 
@@ -1433,6 +1434,14 @@ def check_app_owners(env, work):
     assert not (home / "args").exists(), "a second browser was started"
     for watch in (again, browser, site):
         assert watch.finish()[0] == 0
+    # A stale lock that now names another browser does not hand it over.
+    lock = profiles / "chromium/SingletonLock"
+    owned = os.readlink(lock)
+    lock.unlink()
+    lock.symlink_to(os.readlink(profiles / "webapps/site.desktop/SingletonLock"))
+    assert rejected(tokens[2], page, "chromium.desktop"), "a stale lock matched another browser"
+    lock.unlink()
+    lock.symlink_to(owned)
     kill(page)
     kill(xid)
 
@@ -1464,7 +1473,7 @@ def check_appimage(env, home, entry, rejected, attach):
     inside.mkdir()
     mount.mkdir()
     shutil.copy("/usr/bin/xev", inside / "Fixture")
-    entry("fixture.desktop", str(image))
+    entry("fixture.desktop", f"{image} --no-sandbox %U")
     server = subprocess.Popen([image, "-f", inside, mount], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 5

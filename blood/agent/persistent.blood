@@ -64,7 +64,7 @@ priv fn data_home() -> Option<str> needs { std.sys.Env } {
 
 priv fn image_of(app: entries.App) -> Option<Image> needs { std.sys.Fs } {
     let .Some(command) = app.command else { return .None }
-    if command.len() != 1 || !command[0].starts_with("/") || !command[0].ends_with(".AppImage") { return .None }
+    if command.is_empty() || !command[0].starts_with("/") || !command[0].ends_with(".AppImage") { return .None }
     let name = std.text.strip_suffix(app.id, ".desktop") catch { std.NotFound { .. } => return .None }
     let path = std.sys.Fs.resolve(command[0]) catch { std.sys.IoError { .. } => return .None }
     .Some(Image { path: path, name: name })
@@ -127,7 +127,17 @@ priv fn holds_profile(pid: u32, profile: str) -> bool needs { std.sys.Fs } {
     }
     if lock != "${std.text.trim(host)}-$pid" { return false }
     let program = std.sys.Fs.read_link("/proc/$pid/exe") catch { std.sys.IoError { .. } => return false }
-    program.ends_with("/chromium")
+    if !program.ends_with("/chromium") { return false }
+    // A lock left by a crash can name a process number that is in use again,
+    // perhaps by the user's own browser.
+    let line = std.sys.Fs.read("/proc/$pid/cmdline") catch { std.sys.IoError { .. } => return false }
+    uses_profile(std.text.from_utf8_lossy(line.view_of()), profile)
+}
+
+/// Chromium rewrites its command line, with spaces between the arguments.
+priv fn uses_profile(line: str, profile: str) -> bool {
+    let text = std.text.replace(line, "\0", " ")
+    "$text ".contains(" --user-data-dir=$profile ")
 }
 
 /// The process runs a program from the file system that this AppImage serves.
@@ -199,6 +209,13 @@ test "only plain web app entries get a profile" {
         "omarchy-launch-webapp https://a/%20", "omarchy-launch-webapp \"https://a\"", "webapp https://a"] {
         assert webapp_command(entry("w.desktop", exec)).is_none()
     }
+}
+
+test "a command line names the whole profile" {
+    assert uses_profile("chromium\0--user-data-dir=/a b/c\0--x\0", "/a b/c")
+    assert uses_profile("chromium --user-data-dir=/a b/c", "/a b/c")
+    assert !uses_profile("chromium --user-data-dir=/a b/c2 --x", "/a b/c")
+    assert !uses_profile("chromium about:blank", "/a b/c")
 }
 
 test "FUSE connections come from the device number" {

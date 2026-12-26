@@ -170,9 +170,14 @@ priv fn program_matches(id: str, installed: str, running: str) -> bool {
 
 /// Hermes runs from its own release folder, not from the installed command.
 priv fn is_hermes(id: str, running: str) -> bool needs { std.sys.Env } {
-    if id != "hermes-desktop.desktop" || file_name(running) != "Hermes" { return false }
+    if id != "hermes-desktop.desktop" { return false }
     let home = std.sys.Env.var("HERMES_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".hermes")
-    running.starts_with("$home/hermes-agent/apps/desktop/release/")
+    is_hermes_release(home, running)
+}
+
+priv fn is_hermes_release(home: str, running: str) -> bool {
+    let folder = std.path.join(home, "hermes-agent/apps/desktop/release")
+    running.starts_with("$folder/") && file_name(running) == "Hermes"
 }
 
 /// Visible windows of an already running copy of the application.
@@ -373,6 +378,14 @@ test "only session variables are imported" {
     assert import_session(mut env, output)
     assert env == ["PATH=/bin", "DISPLAY=:1", "XAUTHORITY=/x=y"]
     assert !import_session(mut env, std.bytes.Bytes.new())
+}
+
+test "Hermes runs from its release folder" {
+    let program = "/h/.hermes/hermes-agent/apps/desktop/release/1.2/Hermes"
+    assert is_hermes_release("/h/.hermes", program)
+    assert is_hermes_release("/h/.hermes/", program)
+    assert !is_hermes_release("/other", program)
+    assert !is_hermes_release("/h/.hermes", "/h/.hermes/hermes-agent/apps/desktop/release/1.2/helper")
 }
 
 test "running programs match the installed one or its bin file" {
