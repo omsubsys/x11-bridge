@@ -61,10 +61,19 @@ the ChatGPT and Hermes launchers.
 
 ## Releases
 
-Pushing a tag that starts with `v` runs the end-to-end tests on ARM64 and x86-64,
-then publishes the tested static agents as `x11-bridge-agent-aarch64` and
-`x11-bridge-agent-x86_64`, each with a `.sha256` file. Running the Release
-workflow by hand builds and tests without publishing.
+Push a tag that matches the version in `blood/agent/package.blood`, such as
+`v0.1.0`, on a commit that is on `main`. A suffix, as in `v0.1.0-rc.1`, makes a
+pre-release. The Release workflow runs the end-to-end tests on ARM64 and x86-64,
+then publishes:
+
+- the tested static agents, `x11-bridge-agent-aarch64` and
+  `x11-bridge-agent-x86_64`, each with a `.sha256` file
+- `THIRD-PARTY-NOTICES.txt`, with the licenses of the code in the agents
+- `glibc-source.tar`, the source of the glibc package they contain
+
+Check that an agent was built by this workflow with
+`gh attestation verify x11-bridge-agent-aarch64 --repo omsubsys/x11-bridge`.
+Running the workflow by hand builds and tests without publishing.
 
 ## Protocol
 
