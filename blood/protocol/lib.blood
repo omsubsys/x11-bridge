@@ -159,6 +159,19 @@ pub fn Packet.header(p: Packet) -> Header {
     }
 }
 
+/// Append the start of a Frame packet. Its RGBA8 pixels must follow.
+pub fn write_frame_start(mut out: std.bytes.Bytes, generation: u64, window: u64, width: u32, height: u32) fails { Error } {
+    if generation == 0 || window == 0 || width == 0 || height == 0 ||
+        height.to_u64() > (MAX_PAYLOAD - 8).to_u64() / 4 / width.to_u64() {
+        fail .Invalid
+    }
+    let size = 8 + width * height * 4
+    let .Some(header) = encode(Header { kind: Kind.wire(.Frame), size, generation, window }) else { fail .Invalid }
+    out.push_bytes(header.view_of())
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+}
+
 /// Append one validated packet, header then payload.
 pub fn Packet.write(p: Packet, mut out: std.bytes.Bytes) fails { Error } {
     validate(p)?

@@ -28,9 +28,19 @@ pub struct Capture {
     priv damage_error: u8
 }
 
-/// One attempt at reading the window contents.
-pub enum Shot {
-    Frame { width: u32, height: u32, rgba: Vec<u8> }
+/// The size and pixel layout of a window that can be read.
+@derive(Copy)
+pub struct View {
+    pub width: u32
+    pub height: u32
+    priv border: u32
+    priv layout: pixels.Layout
+}
+
+/// One attempt at reading the window.
+@derive(Copy)
+pub enum Shot<T> {
+    Ready(T)
     Hidden
     Gone
     /// Larger than one Frame packet can carry.
@@ -169,8 +179,8 @@ pub fn acknowledge_damage(mut d: Display, c: Capture) -> bool needs { std.os.Lib
     fail Unavailable {}
 }
 
-/// Read the client pixels of the window as opaque RGBA8.
-pub fn shoot(mut d: Display, c: Capture) -> Shot needs { std.os.Libc } fails { Unavailable } {
+/// Find out how to read the window.
+pub fn measure(mut d: Display, c: Capture) -> Shot<View> needs { std.os.Libc } fails { Unavailable } {
     let .Some(attrs) = get_window_attributes(mut d, c.window)? else { return gone_or_fail(d)? }
     if attrs.map_state != MAP_STATE_VIEWABLE {
         return .Hidden
@@ -190,6 +200,24 @@ pub fn shoot(mut d: Display, c: Capture) -> Shot needs { std.os.Libc } fails { U
     if visual.class != TRUE_COLOR {
         fail Unavailable {}
     }
+    .Ready(View {
+        width: geometry.width.to_u32()
+        height: geometry.height.to_u32()
+        border: geometry.border.to_u32()
+        layout: pixels.Layout {
+            bits: format.bits
+            pad: format.pad
+            little_endian: d.image_byte_order == 0
+            red: visual.red_mask
+            green: visual.green_mask
+            blue: visual.blue_mask
+        }
+    })
+}
+
+/// Append the client pixels of the window to `out` as opaque RGBA8. Without
+/// `.Ready`, `out` can end in part of an image.
+pub fn shoot(mut d: Display, c: Capture, view: View, mut out: std.bytes.Bytes) -> Shot<()> needs { std.os.Libc } fails { Unavailable } {
     // Name anew each capture: resize and remap replace the backing storage.
     let pixmap = c.pixmap
     let code = checked(mut d, request(c.composite, 6, [c.window, pixmap]))?
@@ -197,48 +225,90 @@ pub fn shoot(mut d: Display, c: Capture) -> Shot needs { std.os.Libc } fails { U
         return race_or_fail(code)?
     }
     // The pixmap can include the window border; read only client pixels.
-    let border = geometry.border.to_u32()
     let image = std.bytes.Bytes.with_capacity(20)
     image.push_byte(73)
     image.push_byte(2)
     image.push_u16_le(5)
     image.push_u32_le(pixmap)
-    image.push_u16_le(border.to_u16())
-    image.push_u16_le(border.to_u16())
-    image.push_u16_le(geometry.width)
-    image.push_u16_le(geometry.height)
+    image.push_u16_le(view.border.to_u16())
+    image.push_u16_le(view.border.to_u16())
+    image.push_u16_le(view.width.to_u16())
+    image.push_u16_le(view.height.to_u16())
     image.push_u32_le(0xffffffff)
-    let reply = call(mut d, image)?
+    let start = out.len()
+    let received = call_into(mut d, image, mut out)?
     let code = d.last_error
     let _ = send_request(mut d, request(54, 0, [pixmap]))?
-    let .Some(reply) = reply else { return race_or_fail(code)? }
-    if reply.len() < 32 {
-        fail Unavailable {}
-    }
-    let layout = pixels.Layout {
-        bits: format.bits
-        pad: format.pad
-        little_endian: d.image_byte_order == 0
-        red: visual.red_mask
-        green: visual.green_mask
-        blue: visual.blue_mask
-    }
-    let width = geometry.width.to_u32()
-    let height = geometry.height.to_u32()
-    let .Some(rgba) = pixels.convert(layout, width, height, reply.view_range(32, reply.len())) else {
-        fail Unavailable {}
-    }
-    .Frame { width: width, height: height, rgba: rgba }
+    if !received { return race_or_fail(code)? }
+    if !pixels.convert(view.layout, view.width, view.height, mut out, start) { fail Unavailable {} }
+    .Ready(())
 }
 
-priv fn gone_or_fail(d: Display) -> Shot fails { Unavailable } {
+/// Send a request and append the part of its reply after the first 32 bytes to
+/// `out`. An image is too large to copy through `inbuf` for every frame.
+/// Errors return false and set last_error.
+priv fn call_into(mut d: Display, packet: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let sequence = send_request(mut d, packet)?
+    loop {
+        while d.inbuf.len() < 32 {
+            if read_onto(d.fd, mut d.inbuf, 4096)? == 0 { fail Unavailable {} }
+        }
+        let kind = d.inbuf.byte(0)
+        if kind == 1u8 && std.bytes.load_u16_le(d.inbuf.view_of(), 2) == sequence { break }
+        let .Some(other) = next_packet(mut d, -1)? else { fail Unavailable {} }
+        if kind == 0u8 {
+            if std.bytes.load_u16_le(other.view_of(), 2) == sequence {
+                d.last_error = other.byte(1)
+                return false
+            }
+        } else if kind != 1u8 {
+            d.events.push(other)
+        }
+    }
+    let words = std.bytes.load_u32_le(d.inbuf.view_of(), 4).to_u64()
+    if words > MAX_PACKET_BYTES / 4 { fail Unavailable {} }
+    let size = words * 4
+    let buffered = std.num.min(size, d.inbuf.len() - 32)
+    out.reserve(size)
+    out.push_bytes(d.inbuf.view_range(32, 32 + buffered))
+    d.inbuf.consume(32 + buffered)
+    let left = size - buffered
+    while left > 0 {
+        let count = read_onto(d.fd, mut out, left)?
+        if count == 0 { fail Unavailable {} }
+        left -= count
+    }
+    true
+}
+
+/// Append up to `limit` bytes from `fd`, waiting for at least one.
+/// Returns 0 at end of file.
+priv fn read_onto(fd: i32, mut out: std.bytes.Bytes, limit: u64) -> u64 needs { std.os.Libc } fails { Unavailable } {
+    let socket = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move socket) }
+    loop {
+        let count = out.read_from_fd_upto(socket, limit) catch {
+            std.os.Errno { code } => {
+                if code != EAGAIN { fail Unavailable {} }
+                let fds = std.os.poll_batch(fd, POLLIN)
+                let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), -1) catch {
+                    std.os.Errno { code: failed } => if failed == EINTR { 0 } else { fail Unavailable {} }
+                }
+                continue
+            }
+        }
+        return count
+    }
+}
+
+priv fn gone_or_fail<T>(d: Display) -> Shot<T> fails { Unavailable } {
     if d.last_error != BAD_WINDOW {
         fail Unavailable {}
     }
     .Gone
 }
 
-priv fn race_or_fail(code: u8) -> Shot fails { Unavailable } {
+priv fn race_or_fail<T>(code: u8) -> Shot<T> fails { Unavailable } {
     if code == BAD_WINDOW {
         return .Gone
     }
