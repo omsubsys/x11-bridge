@@ -5,6 +5,8 @@ import select
 import shutil
 import signal
 import struct
+import socket
+import threading
 import subprocess
 import sys
 import tempfile
@@ -459,6 +461,69 @@ class Events:
         self.process.wait(timeout=5)
 
 
+def reported(stream, what):
+    """The agent said once, not once a press, that it ignored a held `what`."""
+    os.set_blocking(stream.process.stderr.fileno(), False)
+    log = stream.process.stderr.read() or b""
+    assert log.count(f"ignored a press of a {what} that is already down".encode()) == 1, log
+
+
+class GrabCounter:
+    """An X display that passes everything to the real one, noting the server
+    grabs and the writes that name the agent's records. With `xwayland`, it says
+    it has the extension XWayland names itself with."""
+
+    def __init__(self, env, number=98, xwayland=False):
+        self.xwayland = xwayland
+        self.grabs = self.writes = 0
+        listed = subprocess.check_output(["xauth", "-f", env["XAUTHORITY"], "list"], text=True, timeout=5)
+        subprocess.run(["xauth", "-f", env["XAUTHORITY"], "add", f":{number}", ".", listed.split()[2]],
+                       check=True, timeout=5)
+        self.display = f":{number}"
+        self.path = Path(f"/tmp/.X11-unix/X{number}")
+        self.path.unlink(missing_ok=True)
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(self.path))
+        self.listener.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        client, _ = self.listener.accept()
+        server = socket.socket(socket.AF_UNIX)
+        server.connect("/tmp/.X11-unix/X" + DISPLAY.lstrip(":").split(".")[0])
+
+        def back():
+            try:
+                while data := server.recv(65536):
+                    client.sendall(data)
+            except OSError:
+                pass  # The agent has gone.
+
+        threading.Thread(target=back, daemon=True).start()
+        pending, setup = b"", True
+        while data := client.recv(65536):
+            self.writes += b"_X11_BRIDGE_" in data
+            pending += data
+            if setup and len(pending) >= 12:
+                name, key_size = struct.unpack_from("<HH", pending, 6)
+                size = 12 + (name + 3) // 4 * 4 + (key_size + 3) // 4 * 4
+                pending, setup = pending[size:], False
+            while not setup and len(pending) >= 4:
+                size = struct.unpack_from("<H", pending, 2)[0] * 4
+                if size == 0 or len(pending) < size:
+                    break
+                self.grabs += pending[0] == 36
+                pending = pending[size:]
+            if self.xwayland:
+                # Ask about an extension the server does have, at the same length.
+                data = data.replace(b"\x08\0\0\0XWAYLAND", b"\x06\0\0\0XFIXES\0\0")
+            server.sendall(data)
+
+    def close(self):
+        self.listener.close()
+        self.path.unlink(missing_ok=True)
+
+
 def check_release_paths(env, spawn, work):
     """Every way out releases what the transport holds."""
     def xdotool(*args):
@@ -524,10 +589,12 @@ def check_release_paths(env, spawn, work):
         xdotool("keydown", "Shift_L")
         try:
             stream = connect(target)
-            # The press is ignored, and the stream carries on.
-            stream.send(INPUT, payload=key(0xffe1, 1))
-            stream.send(INPUT, payload=key(0xffe1, 0))
+            # The press is ignored and reported, and the stream carries on.
+            for _ in range(3):
+                stream.send(INPUT, payload=key(0xffe1, 1))
+                stream.send(INPUT, payload=key(0xffe1, 0))
             resized(stream, 218, 158)
+            reported(stream, "key")
             assert key_down(env, code), "released a key held elsewhere"
             assert stream.close() == 0, "a key held elsewhere ended the stream"
         finally:
@@ -537,9 +604,11 @@ def check_release_paths(env, spawn, work):
         resized(stream, 224, 164)
         xdotool("mousedown", "3")
         try:
-            stream.send(INPUT, payload=button(3, 1))
-            stream.send(INPUT, payload=button(3, 0))
+            for _ in range(3):
+                stream.send(INPUT, payload=button(3, 1))
+                stream.send(INPUT, payload=button(3, 0))
             resized(stream, 230, 170)
+            reported(stream, "button")
             assert button_down(env, 3), "released a button held elsewhere"
             assert stream.close() == 0, "a button held elsewhere ended the stream"
         finally:
@@ -1125,7 +1194,40 @@ def check_modifiers(env, work):
         assert locks <= {"0"}, f"the agent locked modifiers under a group toggle: {locks}"
         print("a layout toggle gets no added modifier")
 
+        # XWayland's compositor overwrites the modifiers under a held Shift.
+        # Another client letting go of the key does the same to the state.
+        load(original)
+        counter = GrabCounter(env, 97, xwayland=True)
+        try:
+            stream = Stream(env, target.xid, command=[
+                BLOOD_AGENT, "--display", counter.display, "--window", str(target.xid), "--allow-input"],
+                allow_input=True)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            xdotool("windowfocus", "--sync", str(target.xid))
+            send(stream, "KeyPress", key(shift, 1))
+            assert send(stream, "KeyPress", key(0x61, 1)) == 1
+            send(stream, "KeyRelease", key(0x61, 0))
+            xdotool("keyup", "Shift_L")
+            assert send(stream, "KeyPress", key(0x61, 1)) == 1, "an overwritten Shift was not restored"
+            send(stream, "KeyRelease", key(0x61, 0))
+            stream.send(INPUT, payload=key(shift, 0))
+            assert stream.close() == 0
+        finally:
+            counter.close()
+        print("under XWayland a held modifier is checked at every event")
+
+        # What one modifier press showed is checked again by the next.
+        load(original)
+        stream = connect()
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyRelease", key(shift, 0))
         load(emulated)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        send(stream, "KeyPress", key(shift, 1))
+        assert send(stream, "KeyPress", key(0x61, 1)) == 1, "one reading disabled capitals for good"
+        assert stream.close() == 0
+        print("a wrong reading of XTEST is corrected")
         xdotool("windowfocus", "--sync", str(target.xid))
         count = len(target.records("KeyPress"))
         xdotool("key", "shift+a")
@@ -1217,6 +1319,54 @@ def check_modifiers(env, work):
         send(stream, "MotionNotify", motion(30, 40))
         assert repeating_keys(env) == before, "a killed agent's key still does not repeat"
         print("the next agent restores the repeat a killed agent turned off")
+        assert stream.close() == 0
+
+        def killed_holding():
+            """An agent killed while it holds Shift and button 3."""
+            stream = connect()
+            send(stream, "MotionNotify", motion(30, 40))
+            send(stream, "KeyPress", key(shift, 1))
+            code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+            send(stream, "ButtonPress", button(3, 1))
+            # A live agent's input is left alone.
+            other = connect()
+            assert other.close() == 0
+            assert key_down(env, code) and button_down(env, 3), "a live agent's input was released"
+            stream.process.kill()
+            stream.process.wait(timeout=5)
+            stream.close()
+            assert key_down(env, code) and button_down(env, 3), "nothing was left held"
+            return code
+
+        code = killed_holding()
+        stream = connect()
+        settle(lambda: not key_down(env, code) and not button_down(env, 3),
+               "a killed agent's Shift or button stayed down")
+        assert stream.close() == 0
+        print("the next agent releases what a killed agent held")
+
+        def started_through(counter):
+            try:
+                stream = Stream(env, target.xid, command=[
+                    BLOOD_AGENT, "--display", counter.display, "--window", str(target.xid), "--allow-input"],
+                    allow_input=True)
+                stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+                stream.frame()
+                assert stream.close() == 0
+            finally:
+                counter.close()
+            return counter.grabs, counter.writes
+
+        grabs, writes = started_through(GrabCounter(env))
+        assert grabs == 0, f"startup grabbed the server with nothing to undo ({grabs})"
+        assert 0 < writes <= 8, f"records were asked for in {writes} writes"
+        killed_holding()
+        grabs, _ = started_through(GrabCounter(env))
+        assert grabs == 1, f"recovery took {grabs} grabs"
+        print("startup grabs the server only to undo something, and asks in one write")
+        xdotool("windowfocus", "--sync", str(target.xid))
+        stream = connect()
+        send(stream, "MotionNotify", motion(30, 40))
 
         # Num Lock and Scroll Lock keys are never turned into locked modifiers.
         inert = re.sub(r"LockMods\([^)]*\)", "NoAction()", emulated.read_text())
