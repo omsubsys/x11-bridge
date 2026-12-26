@@ -1590,7 +1590,8 @@ def check_waiting(env, work, xserver):
     grab.release()
     stream.send(INPUT, payload=key(0x7a, 1))
     stream.send(INPUT, payload=key(0x7a, 0))
-    settle(lambda: target.saw("KeyRelease", "keysym 0x7a, z"), "no input after the grab")
+    # Shift is still held, so the z arrives as a capital.
+    settle(lambda: target.saw("KeyRelease", "keysym 0x5a, Z"), "no input after the grab")
     assert button_down(env, 1) and keys_down(env) != "[]", "held input was released by a grab"
     stop(stream, "end of input")
     assert stream.process.wait(timeout=10) == 0
