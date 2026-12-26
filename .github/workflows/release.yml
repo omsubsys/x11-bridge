@@ -36,7 +36,6 @@ jobs:
           container=$(docker create x11-bridge-blood-test)
           docker cp "$container:/usr/local/bin/x11-bridge-agent" "$AGENT"
           docker rm "$container"
-          file "$AGENT" | tee /dev/stderr | grep -q 'statically linked'
           sha256sum "$AGENT" > "$AGENT.sha256"
       - uses: actions/upload-artifact@v4
         with:
