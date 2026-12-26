@@ -1059,6 +1059,60 @@ def check_clipboard_order(env, spawn):
     print("consumer text sent with Hello wins")
 
 
+# Resize, hide and show a window faster than frames can be captured.
+RESIZES = """
+import ctypes as c, random, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+w = c.c_ulong(x.XCreateSimpleWindow(d, root, 0, 0, 300, 200, 0, c.c_ulong(0), c.c_ulong(0)))
+x.XMapWindow(d, w)
+x.XSync(d, 0)
+print(w.value, flush=True)
+input()
+pick = random.Random(2)
+end = time.monotonic() + 6
+while time.monotonic() < end:
+    x.XResizeWindow(d, w, pick.randrange(1, 1000), pick.randrange(1, 700))
+    if pick.random() < 0.1:
+        x.XUnmapWindow(d, w)
+        x.XSync(d, 0)
+        x.XMapWindow(d, w)
+    x.XSync(d, 0)
+    time.sleep(pick.random() * 0.01)
+x.XDestroyWindow(d, w)
+x.XSync(d, 0)
+"""
+
+
+def check_interrupted_captures(env):
+    """A capture that a resize or unmap spoils leaves nothing in the stream."""
+    client = subprocess.Popen([sys.executable, "-I", "-c", RESIZES], env=env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        stream = Stream(env, int(client.stdout.readline()))
+        stream.send(HELLO, 0, struct.pack("<I", VIEW))
+        client.stdin.write("\n")
+        client.stdin.flush()
+        frames, kind = 0, None
+        while kind != DESTROY:
+            previous, (kind, _, _, payload) = kind, stream.read()
+            assert (previous == WINDOW) == (kind == FRAME), f"packet {kind} follows {previous}"
+            if kind == FRAME:
+                assert payload[:8] == size, "frame size differs from window size"
+                frames += 1
+            size = payload[:8]
+        assert frames > 20, f"only {frames} frames"
+        assert stream.close() == 0
+        assert client.wait(timeout=5) == 0
+    finally:
+        client.kill()
+        client.wait()
+    print("captures interrupted by resizes leave the stream intact")
+
+
 def check_stream_errors(env, spawn):
     spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
     xid = wait_for_title(env, "blood-errors")
@@ -1984,6 +2038,7 @@ def main():
 
         check_streaming(env, spawn)
         check_stream_errors(env, spawn)
+        check_interrupted_captures(env)
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
