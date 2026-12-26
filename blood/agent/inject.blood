@@ -13,11 +13,19 @@ const FOCUS_WAIT_NS: u64 = 200000000
 const FOCUS_CHECK_MS: i32 = 5
 /// How long presses stop waiting after the focus never came.
 const FOCUS_REST_NS: u64 = 30000000000
+const SHIFT_L: u32 = 0xffe1
+const SHIFT_R: u32 = 0xffe2
+const NUM_LOCK: u32 = 0xff7f
+const SCROLL_LOCK: u32 = 0xff14
 
 @derive(Copy)
 priv struct Held {
     keysym: u32
     keycode: u8
+    /// The modifiers this key stands for, looked up once when it was pressed.
+    modifiers: u8
+    /// The server's repeat of this key is off until it is released.
+    hushed: bool
 }
 
 /// What a transport may do to its window.
@@ -40,6 +48,8 @@ priv struct Point {
 pub struct Injector {
     priv window: u32
     priv xtest: u8
+    /// XKB's major opcode, or 0.
+    priv xkb: u8
     priv keys: Vec<Held>
     priv buttons: Vec<u8>
     /// The last motion pointed off screen, so the pointer is not where the
@@ -55,12 +65,13 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
     let xtest = x11.start_xtest(mut d)?
-    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
+    let xkb = x11.start_xkb(mut d)
+    Injector { window: window, xtest: xtest, xkb: xkb, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -79,6 +90,7 @@ pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc
 pub fn Injector.release_keys(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
     for held in i.keys.view_of() {
         x11.fake_input(mut d, i.xtest, KEY_RELEASE, held.keycode, 0, 0)?
+        if held.hushed { x11.set_repeat(mut d, held.keycode, true)? }
     }
     i.keys.clear()
 }
@@ -218,7 +230,7 @@ priv fn Injector.motion(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     if i.astray {
         return
     }
-    x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
+    i.send(mut d, MOTION, 0, at.x, at.y)?
 }
 
 /// Where a point of the window is on screen. `.None` when it is outside the
@@ -251,7 +263,7 @@ priv fn Injector.uncovered_point(i: Injector, mut d: x11.Display, geometry: x11.
 /// be reached. True when it moved.
 priv fn Injector.move_onto_window(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, to: Point) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
     let .Some(at) = i.uncovered_point(mut d, geometry, to)? else { return false }
-    x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
+    i.send(mut d, MOTION, 0, at.x, at.y)?
     true
 }
 
@@ -272,6 +284,57 @@ priv fn Injector.aim(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry
     }
     i.release(mut d)?
     false
+}
+
+/// One input event, carrying the modifiers this transport holds. A server that
+/// lets XTEST keys set them, as Xorg does, gets the plain event. XWayland 26.1
+/// does not, and there the missing ones are locked around this event only.
+priv fn Injector.send(i: Injector, mut d: x11.Display, kind: u8, detail: u8, x: i16, y: i16) needs { std.os.Libc } fails { x11.Unavailable } {
+    let missing = i.missing_modifiers(mut d, kind, detail)?
+    if missing == 0 {
+        x11.fake_input(mut d, i.xtest, kind, detail, x, y)?
+    } else {
+        x11.fake_input_locked(mut d, i.xkb, missing, i.xtest, kind, detail, x, y)?
+    }
+}
+
+/// The modifiers of our held keys that the server does not have in effect.
+/// Modifiers held or locked by anyone else are in effect, so never among them.
+/// Holding no modifier costs no request.
+priv fn Injector.missing_modifiers(i: Injector, mut d: x11.Display, kind: u8, detail: u8) -> u8 needs { std.os.Libc } fails { x11.Unavailable } {
+    let wanted: u8 = 0
+    for held in i.keys.view_of() {
+        // A key's own press does not yet carry its modifier.
+        if kind != KEY_PRESS || held.keycode != detail { wanted |= held.modifiers }
+    }
+    if wanted == 0 { return 0 }
+    wanted & (x11.effective_modifiers(mut d, i.xkb)? ^ 0xffu8)
+}
+
+/// The modifiers a key stands for. The lock keys count as none: locking those
+/// would be a different key press. Shift is Shift even where the keymap lists
+/// the key under Lock, as some Caps Lock options do to the left one.
+priv fn Injector.modifiers_for(i: Injector, mut d: x11.Display, keys: x11.Keymap, keysym: u32, keycode: u8) -> u8 needs { std.os.Libc } fails { x11.Unavailable } {
+    if i.xkb == 0 { return 0 }
+    if keysym == SHIFT_L || keysym == SHIFT_R { return 1 }
+    let map = x11.modifier_mapping(mut d)?
+    let found = x11.modifiers_of(map, keycode)
+    if found == 0 { return 0 }
+    // Lock is the second modifier.
+    let locks: u8 = 2
+    for keysym in [NUM_LOCK, SCROLL_LOCK] {
+        if level_zero(keys, d.min_keycode, keysym) is .Some(code) { locks |= x11.modifiers_of(map, code) }
+    }
+    found & (locks ^ 0xffu8)
+}
+
+/// Stop the server repeating a held key until it is released. A key that did
+/// not repeat is left as it is.
+priv fn Injector.hush(mut i: Injector, mut d: x11.Display, n: u64) needs { std.os.Libc } fails { x11.Unavailable } {
+    let held = i.keys[n]
+    if held.hushed || !x11.repeats(mut d, held.keycode)? { return }
+    x11.set_repeat(mut d, held.keycode, false)?
+    i.keys[n].hushed = true
 }
 
 /// The keycode that produces `keysym` without modifiers.
@@ -298,10 +361,19 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     }
     if found is .Some(n) {
         let keycode = i.keys[n].keycode
-        x11.fake_input(mut d, i.xtest, if pressed { KEY_PRESS } else { KEY_RELEASE }, keycode, 0, 0)?
         if !pressed {
-            let _ = i.keys.remove(n) ?? Held { keysym: keysym, keycode: keycode }
+            i.send(mut d, KEY_RELEASE, keycode, 0, 0)?
+            if i.keys[n].hushed { x11.set_repeat(mut d, keycode, true)? }
+            let _ = i.keys.remove(n) ?? Held { keysym: keysym, keycode: keycode, modifiers: 0, hushed: false }
+            return
         }
+        // A press of a held key is the consumer repeating it. Where the server's
+        // own repeat would lose the modifiers, type it again instead.
+        if i.keys[n].modifiers == 0 && i.missing_modifiers(mut d, KEY_PRESS, keycode)? != 0 {
+            i.hush(mut d, n)?
+            i.send(mut d, KEY_RELEASE, keycode, 0, 0)?
+        }
+        i.send(mut d, KEY_PRESS, keycode, 0, 0)?
         return
     }
     if !pressed {
@@ -313,8 +385,14 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     if x11.key_is_down(mut d, keycode)? {
         fail x11.Unavailable {}
     }
-    i.keys.push(Held { keysym: keysym, keycode: keycode })
-    x11.fake_input(mut d, i.xtest, KEY_PRESS, keycode, 0, 0)?
+    let modifiers = i.modifiers_for(mut d, map, keysym, keycode)?
+    i.keys.push(Held { keysym: keysym, keycode: keycode, modifiers: modifiers, hushed: false })
+    // The server repeats a held key by itself, and a repeat would not get the
+    // modifiers that are locked around this press only.
+    if modifiers == 0 && i.missing_modifiers(mut d, KEY_PRESS, keycode)? != 0 {
+        i.hush(mut d, i.keys.len() - 1)?
+    }
+    i.send(mut d, KEY_PRESS, keycode, 0, 0)?
 }
 
 priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, button: u8, pressed: bool) needs { std.os.Libc } fails { x11.Unavailable } {
@@ -329,7 +407,7 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     // menu opened by the press usually covers it.
     if !pressed {
         let .Some(n) = found else { return }
-        x11.fake_input(mut d, i.xtest, BUTTON_RELEASE, button, 0, 0)?
+        i.send(mut d, BUTTON_RELEASE, button, 0, 0)?
         let _ = i.buttons.remove(n) ?? button
         return
     }
@@ -361,7 +439,7 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
         }
         i.buttons.push(button)
     }
-    x11.fake_input(mut d, i.xtest, BUTTON_PRESS, button, 0, 0)?
+    i.send(mut d, BUTTON_PRESS, button, 0, 0)?
 }
 
 test "keysyms resolve at level zero only" {

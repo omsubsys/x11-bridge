@@ -1,6 +1,8 @@
 namespace x11
 
-// Core and XTEST requests used to inject input into the selected window.
+// Core, XTEST and XKB requests used to inject input into the selected window.
+
+const USE_CORE_KEYBOARD: u16 = 0x100
 
 @derive(Copy)
 pub struct Pointer {
@@ -43,18 +45,123 @@ pub fn start_xtest(mut d: Display) -> u8 needs { std.os.Libc } fails { Unavailab
 
 /// XTEST FakeInput. `kind` is a core event code; motion uses absolute root coordinates.
 pub fn fake_input(mut d: Display, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) needs { std.os.Libc } fails { Unavailable } {
+    let packet = fake_input_request(d.root, xtest, kind, detail, x, y)
+    if checked(mut d, packet)? != 0 {
+        fail Unavailable {}
+    }
+}
+
+/// XWayland 26.1 and later leave the modifiers to the Wayland compositor: a
+/// modifier key sent through XTEST arrives but changes no state. XKB can still
+/// lock a modifier, so these requests bracket one input event with a lock.
+/// Returns XKB's major opcode, or 0 on a server without XKB.
+pub fn start_xkb(mut d: Display) -> u8 needs { std.os.Libc } {
+    enable_xkb(mut d) catch {
+        Unavailable { .. } => 0u8
+    }
+}
+
+priv fn enable_xkb(mut d: Display) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let xkb = query_extension(mut d, "XKEYBOARD")?
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(xkb.major)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_u16_le(1)
+    packet.push_u16_le(0)
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    if reply.byte(1) == 0u8 { fail Unavailable {} }
+    xkb.major
+}
+
+/// The modifiers in effect, however they came to be.
+pub fn effective_modifiers(mut d: Display, xkb: u8) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(xkb)
+    packet.push_byte(4)
+    packet.push_u16_le(2)
+    packet.push_u16_le(USE_CORE_KEYBOARD)
+    packet.push_u16_le(0)
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    reply.byte(8)
+}
+
+/// The keycodes that stand for each of the eight modifiers.
+pub struct ModifierMap {
+    pub per: u64
+    pub keycodes: std.bytes.Bytes
+}
+
+pub fn modifier_mapping(mut d: Display) -> ModifierMap needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(119, 0, []))? else { fail Unavailable {} }
+    let per = reply.byte(1).to_u64()
+    if reply.len() < 32 + 8 * per { fail Unavailable {} }
+    let keycodes = std.bytes.Bytes.new()
+    keycodes.push_bytes(reply.view_range(32, 32 + 8 * per))
+    ModifierMap { per: per, keycodes: keycodes }
+}
+
+/// Whether the server repeats this key while it is held.
+pub fn repeats(mut d: Display, keycode: u8) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(103, 0, []))? else { fail Unavailable {} }
+    if reply.len() < 52 { fail Unavailable {} }
+    (reply.byte(20 + (keycode / 8).to_u64()) & (1u8 << (keycode % 8))) != 0
+}
+
+/// Turn the server's repeat of one key on or off.
+pub fn set_repeat(mut d: Display, keycode: u8, on: bool) needs { std.os.Libc } fails { Unavailable } {
+    // ChangeKeyboardControl with the key and auto-repeat mode.
+    if checked(mut d, request(102, 0, [0xc0, keycode.to_u32(), if on { 1u32 } else { 0u32 }]))? != 0 {
+        fail Unavailable {}
+    }
+}
+
+/// The modifier bits a keycode stands for.
+pub fn modifiers_of(map: ModifierMap, keycode: u8) -> u8 {
+    let bits: u8 = 0
+    for n in 0..8 * map.per {
+        if map.keycodes.byte(n) == keycode { bits |= 1u8 << (n / map.per).to_u8() }
+    }
+    bits
+}
+
+/// XkbLatchLockState: set the locks in `affect` to `values`.
+priv fn lock_modifiers_request(xkb: u8, affect: u8, values: u8) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.zeroed(16)
+    packet.set(0, xkb)
+    packet.set(1, 5)
+    packet.put_u16_le(2, 4)
+    packet.put_u16_le(4, USE_CORE_KEYBOARD)
+    packet.set(6, affect)
+    packet.set(7, values)
+    packet
+}
+
+/// FakeInput with `modifiers` locked around it. Lock, event and unlock go to
+/// the server in one write, so an agent killed at any moment leaves no lock
+/// behind. Only the bits given are touched: they must be ones not in effect.
+pub fn fake_input_locked(mut d: Display, xkb: u8, modifiers: u8, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) needs { std.os.Libc } fails { Unavailable } {
+    let together = lock_modifiers_request(xkb, modifiers, modifiers)
+    let event = fake_input_request(d.root, xtest, kind, detail, x, y)
+    together.push_bytes(event.view_of())
+    let unlock = lock_modifiers_request(xkb, modifiers, 0)
+    together.push_bytes(unlock.view_of())
+    if checked_together(mut d, mut together, 3)? != 0 {
+        fail Unavailable {}
+    }
+}
+
+priv fn fake_input_request(root: u32, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) -> std.bytes.Bytes {
     let packet = std.bytes.Bytes.zeroed(36)
     packet.set(0, xtest)
     packet.set(1, 2)
     packet.put_u16_le(2, 9)
     packet.set(4, kind)
     packet.set(5, detail)
-    packet.put_u32_le(12, d.root)
+    packet.put_u32_le(12, root)
     packet.put_u16_le(24, x.to_u16())
     packet.put_u16_le(26, y.to_u16())
-    if checked(mut d, packet)? != 0 {
-        fail Unavailable {}
-    }
+    packet
 }
 
 pub fn grab_server(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
