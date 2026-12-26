@@ -8,8 +8,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - scripts/Dockerfile.blood
       - scripts/check-release-tag.sh
       - scripts/release-notices.sh
+      - scripts/test-blood-e2e.sh
+      - scripts/test-check-release-tag.sh
+      - LICENSE
 
 permissions:
   contents: read
@@ -54,9 +58,12 @@ jobs:
           container=$(docker create x11-bridge-blood-test)
           docker cp "$container:/usr/local/bin/x11-bridge-agent" "$AGENT/$AGENT"
           docker rm "$container"
-          sh scripts/release-notices.sh "$AGENT"
-          cd "$AGENT"
-          sha256sum "$AGENT" > "$AGENT.sha256"
+          (cd "$AGENT" && sha256sum "$AGENT" > "$AGENT.sha256")
+          # This container has network access, so it only gets its own folder.
+          sh scripts/release-notices.sh notices
+          for file in THIRD-PARTY-NOTICES.txt glibc-source.tar; do
+              cp "notices/$file" "$AGENT/$file"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: x11-bridge-agent-${{ matrix.arch }}
@@ -83,6 +90,7 @@ jobs:
           for file in THIRD-PARTY-NOTICES.txt glibc-source.tar; do
               cmp "x11-bridge-agent-aarch64/$file" "x11-bridge-agent-x86_64/$file"
               cp "x11-bridge-agent-aarch64/$file" release/
+              (cd release && sha256sum "$file" > "$file.sha256")
           done
           ls -l release
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -111,14 +119,14 @@ jobs:
           path: release
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
-          subject-path: release/x11-bridge-agent-*
+          subject-path: release/*
       - name: Verify and publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          for arch in aarch64 x86_64; do
-              gh attestation verify "release/x11-bridge-agent-$arch" --repo "$GH_REPO" \
+          for file in release/*; do
+              gh attestation verify "$file" --repo "$GH_REPO" \
                   --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
                   --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
           done

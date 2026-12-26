@@ -71,11 +71,12 @@ pre-release. The Release workflow runs the end-to-end tests on ARM64 and x86-64,
 then publishes:
 
 - the tested static agents, `x11-bridge-agent-aarch64` and
-  `x11-bridge-agent-x86_64`, each with a `.sha256` file
+  `x11-bridge-agent-x86_64`
 - `THIRD-PARTY-NOTICES.txt`, with the licenses of the code in the agents
 - `glibc-source.tar`, the source of the glibc package they contain
+- a `.sha256` file for each of these
 
-Check that an agent was built by this workflow with
+Check that a file was built by this workflow with
 `gh attestation verify x11-bridge-agent-aarch64 --repo omsubsys/x11-bridge`.
 Running the workflow by hand builds and tests without publishing.
 

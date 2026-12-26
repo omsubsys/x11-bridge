@@ -18,13 +18,19 @@ git commit -qm first
 first=$(git rev-parse HEAD)
 git commit -qm second --allow-empty
 second=$(git rev-parse HEAD)
-git checkout -q -b side
+sed 's/1\.2\.0/1.3.0-rc.1/' blood/agent/package.blood > package
+mv package blood/agent/package.blood
+git commit -qam third
+third=$(git rev-parse HEAD)
+git checkout -q -b side "$second"
 git commit -qm side --allow-empty
 side=$(git rev-parse HEAD)
 git tag v1.2.0 "$first"
 git tag -a -m annotated v1.2.0-rc.1 "$second"
 git tag v1.2.0-side "$side"
 git tag v1.2.1 "$second"
+git tag v1.3.0-rc.1 "$third"
+git tag v1.3.0 "$third"
 git tag v1.2.00 "$second"
 git push -q origin main --tags
 
@@ -38,6 +44,8 @@ rejects() {
 }
 accepts v1.2.0 "$first" ''
 accepts v1.2.0-rc.1 "$second" --prerelease
+accepts v1.3.0-rc.1 "$third" --prerelease
+rejects v1.3.0 "$third" 'does not match agent version'
 rejects v1.2.0-side "$side" 'is not on main'
 rejects v1.2.1 "$second" 'does not match agent version'
 rejects v1.2.00 "$second" 'does not match agent version'
