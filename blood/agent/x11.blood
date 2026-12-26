@@ -440,16 +440,39 @@ priv fn read_available(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 needs { s
     }
 }
 
+/// Wait for more of the server's setup. There is no limit until the consumer
+/// hangs up; signals still end the process here, as nothing is held yet.
+priv fn await_setup(fd: i32) needs { std.os.Libc } fails { Unavailable } {
+    let left = false
+    loop {
+        let fds = std.os.poll_batch(fd, POLLIN)
+        let count: u64 = 1
+        if !left {
+            fds.items[1] = std.os.PollFd { fd: 0, events: POLLRDHUP, revents: 0 }
+            count = 2
+        }
+        let limit: i32 = if left { STOP_MS } else { -1 }
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), limit) catch {
+            std.os.Errno { code } => if code == EINTR { continue } else { fail Unavailable {} }
+        }
+        if ready <= 0 { fail Unavailable {} }
+        if fds.items[0].revents != 0 { return }
+        left = true
+    }
+}
+
 priv fn read_exact_blocking(fd: i32, mut buf: std.bytes.Bytes, from: u64, count: u64) needs { std.os.Libc } fails { Unavailable } {
     let scratch = std.bytes.Bytes.zeroed(65536)
     let at: u64 = 0
     while at < count {
         let want = std.num.min(count - at, 65536)
         let dst = scratch.slice_mut(0, want)
-        let n = read_available(fd, mut dst, -1)?
-        if n <= 0i64 {
+        await_setup(fd)?
+        let n = read_available(fd, mut dst, 0)?
+        if n < 0i64 {
             fail Unavailable {}
         }
+        if n == 0i64 { continue }
         let chunk = scratch.view_range(0, n.to_u64())
         buf.copy_from_slice(from + at, chunk, 0, n.to_u64())
         at += n.to_u64()
@@ -596,7 +619,7 @@ priv fn parse_setup(setup: std.bytes.Bytes, screen_number: u64, fd: i32) -> Disp
         events: Vec.new<std.bytes.Bytes>()
         inbuf: std.bytes.Bytes.new()
         last_error: 0
-        watching: false
+        watching: true
         signals: -1
         stopping: false
         stuck: false

@@ -244,7 +244,6 @@ priv fn consumer_left() -> bool needs { std.os.Libc } {
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
 priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, launched: Option<u32>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
-    x11.watch_for_stop(mut d, -1)
     let owners = Vec.new<u32>()
     for window in initial {
         if x11.owner_pid(mut d, res, window)? is .Some(pid) { owners.push(pid) }

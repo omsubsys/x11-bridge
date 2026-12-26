@@ -1873,6 +1873,21 @@ def check_waiting(env, work, xserver):
                            env=env, check=True, timeout=5)
             nothing_held("cleaning up")
             dispose(stream)
+    # A server frozen before the agent starts must not keep it once its input ends.
+    for args in (["--display", DISPLAY, "--window", str(target.xid)], ["--display", DISPLAY],
+                 ["--desktop", "attach", "ab" * 16, str(target.xid)]):
+        xserver.send_signal(signal.SIGSTOP)
+        try:
+            agent = subprocess.Popen([BLOOD_AGENT, *args], env=env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(0.5)
+            assert agent.poll() is None, (args, agent.stderr.read())
+            agent.stdin.close()
+            assert agent.wait(timeout=5) != 0, args
+            agent.stdout.close()
+            agent.stderr.close()
+        finally:
+            xserver.send_signal(signal.SIGCONT)
     target.stop()
     print("waits for the server have no limit until the agent is stopping, and then end")
 

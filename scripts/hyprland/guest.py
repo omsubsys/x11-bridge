@@ -573,6 +573,10 @@ def compare_drags(desk, entry, span, selected):
             send_to_devices(*["move 0 24", "move 1 24"] * 120)
             time.sleep(0.05 * 240 + 0.5)  # until all of it has been typed
             steady(lambda: hyprctl("cursorpos"), "the cursor to reach the corner")
+            cursor = [int(v) for v in hyprctl("cursorpos").split(",")]
+            x, y, width, height = geometry(app.xid)
+            assert not (x <= cursor[0] < x + width and y <= cursor[1] < y + height), \
+                f"the cursor at {cursor} is over the window at {geometry(app.xid)}"
         clear_selection()
         print(f"       desktop cursor at {hyprctl('cursorpos')}, window at {geometry(app.xid)}, drag {start} to {end}")
         with open("/tmp/xi2.log", "w") as events:
@@ -1303,8 +1307,10 @@ def modifiers_survive_compositor_updates(desk):
     assert got.count("A") >= 145, repr(got)
 
 
-# The longest a frame may be kept waiting while input is queued.
-FRAME_GAP = 0.3
+# The longest a frame may be kept waiting while input is queued: this, or half of
+# the burst where a slow machine stretches it. An agent that handled a whole
+# burst first kept one waiting for most of it.
+FRAME_GAP = 0.4
 PAINTER = """
 import ctypes as c, sys, time
 x = c.CDLL("libX11.so.6")
@@ -1382,12 +1388,12 @@ def modifiers_burst_cost(desk):
             gap = max(b - a for a, b in zip(edges, edges[1:]))
             print(f"     COST {name} {'with Shift' if held else 'no modifier'}: {len(messages)} events in "
                   f"{took * 1000:.0f} ms, {len(edges) - 2} frames, longest wait for a frame {gap * 1000:.0f} ms")
-            if gap > FRAME_GAP:
+            if gap > max(FRAME_GAP, took / 2):
                 slow.append((name, "with Shift" if held else "no modifier", round(gap * 1000)))
             if held:
                 stream.key(held, False)
             stream.alive()
-    assert not slow, f"frames stopped for over {FRAME_GAP} s: {slow}"
+    assert not slow, f"frames stopped for over {FRAME_GAP} s and half the burst: {slow}"
 
 
 @check
