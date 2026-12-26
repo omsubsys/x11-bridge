@@ -4,10 +4,12 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -1518,6 +1520,130 @@ x.XSync(d, 0)
 """
 
 
+# Resize without a pause. Override-redirect keeps the window manager from
+# slowing the resizes down.
+BURST = """
+import ctypes as c, random, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+w = c.c_ulong(x.XCreateSimpleWindow(d, root, 0, 0, 800, 600, 0, c.c_ulong(0), c.c_ulong(0)))
+attributes = (c.c_long * 15)()
+attributes[11] = 1
+x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+x.XMapWindow(d, w)
+x.XSync(d, 0)
+print(w.value, flush=True)
+input()
+pick = random.Random(3)
+end = time.monotonic() + 4
+while time.monotonic() < end:
+    x.XResizeWindow(d, w, 800 + pick.randrange(-40, 41), 600 + pick.randrange(-30, 31))
+    x.XSync(d, 0)
+x.XResizeWindow(d, w, 321, 123)
+x.XSync(d, 0)
+input()
+"""
+
+
+def check_resize_burst(env):
+    """The stream survives a window that resizes faster than it can be read."""
+    client = subprocess.Popen([sys.executable, "-I", "-c", BURST], env=env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        stream = Stream(env, int(client.stdout.readline()))
+        stream.send(HELLO, 0, struct.pack("<I", VIEW))
+        client.stdin.write("\n")
+        client.stdin.flush()
+        while stream.frame()[1] != (321, 123):
+            pass
+        assert stream.close() == 0
+    finally:
+        client.kill()
+        client.wait()
+    print("the stream survives a burst of resizes")
+
+
+class SpoilingServer:
+    """A display that forwards to the real one. While `spoil` is set, images
+    are requested too wide, so that the server refuses them as after a resize."""
+
+    def __init__(self, env):
+        self.spoil, self.spoiled = False, 0
+        self.display = ":96"
+        cookie = subprocess.check_output(["xauth", "list", DISPLAY], env=env, text=True).split()[-1]
+        subprocess.run(["xauth", "add", self.display, ".", cookie], env=env, check=True)
+        self.path = f"/tmp/.X11-unix/X{self.display[1:]}"
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(self.path)
+        self.listener.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        client, _ = self.listener.accept()
+        server = socket.socket(socket.AF_UNIX)
+        server.connect(f"/tmp/.X11-unix/X{DISPLAY[1:]}")
+        threading.Thread(target=self.requests, args=(client, server), daemon=True).start()
+        try:
+            while data := server.recv(1 << 20):
+                client.sendall(data)
+        except OSError:
+            pass  # The agent has gone.
+        client.close()
+
+    def requests(self, client, server):
+        source = client.makefile("rb")
+        try:
+            setup = source.read(12)
+            name, data = struct.unpack_from("<HH", setup, 6)
+            server.sendall(setup + source.read((name + 3 & ~3) + (data + 3 & ~3)))
+            while head := source.read(4):
+                body = bytearray(source.read(struct.unpack_from("<H", head, 2)[0] * 4 - 4))
+                if head[0] == 73 and self.spoil:  # GetImage
+                    struct.pack_into("<H", body, 8, 0xffff)
+                    self.spoiled += 1
+                server.sendall(head + body)
+        except OSError:
+            pass  # The agent has gone.
+        server.close()
+
+    def close(self):
+        self.listener.close()
+        os.unlink(self.path)
+
+
+def check_race_limit(env, spawn):
+    """Spoiled captures end the stream only after about 5 seconds in a row."""
+    spawn(["xlogo", "-title", "blood-spoiled", "-geometry", "100x80+10+10"])
+    xid = wait_for_title(env, "blood-spoiled")
+    server = SpoilingServer(env)
+    try:
+        stream = Stream(env, xid, command=[BLOOD_AGENT, "--display", server.display, "--window", str(xid)])
+        stream.send(HELLO, 0, struct.pack("<I", VIEW))
+        while not stream.quiet():
+            stream.frame()
+        server.spoil = True
+        stream.send(RESUME)  # Asks for a new frame.
+        assert stream.quiet(3), "a spoiled capture was sent"
+        assert 30 < server.spoiled < 120, f"{server.spoiled} captures in 3 seconds"
+        # A good frame starts the count again.
+        server.spoil = False
+        stream.frame()
+        server.spoil = True
+        stream.send(RESUME)
+        start = time.monotonic()
+        assert stream.process.wait(timeout=20) == 1
+        lasted = time.monotonic() - start
+        assert lasted > 4, f"the stream ended after {lasted:.1f} seconds"
+        assert b"X11 request failed" in stream.process.stderr.read()
+        stream.close()
+    finally:
+        server.close()
+    print("captures that keep failing end the stream after a while")
+
+
 def check_interrupted_captures(env):
     """A capture that a resize or unmap spoils leaves nothing in the stream."""
     client = subprocess.Popen([sys.executable, "-I", "-c", RESIZES], env=env, text=True,
@@ -2696,6 +2822,8 @@ def main():
         check_streaming(env, spawn)
         check_stream_errors(env, spawn)
         check_interrupted_captures(env)
+        check_resize_burst(env)
+        check_race_limit(env, spawn)
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
