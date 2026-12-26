@@ -1,6 +1,7 @@
 """Check the Blood agent on authenticated Xvfb."""
 import os
 import re
+import select
 import shutil
 import struct
 import subprocess
@@ -141,6 +142,210 @@ def check_minimised_and_order(env, children, log):
     print("catalogue matches _NET_CLIENT_LIST, including a minimised window")
 
 
+def wait_for_title(env, title, timeout=30):
+    """Wait for one fixture window and return its XID."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for xid, _, _, name in wait_for_windows(env, 1):
+            if name == title:
+                return xid
+        time.sleep(0.1)
+    raise AssertionError(f"window {title} did not appear")
+
+
+HELLO, WINDOW, DESTROY, FRAME, PAUSE, RESUME = 1, 2, 3, 4, 6, 7
+
+
+def packet(kind, generation, window, payload=b""):
+    return struct.pack("<4sHHIIQQ", b"SEAM", 1, kind, len(payload), 0, generation, window) + payload
+
+
+class Stream:
+    """A consumer driving the agent's selected-window transport."""
+
+    def __init__(self, env, xid):
+        self.process = subprocess.Popen(
+            [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.pending = b""
+        kind, self.generation, window, payload = self.read()
+        assert (kind, window, payload) == (HELLO, 0, struct.pack("<I", 1)), "bad stream handshake"
+
+    def send(self, kind, window=1, payload=b"", generation=None):
+        data = packet(kind, self.generation if generation is None else generation, window, payload)
+        self.process.stdin.write(data)
+        self.process.stdin.flush()
+
+    def fill(self, size, deadline):
+        fd = self.process.stdout.fileno()
+        while len(self.pending) < size:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                return False
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                return False
+            self.pending += chunk
+        return True
+
+    def read(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        assert self.fill(32, deadline), "no packet from the agent"
+        size = struct.unpack_from("<I", self.pending, 8)[0]
+        assert self.fill(32 + size, deadline), "truncated packet from the agent"
+        data, self.pending = self.pending[:32 + size], self.pending[32 + size:]
+        return parse_packets(data)[0]
+
+    def frame(self):
+        """Read one Window and Frame pair."""
+        kind, generation, window, payload = self.read()
+        assert (kind, generation, window) == (WINDOW, self.generation, 1), f"expected Window, got {kind}"
+        size = struct.unpack_from("<II", payload, 0)
+        title = payload[8:].decode("utf-8")
+        kind, generation, window, payload = self.read()
+        assert (kind, generation, window) == (FRAME, self.generation, 1), f"expected Frame, got {kind}"
+        assert struct.unpack_from("<II", payload, 0) == size, "frame size differs from window size"
+        assert len(payload) == 8 + size[0] * size[1] * 4, "short frame"
+        return title, size, payload[8:]
+
+    def until(self, predicate, timeout=10):
+        deadline = time.monotonic() + timeout
+        while True:
+            found = predicate(self.read(max(0.1, deadline - time.monotonic())))
+            if found:
+                return found
+
+    def quiet(self, seconds=0.5):
+        """Nothing is buffered and nothing arrives."""
+        return not self.pending and not self.fill(1, time.monotonic() + seconds)
+
+    def close(self):
+        """Close the consumer side and return the exit status."""
+        self.process.stdin.close()
+        deadline = time.monotonic() + 10
+        while self.fill(len(self.pending) + 1, deadline):
+            self.pending = b""
+        status = self.process.wait(timeout=10)
+        self.process.stdout.close()
+        self.process.stderr.close()
+        return status
+
+
+def solid(rgba, color):
+    return rgba == bytes(color + (255,)) * (len(rgba) // 4)
+
+
+def repaint(env, xid, pixel):
+    """Recolour a window without any geometry, map or property change."""
+    paint = (
+        "import ctypes as c; x=c.CDLL('libX11.so.6'); "
+        "x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(None)); "
+        f"w=c.c_ulong({xid}); x.XSetWindowBackground(d,w,c.c_ulong({pixel})); "
+        "x.XClearWindow(d,w); x.XCloseDisplay(d)"
+    )
+    subprocess.run([sys.executable, "-I", "-c", paint], env=env, check=True, timeout=5)
+
+
+def check_streaming(env, spawn):
+    """Stream a solid-colour window through its whole lifecycle."""
+    for color, rgb in (("red", (255, 0, 0)), ("#102030", (16, 32, 48))):
+        title = f"blood-stream-{rgb[0]}"
+        child = spawn(["xlogo", "-title", title, "-bg", color, "-fg", color,
+                       "-geometry", "120x90+10+10"])
+        xid = wait_for_title(env, title)
+        stream = Stream(env, xid)
+        assert stream.quiet(), "frames sent before the consumer handshake"
+        stream.send(HELLO, window=0, payload=struct.pack("<I", 1))
+        got_title, size, rgba = stream.frame()
+        assert got_title == title and size == (120, 90), (got_title, size)
+        assert solid(rgba, rgb), f"wrong pixels for {color}: {rgba[:8]!r}"
+        print(f"{color} frame matches")
+
+        while not stream.quiet():
+            stream.read()
+        # xlogo draws in a child that covers the client window.
+        tree = subprocess.check_output(
+            ["xwininfo", "-children", "-id", str(xid)], env=env, text=True, timeout=5)
+        canvas = int(re.search(r"child.*\n\s+(0x[0-9a-f]+)", tree).group(1), 16)
+        for painted in ((0, 255, 0), rgb):
+            repaint(env, canvas, int.from_bytes(bytes(painted), "big"))
+            stream.until(lambda p: p[0] == FRAME and solid(p[3][8:], painted), timeout=5)
+        print("damage alone sends a new frame")
+
+        stream.send(PAUSE)
+        time.sleep(0.2)
+        while not stream.quiet(0.2):
+            stream.read()
+        subprocess.run(["xdotool", "search", "--name", title, "windowsize", "160", "100"],
+                       env=env, check=True, timeout=5)
+        assert stream.quiet(), "frames sent while paused"
+        stream.send(RESUME)
+        _, size, rgba = stream.frame()
+        assert size == (160, 100) and solid(rgba, rgb), size
+        print("pause, resume and resize work")
+
+        subprocess.run(["xdotool", "search", "--name", title, "windowunmap"],
+                       env=env, check=True, timeout=5)
+        stream.until(lambda p: p[0] == PAUSE)
+        subprocess.run(["xdotool", "search", "--name", title, "windowmap"],
+                       env=env, check=True, timeout=5)
+        stream.until(lambda p: p[0] == FRAME)
+        print("unmap pauses and remap resumes")
+
+        child.terminate()
+        stream.until(lambda p: p[0] == DESTROY and p[2] == 1)
+        assert stream.process.wait(timeout=10) == 0, "destroy must end cleanly"
+        stream.close()
+        print("destroy ends the subscription")
+
+
+def check_stream_errors(env, spawn):
+    spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
+    xid = wait_for_title(env, "blood-errors")
+    hello = struct.pack("<I", 1)
+
+    stream = Stream(env, xid)
+    assert stream.close() == 0, "EOF must end cleanly"
+
+    bad = (
+        lambda s: s.send(HELLO, window=0, payload=hello, generation=s.generation ^ 1),
+        lambda s: s.send(HELLO, window=0, payload=struct.pack("<I", 3)),
+        lambda s: s.send(PAUSE),
+        lambda s: (s.send(HELLO, window=0, payload=hello), s.send(PAUSE, window=2)),
+        lambda s: (s.process.stdin.write(b"x" * 32), s.process.stdin.flush()),
+    )
+    for send in bad:
+        stream = Stream(env, xid)
+        send(stream)
+        assert stream.process.wait(timeout=10) != 0, "invalid input must end the transport"
+        stream.close()
+
+    # A consumer that stops reading: the next frame must fail, not kill the agent.
+    stream = Stream(env, xid)
+    stream.process.stdout.close()
+    stream.send(HELLO, window=0, payload=hello)
+    assert stream.process.wait(timeout=10) == 1, stream.process.returncode
+    assert b"output transport closed" in stream.process.stderr.read()
+    stream.process.stdin.close()
+    stream.process.stderr.close()
+    print("a vanished consumer is reported")
+
+    spawn(["xlogo", "-title", "blood-huge", "-geometry", "4000x3000+0+0"])
+    stream = Stream(env, wait_for_title(env, "blood-huge"))
+    stream.send(HELLO, window=0, payload=hello)
+    assert stream.process.wait(timeout=10) == 1, stream.process.returncode
+    assert b"window exceeds frame limit" in stream.process.stderr.read()
+    stream.close()
+    print("an oversized window is reported")
+
+    info = subprocess.check_output(["xwininfo", "-root"], env=env, text=True, timeout=5)
+    root = next(word for word in info.split() if word.startswith("0x"))
+    for missing in ("0x7fffffff", root):
+        run_agent(BLOOD_AGENT, env, ["--window", missing], expect_success=False)
+    print("protocol violations and bad windows are rejected")
+
+
 def main():
     work = tempfile.mkdtemp(prefix="blood-e2e.")
     log = open(os.path.join(work, "servers.log"), "wb")
@@ -191,7 +396,15 @@ def main():
 
         check_minimised_and_order(env, children, log)
 
-        for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
+        def spawn(command):
+            child = subprocess.Popen(command, env=env, stdout=log, stderr=log)
+            children.append(child)
+            return child
+
+        check_streaming(env, spawn)
+        check_stream_errors(env, spawn)
+
+        for args in (["--allow-input"], ["--window", "1", "--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)
 
         # The X server cookie is required, even for a local fixture process.
@@ -209,7 +422,7 @@ def main():
                 child.kill()
         log.close()
         shutil.rmtree(work, ignore_errors=True)
-    print("Blood agent stage 1 checks passed")
+    print("Blood agent checks passed")
 
 
 if __name__ == "__main__":

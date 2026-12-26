@@ -17,16 +17,9 @@ priv fn parse_window(text: str) -> Option<u32> {
     .Some(value.to_u32())
 }
 
-/// Replacement characters can expand invalid UTF-8 beyond the wire limit.
-priv fn bounded_title(move title: str) -> str {
-    if title.len() <= protocol.MAX_TEXT {
-        return title
-    }
-    let at = std.text.floor_char_boundary(title, protocol.MAX_TEXT)
-    title[..at].clone()
-}
-
-priv fn work() -> u8 needs { std.sys.Host, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno } {
+priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock, std.sys.Process } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno, stream.Stopped } {
+    // A vanished consumer must surface as a write error, so cleanup still runs.
+    std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
     let display: Option<str> = .None
     let window: Option<u32> = .None
@@ -74,9 +67,13 @@ priv fn work() -> u8 needs { std.sys.Host, std.os.Libc } fails { x11.Unavailable
     if generation == 0 {
         generation = 1
     }
-    if window is .Some(_) {
-        std.sys.Stdio.eprintln("x11-bridge-agent: streaming is not implemented yet")
-        return 1
+    if window is .Some(target) {
+        if allow_input {
+            std.sys.Stdio.eprintln("x11-bridge-agent: input is not implemented yet")
+            return 1
+        }
+        stream.run(mut d, target, generation)?
+        return 0
     }
     let windows = x11.catalogue(mut d)?
     let out = std.bytes.Bytes.new()
@@ -85,7 +82,7 @@ priv fn work() -> u8 needs { std.sys.Host, std.os.Libc } fails { x11.Unavailable
         let message = protocol.Message.Window {
             width: w.width.to_u32()
             height: w.height.to_u32()
-            title: bounded_title(w.title.clone())
+            title: stream.bounded_title(w.title.clone())
         }
         message.packet(generation, w.id.to_u64())?.write(mut out)?
     }
@@ -93,8 +90,8 @@ priv fn work() -> u8 needs { std.sys.Host, std.os.Libc } fails { x11.Unavailable
     0
 }
 
-priv fn report_failure() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("x11-bridge-agent: request failed")
+priv fn report_failure(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("x11-bridge-agent: $reason")
     1
 }
 
@@ -103,8 +100,11 @@ pub fn main() -> u8 {
         try {
             work()?
         } catch {
-            x11.Unavailable { .. } | std.sys.IoError { .. } | std.os.Errno { .. } |
-            protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => report_failure()
+            stream.Stopped { reason } => report_failure(reason)
+            x11.Unavailable { .. } => report_failure("X11 request failed")
+            std.sys.IoError { .. } => report_failure("output transport closed")
+            std.os.Errno { .. } => report_failure("system call failed")
+            protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => report_failure("protocol error")
         }
     }
 }
@@ -120,14 +120,4 @@ test "window identity accepts decimal and hex XIDs" {
     assert parse_window("12x").is_none()
     assert parse_window("-1").is_none()
     assert parse_window(" 1").is_none()
-}
-
-test "titles stay within the wire limit on char boundaries" {
-    assert bounded_title("fixture") == "fixture"
-    let long = std.text.repeat("x", protocol.MAX_TEXT + 10)
-    assert bounded_title(long).len() == protocol.MAX_TEXT
-    let wide = std.text.repeat("窓", protocol.MAX_TEXT)
-    let bounded = bounded_title(wide)
-    assert bounded.len() <= protocol.MAX_TEXT
-    assert bounded.len() % 3 == 0
 }

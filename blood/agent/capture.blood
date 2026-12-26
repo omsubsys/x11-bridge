@@ -1,0 +1,230 @@
+namespace x11
+
+const MAX_DIMENSION: u16 = 16384
+const BAD_WINDOW: u8 = 3
+const BAD_MATCH: u8 = 8
+const BAD_DRAWABLE: u8 = 9
+const MAP_STATE_VIEWABLE: u8 = 2
+const TRUE_COLOR: u8 = 4
+
+@derive(Copy)
+priv struct Extension {
+    major: u8
+    first_event: u8
+    first_error: u8
+}
+
+/// Composite redirection and Damage tracking for one window.
+@derive(Copy)
+pub struct Capture {
+    priv window: u32
+    priv composite: u8
+    priv damage_major: u8
+    priv damage: u32
+    /// Named and freed around every frame. One ID for the whole stream: fresh
+    /// ones would wrap onto the Damage object after about two million frames.
+    priv pixmap: u32
+    pub damage_event: u8
+    priv damage_error: u8
+}
+
+/// One attempt at reading the window contents.
+pub enum Shot {
+    Frame { width: u32, height: u32, rgba: Vec<u8> }
+    Hidden
+    Gone
+    /// Larger than one Frame packet can carry.
+    TooLarge
+    /// GetImage and NameWindowPixmap can race a resize or unmap.
+    Raced
+}
+
+pub fn Display.socket(d: Display) -> i32 {
+    d.fd
+}
+
+pub fn Display.has_events(d: Display) -> bool {
+    d.events.len() > 0
+}
+
+/// Send a request that has no reply and wait until the server has processed
+/// it. Returns the X error code, or 0 on success.
+pub fn checked(mut d: Display, packet: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let request = send_request(mut d, packet)?
+    let fence = send_request(mut d, get_input_focus_request())?
+    let code: u8 = 0
+    loop {
+        let .Some(reply) = next_packet(mut d, -1)? else { fail Unavailable {} }
+        let kind = reply.byte(0)
+        let sequence = std.bytes.load_u16_le(reply.view_of(), 2)
+        if kind == 0u8 {
+            if sequence == request { code = reply.byte(1) }
+            if sequence == fence { fail Unavailable {} }
+            continue
+        }
+        if kind == 1u8 {
+            if sequence == fence { return code }
+            continue
+        }
+        d.events.push(reply)
+    }
+}
+
+priv fn request(major: u8, minor: u8, words: [u32]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(4 + words.len() * 4)
+    packet.push_byte(major)
+    packet.push_byte(minor)
+    packet.push_u16_le((words.len() + 1).to_u16())
+    for word in words {
+        packet.push_u32_le(word)
+    }
+    packet
+}
+
+priv fn query_extension(mut d: Display, name: str) -> Extension needs { std.os.Libc } fails { Unavailable } {
+    let packet = std.bytes.Bytes.with_capacity(8 + name.len())
+    packet.push_byte(98)
+    packet.push_byte(0)
+    packet.push_u16_le(0)
+    packet.push_u16_le(name.len().to_u16())
+    packet.push_u16_le(0)
+    packet.push_str(name)
+    pad4(mut packet, name.len())
+    set_length(mut packet)
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    if reply.len() < 32 || reply.byte(8) == 0u8 {
+        fail Unavailable {}
+    }
+    Extension { major: reply.byte(9), first_event: reply.byte(10), first_error: reply.byte(11) }
+}
+
+/// Negotiate an extension version. Extensions stay disabled until queried.
+priv fn require_version(mut d: Display, major: u8, want_major: u32, want_minor: u32, min_major: u32, min_minor: u32) needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(major, 0, [want_major, want_minor]))? else { fail Unavailable {} }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    let got_major = std.bytes.load_u32_le(reply.view_of(), 8)
+    let got_minor = std.bytes.load_u32_le(reply.view_of(), 12)
+    if got_major < min_major || (got_major == min_major && got_minor < min_minor) {
+        fail Unavailable {}
+    }
+}
+
+/// Redirect the window off screen and watch it for damage.
+pub fn start_capture(mut d: Display, window: u32) -> Capture needs { std.os.Libc } fails { Unavailable } {
+    let composite = query_extension(mut d, "Composite")?
+    require_version(mut d, composite.major, 0, 4, 0, 2)?
+    let damage = query_extension(mut d, "DAMAGE")?
+    require_version(mut d, damage.major, 1, 1, 1, 0)?
+    // RedirectWindow with automatic update.
+    if checked(mut d, request(composite.major, 1, [window, 0]))? != 0 {
+        fail Unavailable {}
+    }
+    let id = d.generate_id()
+    // DamageCreate with the NonEmpty report level.
+    if checked(mut d, request(damage.major, 1, [id, window, 3]))? != 0 {
+        fail Unavailable {}
+    }
+    Capture {
+        window: window
+        composite: composite.major
+        damage_major: damage.major
+        damage: id
+        pixmap: d.generate_id()
+        damage_event: damage.first_event
+        damage_error: damage.first_error
+    }
+}
+
+/// Re-arm damage reporting. Returns false when the window has been destroyed,
+/// which also destroys its Damage object while a notification is still queued.
+pub fn acknowledge_damage(mut d: Display, c: Capture) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let code = checked(mut d, request(c.damage_major, 3, [c.damage, 0, 0]))?
+    if code == 0 {
+        return true
+    }
+    if code == c.damage_error && get_window_attributes(mut d, c.window)?.is_none() && d.last_error == BAD_WINDOW {
+        return false
+    }
+    fail Unavailable {}
+}
+
+/// Read the client pixels of the window as opaque RGBA8.
+pub fn shoot(mut d: Display, c: Capture) -> Shot needs { std.os.Libc } fails { Unavailable } {
+    let .Some(attrs) = get_window_attributes(mut d, c.window)? else { return gone_or_fail(d)? }
+    if attrs.map_state != MAP_STATE_VIEWABLE {
+        return .Hidden
+    }
+    // A window destroyed since the attributes reply is BadDrawable here.
+    let .Some(geometry) = get_geometry(mut d, c.window)? else { return race_or_fail(d.last_error)? }
+    let area = geometry.width.to_u64() * geometry.height.to_u64()
+    if area == 0 {
+        fail Unavailable {}
+    }
+    if geometry.width > MAX_DIMENSION || geometry.height > MAX_DIMENSION ||
+        area > (protocol.MAX_PAYLOAD - 8).to_u64() / 4 {
+        return .TooLarge
+    }
+    let .Some(visual) = d.visual(attrs.visual) else { fail Unavailable {} }
+    let .Some(format) = d.format(geometry.depth) else { fail Unavailable {} }
+    if visual.class != TRUE_COLOR {
+        fail Unavailable {}
+    }
+    // Name anew each capture: resize and remap replace the backing storage.
+    let pixmap = c.pixmap
+    let code = checked(mut d, request(c.composite, 6, [c.window, pixmap]))?
+    if code != 0 {
+        return race_or_fail(code)?
+    }
+    // The pixmap can include the window border; read only client pixels.
+    let border = geometry.border.to_u32()
+    let image = std.bytes.Bytes.with_capacity(20)
+    image.push_byte(73)
+    image.push_byte(2)
+    image.push_u16_le(5)
+    image.push_u32_le(pixmap)
+    image.push_u16_le(border.to_u16())
+    image.push_u16_le(border.to_u16())
+    image.push_u16_le(geometry.width)
+    image.push_u16_le(geometry.height)
+    image.push_u32_le(0xffffffff)
+    let reply = call(mut d, image)?
+    let code = d.last_error
+    let _ = send_request(mut d, request(54, 0, [pixmap]))?
+    let .Some(reply) = reply else { return race_or_fail(code)? }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    let layout = pixels.Layout {
+        bits: format.bits
+        pad: format.pad
+        little_endian: d.image_byte_order == 0
+        red: visual.red_mask
+        green: visual.green_mask
+        blue: visual.blue_mask
+    }
+    let width = geometry.width.to_u32()
+    let height = geometry.height.to_u32()
+    let .Some(rgba) = pixels.convert(layout, width, height, reply.view_range(32, reply.len())) else {
+        fail Unavailable {}
+    }
+    .Frame { width: width, height: height, rgba: rgba }
+}
+
+priv fn gone_or_fail(d: Display) -> Shot fails { Unavailable } {
+    if d.last_error != BAD_WINDOW {
+        fail Unavailable {}
+    }
+    .Gone
+}
+
+priv fn race_or_fail(code: u8) -> Shot fails { Unavailable } {
+    if code == BAD_WINDOW {
+        return .Gone
+    }
+    if code != BAD_MATCH && code != BAD_DRAWABLE {
+        fail Unavailable {}
+    }
+    .Raced
+}
