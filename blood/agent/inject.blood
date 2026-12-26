@@ -82,15 +82,34 @@ pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.
 
 /// Validate and inject under one server grab, so no other X client can change
 /// focus or stacking in between. Closing the connection drops the grab.
-pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
+pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { x11.Unavailable } {
     if input is .ReleaseAll {
         i.release(mut d)?
         return
+    }
+    if i.desktop && i.buttons.is_empty() && hyprland.active() {
+        if input is .Button { button, pressed } {
+            // Buttons 4 and 5 scroll.
+            if pressed && button <= 3 { i.uncover(mut d)? }
+        }
     }
     x11.grab_server(mut d)?
     let applied = try { i.apply_grabbed(mut d, input)? }
     x11.ungrab_server(mut d)?
     applied?
+}
+
+/// Ask the compositor to raise the window when another one covers the click.
+/// This cannot happen under the server grab, which would hold up the raise, so
+/// the press is checked again afterwards.
+priv fn Injector.uncover(mut i: Injector, mut d: x11.Display) needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { x11.Unavailable } {
+    let .Some(to) = i.at else { return }
+    let .Some(attrs) = x11.get_window_attributes(mut d, i.window)? else { return }
+    let .Some(geometry) = x11.get_geometry(mut d, i.window)? else { return }
+    if attrs.map_state != MAP_STATE_VIEWABLE || to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() { return }
+    if i.uncovered_point(mut d, geometry, to)?.is_none() {
+        let _ = hyprland.raise(mut d, i.window)?
+    }
 }
 
 priv fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
@@ -145,11 +164,11 @@ priv fn Injector.motion(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
 }
 
-/// Move the pointer to a point of the window. False when the point is outside
-/// the window, off screen or covered; the pointer then stays where it was.
-priv fn Injector.move_onto_window(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, to: Point) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+/// Where a point of the window is on screen. `.None` when it is outside the
+/// window, off screen or covered.
+priv fn Injector.uncovered_point(i: Injector, mut d: x11.Display, geometry: x11.Geometry, to: Point) -> Option<x11.Location> needs { std.os.Libc } fails { x11.Unavailable } {
     if to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() || to.x > 32767 || to.y > 32767 {
-        return false
+        return .None
     }
     let x = to.x.to_i16()
     let y = to.y.to_i16()
@@ -157,17 +176,24 @@ priv fn Injector.move_onto_window(mut i: Injector, mut d: x11.Display, geometry:
     let .Some(screen) = x11.get_geometry(mut d, d.root)? else { fail x11.Unavailable {} }
     if !at.same_screen || at.x < 0 || at.y < 0 ||
         at.x.to_i32() >= screen.width.to_i32() || at.y.to_i32() >= screen.height.to_i32() {
-        return false
+        return .None
     }
     // Follow the stacking order down to the window. A window manager may have
     // put it inside a frame.
     let child = at.child
     let depth: u64 = 0
     while child != i.window {
-        if child == 0 || depth >= MAX_DEPTH { return false }
+        if child == 0 || depth >= MAX_DEPTH { return .None }
         child = x11.translate(mut d, i.window, child, x, y)?.child
         depth += 1
     }
+    .Some(at)
+}
+
+/// Move the pointer to a point of the window, or leave it when the point cannot
+/// be reached. True when it moved.
+priv fn Injector.move_onto_window(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, to: Point) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(at) = i.uncovered_point(mut d, geometry, to)? else { return false }
     x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
     true
 }

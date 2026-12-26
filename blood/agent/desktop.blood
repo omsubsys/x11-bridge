@@ -51,7 +51,7 @@ priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, s
     if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() { return }
     let env = spawn.environment()
     let query: Vec<str> = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
-    let output = spawn.capture(query, env) catch { std.sys.IoError { .. } => .None }
+    let output = spawn.capture(query, env, 0) catch { std.sys.IoError { .. } => .None }
     let ready = if output is .Some(text) { import_session(mut env, text) } else { false }
     if !ready {
         fail stream.Stopped { reason: "No authenticated desktop DISPLAY. Import DISPLAY and XAUTHORITY into the graphical user's systemd environment, or configure the agent's login environment." }
@@ -261,6 +261,7 @@ priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<
         owned = existing_windows(mut d, res, running)?.contains(window)
     }
     if !owned { fail stream.Stopped { reason: "Window no longer belongs to this launch." } }
+    let _ = hyprland.fit(mut d, window)?
     stream.run(mut d, window, stream.new_generation()?, .Desktop)?
 }
 

@@ -2,7 +2,7 @@ FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     binutils ca-certificates clang-16 curl python3 \
-    dbus libglib2.0-bin openbox x11-apps xclip x11-utils xauth xdotool xfonts-base xterm xvfb \
+    dbus libglib2.0-bin lua5.4 openbox x11-apps xclip x11-utils xauth xdotool xfonts-base xterm xvfb \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TARGETARCH

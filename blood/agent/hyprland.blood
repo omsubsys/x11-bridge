@@ -1,0 +1,94 @@
+namespace hyprland
+
+// Under Hyprland an Xwayland client can neither resize nor raise itself, so
+// these requests go through the compositor.
+
+const TIMEOUT_NS: u64 = 2000000000
+
+/// The agent runs in a Hyprland session.
+pub fn active() -> bool needs { std.sys.Env } {
+    !(std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty()
+}
+
+/// Resize a window, floating it first when it is tiled. False when the
+/// compositor did not do it.
+pub fn resize(mut d: x11.Display, window: u32, width: u32, height: u32) -> bool needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { x11.Unavailable } {
+    dispatch(mut d, window, [
+        "if not target.floating then hl.dispatch(hl.dsp.window.float({window = target, action = 'set'})) end"
+        "hl.dispatch(hl.dsp.window.resize({window = target, x = $width, y = $height, relative = false}))"
+        "keep_on_monitor($width, $height)"
+    ])?
+}
+
+/// Focus a window and put it above the others.
+pub fn raise(mut d: x11.Display, window: u32) -> bool needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { x11.Unavailable } {
+    dispatch(mut d, window, [
+        "fit_floating_window()"
+        "hl.dispatch(hl.dsp.focus({window = target}))"
+        "hl.dispatch(hl.dsp.window.alter_zorder({window = target, mode = 'top'}))"
+    ])?
+}
+
+/// Move a floating window that hangs off its monitor back onto it.
+pub fn fit(mut d: x11.Display, window: u32) -> bool needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { x11.Unavailable } {
+    dispatch(mut d, window, ["fit_floating_window()"])?
+}
+
+priv fn dispatch(mut d: x11.Display, window: u32, action: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { x11.Unavailable } {
+    if !active() || !x11.client_windows(mut d)?.contains(window) { return false }
+    let res = x11.start_res(mut d)?
+    let .Some(pid) = x11.owner_pid(mut d, res, window)? else { return false }
+    let .Some(geometry) = x11.get_geometry(mut d, window)? else { return false }
+    let at = x11.translate_to_root(mut d, window, 0, 0)?
+    let text = script(pid, at.x, at.y, geometry.width, geometry.height, action)
+    let output = spawn.capture(["hyprctl", "eval", text], spawn.environment(), TIMEOUT_NS) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let .Some(reply) = output else { return false }
+    std.text.trim(std.text.from_utf8_lossy(reply.view_of())) == "ok"
+}
+
+/// Find the compositor's window and act on it in one evaluation. The text holds
+/// only numbers and the fixed actions above, never anything a client wrote.
+priv fn script(pid: u32, x: i16, y: i16, width: u16, height: u16, action: Vec<str>) -> str {
+    let lines: Vec<str> = [
+        "(function()"
+        "local only, count, exact = nil, 0, nil"
+        "for _, win in ipairs(hl.get_windows()) do"
+        "  if win.pid == $pid and win.xwayland and win.mapped then"
+        "    only, count = win, count + 1"
+        "    if win.at and win.size"
+        "        and math.floor(win.at.x) == $x and math.floor(win.at.y) == $y"
+        "        and math.floor(win.size.x) == $width and math.floor(win.size.y) == $height then"
+        "      assert(not exact, 'ambiguous Xwayland geometry')"
+        "      exact = win"
+        "    end"
+        "  end"
+        "end"
+        "local target = count == 1 and only or exact"
+        "assert(target, 'no unique Xwayland window')"
+        "local function keep_on_monitor(width, height)"
+        "  local monitor = target.monitor"
+        "  if not monitor or not target.at then return end"
+        "  local monitor_width, monitor_height = monitor.width, monitor.height"
+        "  if monitor.transform % 2 == 1 then"
+        "    monitor_width, monitor_height = monitor_height, monitor_width"
+        "  end"
+        "  local right = monitor.x + math.floor(monitor_width / monitor.scale)"
+        "  local bottom = monitor.y + math.floor(monitor_height / monitor.scale)"
+        "  local x = math.max(monitor.x, math.min(target.at.x, right - width))"
+        "  local y = math.max(monitor.y, math.min(target.at.y, bottom - height))"
+        "  if x ~= target.at.x or y ~= target.at.y then"
+        "    hl.dispatch(hl.dsp.window.move({window = target, x = math.floor(x), y = math.floor(y), relative = false}))"
+        "  end"
+        "end"
+        "local function fit_floating_window()"
+        "  if target.floating and target.fullscreen == 0 and target.size then"
+        "    keep_on_monitor(target.size.x, target.size.y)"
+        "  end"
+        "end"
+    ]
+    for line in action { lines.push(line.clone()) }
+    lines.push("end)()")
+    std.text.join(lines, "\n")
+}
