@@ -361,6 +361,14 @@ def button_down(env, number):
         f"print(m.value >> {7 + number} & 1)")) == "1"
 
 
+def xev_records(log, kind):
+    """Fully written records only; xev may still be printing the newest one."""
+    # The blank line comes before a record, so look for each kind's last line.
+    last = "XFilterEvent returns:" if kind.startswith("Key") else "same_screen"
+    return [r for r in re.split(r"(?<=\n)\n(?=\w+ event,)", log)
+            if r.lstrip().startswith(kind + " event") and re.search(last + r".*\n", r)]
+
+
 def settle(predicate, what):
     deadline = time.monotonic() + 10
     while not predicate():
@@ -381,8 +389,7 @@ class Events:
         self.xid = wait_for_title(env, name)
 
     def records(self, kind):
-        log = self.path.read_text(errors="replace")
-        return [r for r in log.split("\n\n") if r.lstrip().startswith(kind + " event")]
+        return xev_records(self.path.read_text(errors="replace"), kind)
 
     def saw(self, kind, text):
         return any(text in r for r in self.records(kind))
@@ -406,9 +413,14 @@ def check_release_paths(env, spawn, work):
         return stream
 
     def hold_key(stream, target, keysym, name):
+        before = len(target.records("KeyPress"))
         stream.send(INPUT, payload=key(keysym, 1))
-        settle(lambda: target.saw("KeyPress", name), f"{name} was not pressed")
-        code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+
+        def pressed():
+            return [r for r in target.records("KeyPress")[before:] if name in r]
+
+        settle(pressed, f"{name} was not pressed")
+        code = int(pressed()[0].split("keycode ")[1].split()[0])
         assert key_down(env, code), f"{name} is not held"
         return code
 
@@ -473,8 +485,11 @@ def check_release_paths(env, spawn, work):
 
         stream = connect(target)
         stream.send(INPUT, payload=motion(30, 40))
+        presses = len(target.records("ButtonPress"))
         stream.send(INPUT, payload=button(3, 1))
         settle(lambda: button_down(env, 3), "button is not held")
+        # Otherwise xev can log this press late and upset the count below.
+        settle(lambda: len(target.records("ButtonPress")) > presses, "press was not reported")
         menu = subprocess.Popen(
             [sys.executable, "-I", "-c", POPUP], env=env, stdout=subprocess.PIPE, text=True)
         assert menu.stdout.readline().strip() == "mapped"
@@ -551,7 +566,7 @@ def check_input(env, spawn, work):
                 time.sleep(0.05)
 
         def records(kind):
-            return [r for r in log().split("\n\n") if r.lstrip().startswith(kind + " event")]
+            return xev_records(log(), kind)
 
         def saw(kind, text):
             return lambda _: any(text in r for r in records(kind))
@@ -914,9 +929,11 @@ def main():
     env = dict(os.environ, DISPLAY=DISPLAY, XAUTHORITY=authority)
     children = []
     try:
+        # Without -noreset, Xvfb resets whenever its last client leaves. An
+        # xprop poll below can be that client and make Openbox fail to connect.
         xserver = subprocess.Popen(
             ["Xvfb", DISPLAY, "-screen", "0", "1024x768x24",
-             "-nolisten", "tcp", "-auth", authority],
+             "-nolisten", "tcp", "-noreset", "-auth", authority],
             stdout=log, stderr=log,
         )
         children.append(xserver)
@@ -932,7 +949,10 @@ def main():
                                   env=env, capture_output=True, timeout=3)
             if b"window id #" in prop.stdout:
                 break
-            assert time.monotonic() < deadline and wm.poll() is None, "Openbox did not start"
+            assert time.monotonic() < deadline and wm.poll() is None, (
+                f"Openbox did not start (exit status {wm.poll()}):\n"
+                + Path(log.name).read_text(errors="replace")[-2000:]
+            )
             time.sleep(0.1)
         for title in ("blood-fixture-a", "blood-fixture-b"):
             children.append(subprocess.Popen(
