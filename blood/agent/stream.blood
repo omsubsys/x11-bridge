@@ -189,6 +189,11 @@ priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: boo
                     return true
                 }
                 inbox.consume(consumed)
+                // A frame is far larger than a pipe holds: keep it moving while
+                // input is handled. The main loop reports a consumer that left.
+                s.flush() catch {
+                    std.os.Errno { .. } => ()
+                }
                 let command = s.receive(packet)?
                 if !(command is .Resize { .. }) {
                     s.perform(std.mem.replace(mut resize, .Nothing), mut d, capture, mut injector, mut board, window)?
