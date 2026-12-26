@@ -74,6 +74,26 @@ print(*[w.value for w in ids], flush=True)
 time.sleep(120)
 """
 
+# Windows nested in one another, deeper than the agent walks.
+DEEP = """
+import ctypes as c, sys, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+w = c.c_ulong(int(sys.argv[1]))
+# The parent may redirect map requests, which override-redirect avoids.
+attributes = (c.c_long * 15)()
+attributes[11] = 1
+for _ in range(70):
+    w = c.c_ulong(x.XCreateSimpleWindow(d, w, 0, 0, 1, 1, 0, c.c_ulong(0), c.c_ulong(0)))
+    x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+    x.XMapWindow(d, w)
+x.XSync(d, 0)
+print(w.value, flush=True)
+time.sleep(60)
+"""
+
 # Keep destroying the focused child while the agent walks up from it.
 CHURN = """
 x.XCreateSimpleWindow.restype = c.c_ulong
@@ -764,14 +784,24 @@ def check_grabs(env, work):
         stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
         stream.frame()
 
+        tree = subprocess.check_output(
+            ["xwininfo", "-children", "-id", str(target.xid)], env=env, text=True, timeout=5)
+        entry = int(re.search(r"child.*\n\s+(0x[0-9a-f]+)", tree).group(1), 16)
+        events = os.path.join(work, "grab-focus")
+        watcher = spawn_logged(env, ["stdbuf", "-oL", "xev", "-id", str(target.xid), "-event", "focus"], events)
+        time.sleep(0.5)
+        code = int(server_query(env, (
+            "x.XKeysymToKeycode.restype=c.c_ubyte; print(x.XKeysymToKeycode(d,c.c_ulong(0xffe1)))")))
+
         def hold():
-            before = len(target.records("KeyPress"))
             stream.send(INPUT, payload=motion(30, 40))
             stream.send(INPUT, payload=button(1, 1))
             stream.send(INPUT, payload=key(0xffe1, 1))
-            settle(lambda: len(target.records("KeyPress")) > before, "shift was not pressed")
-            code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
-            assert button_down(env, 1) and key_down(env, code)
+            settle(lambda: button_down(env, 1) and key_down(env, code), "input is not held")
+            # The window manager focuses the top-level window on a click, so
+            # move the focus to the child once that is done.
+            time.sleep(0.3)
+            set_focus(env, entry)
             process = subprocess.Popen(
                 [sys.executable, "-I", "-c", GRAB], env=env, stdout=subprocess.PIPE, text=True)
             assert process.stdout.readline().strip() == "grabbed"
@@ -786,6 +816,10 @@ def check_grabs(env, work):
             process.stdout.close()
 
         grab = hold()
+        settle(lambda: "NotifyGrab, detail NotifyNonlinearVirtual" in Path(events).read_text(),
+               "the grab does not look like a context menu's")
+        watcher.terminate()
+        watcher.wait(timeout=5)
         releases = len(target.records("ButtonRelease"))
         stream.send(INPUT, payload=motion(90, 100))
         stream.send(INPUT, payload=button(1, 0))
@@ -1739,15 +1773,15 @@ def check_click_focus(env, work, wm):
             f" size = {{x = {width}, y = {height}}}, monitor = monitor}}}}}}")
         raised = [f"focus {target.xid}", f"raise {target.xid}"]
 
-        def attach(command=None):
+        def attach(command=None, session=hyprland):
             mode("ok")
-            stream = Stream(hyprland, target.xid, allow_input=True, command=command)
+            stream = Stream(session, target.xid, allow_input=True, command=command)
             stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
             stream.frame()
             return stream
 
-        def desktop():
-            return attach([BLOOD_AGENT, "--desktop", "attach", token, str(target.xid)])
+        def desktop(session=hyprland):
+            return attach([BLOOD_AGENT, "--desktop", "attach", token, str(target.xid)], session)
 
         barriers = iter(range(1000))
 
@@ -1898,6 +1932,47 @@ def check_click_focus(env, work, wm):
         assert not button_down(env, 1), "a button stayed down"
         stream.close()
         print("focus that never comes is waited for once, and a signal ends the stream")
+
+        # Focus too deep to count raises no usable event, so only the regular
+        # check releases the key. The pointer position is kept there too.
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = desktop()
+        deep = subprocess.Popen([sys.executable, "-I", "-c", DEEP, str(target.xid)], env=env,
+                                stdout=subprocess.PIPE, text=True)
+        deepest = int(deep.stdout.readline())
+        shift = int(server_query(env, (
+            "x.XKeysymToKeycode.restype=c.c_ubyte; print(x.XKeysymToKeycode(d,c.c_ulong(0xffe1)))")))
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        processed(stream)
+        assert key_down(env, shift), "shift is not held"
+        set_focus(env, deepest)
+        settle(lambda: not key_down(env, shift), "focus deeper than the walk kept the key down")
+        set_focus(env, target.xid)
+        mode("ok")
+        stream.send(INPUT, payload=button(1, 1))
+        processed(stream)
+        assert button_down(env, 1) and calls() == 0, "the pointer position was forgotten"
+        stream.send(INPUT, payload=button(1, 0))
+        assert stream.close() == 0
+        deep.terminate()
+        deep.wait(timeout=5)
+        deep.stdout.close()
+        print("the regular focus check releases keys and keeps the pointer position")
+
+        # Without Hyprland a focus loss still forgets it.
+        set_focus(env, target.xid)
+        stream = desktop(env)
+        stream.send(INPUT, payload=motion(50, 60))
+        processed(stream)
+        set_focus(env, other.xid)
+        processed(stream)
+        stream.send(INPUT, payload=button(1, 1))
+        processed(stream)
+        assert not button_down(env, 1), "another desktop pressed at a forgotten position"
+        assert stream.close() == 0
+        print("other desktops press only after a new motion")
 
         wm.send_signal(signal.SIGCONT)
         set_focus(env, target.xid)
