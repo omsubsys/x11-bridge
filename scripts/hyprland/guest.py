@@ -508,15 +508,15 @@ def move_mouse(app, point):
     origin = geometry(app.xid)[:2]
     target = [origin[n] + point[n] for n in (0, 1)]
 
-    def there():
-        at = [int(v) for v in hyprctl("cursorpos").split(",")]
-        if at == target:
-            return True
-        send_to_devices(*[f"move {n} {max(-24, min(24, target[n] - at[n]))}" for n in (0, 1) if at[n] != target[n]])
-
     # Without acceleration a step is a pixel.
     lua('hl.config({input = {accel_profile = "flat", sensitivity = 0}})')
-    until(there, f"the pointer to reach {target}, it is at {hyprctl('cursorpos')}", 15)
+    deadline = time.monotonic() + 30
+    while (at := [int(v) for v in hyprctl("cursorpos").split(",")]) != target:
+        assert time.monotonic() < deadline, f"the pointer is at {at}, not {target}"
+        steps = [f"move {n} {max(-24, min(24, target[n] - at[n]))}" for n in (0, 1) if at[n] != target[n]]
+        send_to_devices(*steps)
+        # Until they have been typed: the devices take one line at a time.
+        time.sleep(0.05 * len(steps) + 0.05)
 
 
 def mouse_drag(app, start, end):
