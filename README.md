@@ -53,8 +53,11 @@ Printing continues until every window has closed or standard input closes.
 Launching needs `gio`, and `dbus-run-session` for D-Bus activated entries. The X
 server needs XRes 1.2. A click may land on an unfocused window; keys need focus.
 
-Not ported yet: separate Chromium and web-app profiles, AppImage ownership, the
-ChatGPT and Hermes launchers, and raising or resizing windows through Hyprland.
+Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
+window before a click, and to move one that hangs off its monitor back onto it.
+
+Not ported yet: separate Chromium and web-app profiles, AppImage ownership, and
+the ChatGPT and Hermes launchers.
 
 ## Protocol
 

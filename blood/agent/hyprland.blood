@@ -1,0 +1,215 @@
+namespace hyprland
+
+// Under Hyprland an Xwayland client can neither resize nor raise itself, so
+// these requests go through the compositor.
+
+/// Frames and input wait for hyprctl, so do not wait long.
+const TIMEOUT_NS: u64 = 1000000000
+/// After hyprctl hangs, leave it alone for this long.
+const REST_NS: u64 = 30000000000
+
+/// Hyprland cuts longer titles.
+const MAX_TITLE: u64 = 512
+
+/// The way to the compositor, if there is one.
+pub struct Compositor {
+    priv present: bool
+    priv resume_at: u64
+    /// The last failure logged. Repeats are not logged again.
+    priv logged: str
+}
+
+pub fn absent() -> Compositor {
+    Compositor { present: false, resume_at: 0, logged: "" }
+}
+
+pub fn connect() -> Compositor needs { std.sys.Env } {
+    let signature = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    Compositor { present: !signature.is_empty(), resume_at: 0, logged: "" }
+}
+
+pub fn Compositor.present(c: Compositor) -> bool { c.present }
+
+/// Resize a window to a size in X11 pixels, floating it first when it is tiled.
+/// False when the compositor did not do it.
+pub fn Compositor.resize(mut c: Compositor, mut d: x11.Display, window: u32, width: u32, height: u32) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    c.dispatch(mut d, window, [
+        "if not target.floating then dispatch(hl.dsp.window.float({window = target, action = 'set'})) end"
+        "local width, height = $width / scale, $height / scale"
+        "dispatch(hl.dsp.window.resize({window = target, x = width, y = height, relative = false}))"
+        "keep_on_monitor(width, height)"
+    ])?
+}
+
+/// Focus a window and put it above the others.
+pub fn Compositor.raise(mut c: Compositor, mut d: x11.Display, window: u32) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    c.dispatch(mut d, window, [
+        "fit_floating_window()"
+        "dispatch(hl.dsp.focus({window = target}))"
+        "dispatch(hl.dsp.window.alter_zorder({window = target, mode = 'top'}))"
+    ])?
+}
+
+/// Move a floating window that hangs off its monitor back onto it.
+pub fn Compositor.fit(mut c: Compositor, mut d: x11.Display, window: u32) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    c.dispatch(mut d, window, ["fit_floating_window()"])?
+}
+
+priv fn Compositor.dispatch(mut c: Compositor, mut d: x11.Display, window: u32, action: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    if !c.present || std.sys.Clock.now() < c.resume_at || !x11.client_windows(mut d)?.contains(window) { return false }
+    let res = x11.start_res(mut d)?
+    let .Some(pid) = x11.owner_pid(mut d, res, window)? else { return false }
+    let .Some(geometry) = x11.get_geometry(mut d, window)? else { return false }
+    let at = x11.translate_to_root(mut d, window, 0, 0)?
+    let title = kept_title(x11.raw_title(mut d, window)?)
+    let text = script(pid, at.x, at.y, geometry.width, geometry.height, title, action)
+    let began = std.sys.Clock.now()
+    let ran = spawn.finish(["hyprctl", "eval", text], spawn.environment(), TIMEOUT_NS) catch {
+        std.sys.IoError { .. } => spawn.Finished { succeeded: false, output: std.bytes.Bytes.new() }
+    }
+    let ended = std.sys.Clock.now()
+    // It exits with a failure when Hyprland answers with an error.
+    let answer = std.text.trim(std.text.from_utf8_lossy(ran.output.view_of())).clone()
+    if ran.succeeded && answer == "ok" {
+        c.logged = ""
+        return true
+    }
+    if !ran.succeeded && ended - began >= TIMEOUT_NS {
+        c.resume_at = ended + REST_NS
+        c.log(window, "hyprctl did not answer")
+    } else if !answer.is_empty() {
+        c.log(window, answer)
+    } else {
+        c.log(window, "hyprctl failed")
+    }
+    false
+}
+
+priv fn Compositor.log(mut c: Compositor, window: u32, reason: str) needs { std.sys.Stdio } {
+    if c.logged == reason { return }
+    c.logged = reason.clone()
+    std.sys.Stdio.eprintln("x11-bridge-agent: Hyprland request for window $window failed: $reason")
+}
+
+/// The part of a title that Hyprland keeps: whole characters within 512 bytes,
+/// up to the first NUL.
+priv fn kept_title(title: std.bytes.Bytes) -> std.bytes.Bytes {
+    let end = title.len()
+    if end > MAX_TITLE {
+        end = MAX_TITLE
+        while end > 0 && title.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    }
+    let kept = std.bytes.Bytes.new()
+    for n in 0..end {
+        if title.byte(n) == 0 { break }
+        kept.push_byte(title.byte(n))
+    }
+    kept
+}
+
+/// A Lua string of numeric escapes, so that no title can end it early.
+priv fn quote(bytes: std.bytes.Bytes) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for n in 0..bytes.len() {
+        let code = bytes.byte(n)
+        out.push_byte('\\')
+        out.push_byte('0' + code / 100)
+        out.push_byte('0' + code / 10 % 10)
+        out.push_byte('0' + code % 10)
+    }
+    out.push_byte('\'')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Find the compositor's window and act on it in one evaluation. Hyprland uses
+/// logical units. With `force_zero_scaling`, X11 pixels are those times the
+/// monitor's scale. In X11 all monitors stand in one row from the left.
+priv fn script(pid: u32, x: i16, y: i16, width: u16, height: u16, title: std.bytes.Bytes, action: Vec<str>) -> str {
+    let wanted = quote(title)
+    let lines: Vec<str> = [
+        "(function()"
+        "local forced = hl.get_config('xwayland.force_zero_scaling')"
+        "local function scale_of(monitor)"
+        "  return monitor and (forced == true or forced == 1) and monitor.scale or 1"
+        "end"
+        "local function monitor_size(monitor)"
+        "  local width, height = monitor.width, monitor.height"
+        "  if monitor.transform % 2 == 1 then width, height = height, width end"
+        "  return math.floor(width / monitor.scale + 0.5), math.floor(height / monitor.scale + 0.5), width"
+        "end"
+        "local function left_edge(wanted)"
+        "  local edge = 0"
+        "  for _, monitor in ipairs(hl.get_monitors()) do"
+        "    if monitor.name == wanted.name then return edge end"
+        "    local width, _, pixels = monitor_size(monitor)"
+        "    edge = edge + (scale_of(monitor) == 1 and width or pixels)"
+        "  end"
+        "  return edge"
+        "end"
+        // Logical values arrive rounded down, so allow one unit of difference.
+        "local function same_place(win)"
+        "  local monitor, scale = win.monitor, scale_of(win.monitor)"
+        "  if not monitor or not win.at or not win.size then return false end"
+        "  local function near(a, b) return math.abs(a - b) <= scale + 1 end"
+        "  return near(left_edge(monitor) + (win.at.x - monitor.x) * scale, $x)"
+        "    and near((win.at.y - monitor.y) * scale, $y)"
+        "    and near(win.size.x * scale, $width) and near(win.size.y * scale, $height)"
+        "end"
+        "local found = {}"
+        "for _, win in ipairs(hl.get_windows()) do"
+        "  if win.pid == $pid and win.xwayland and win.mapped then found[#found + 1] = win end"
+        "end"
+        "local function narrow(test)"
+        "  if #found < 2 then return end"
+        "  local kept = {}"
+        "  for _, win in ipairs(found) do"
+        "    if test(win) then kept[#kept + 1] = win end"
+        "  end"
+        "  if #kept > 0 then found = kept end"
+        "end"
+        "narrow(same_place)"
+        "narrow(function(win) return win.title == $wanted end)"
+        "assert(#found == 1, #found .. ' matching Xwayland windows')"
+        "local target = found[1]"
+        "local scale = scale_of(target.monitor)"
+        "local function dispatch(call)"
+        "  local result = hl.dispatch(call)"
+        "  assert(type(result) ~= 'table' or result.ok ~= false, type(result) == 'table' and result.error)"
+        "end"
+        "local function keep_on_monitor(width, height)"
+        "  local monitor = target.monitor"
+        "  if not monitor or not target.at then return end"
+        "  local monitor_width, monitor_height = monitor_size(monitor)"
+        "  local x = math.max(monitor.x, math.min(target.at.x, monitor.x + monitor_width - width))"
+        "  local y = math.max(monitor.y, math.min(target.at.y, monitor.y + monitor_height - height))"
+        "  if x ~= target.at.x or y ~= target.at.y then"
+        "    dispatch(hl.dsp.window.move({window = target, x = math.floor(x), y = math.floor(y), relative = false}))"
+        "  end"
+        "end"
+        "local function fit_floating_window()"
+        "  if target.floating and target.fullscreen == 0 and target.size then"
+        "    keep_on_monitor(target.size.x, target.size.y)"
+        "  end"
+        "end"
+    ]
+    for line in action { lines.push(line.clone()) }
+    lines.push("end)()")
+    std.text.join(lines, "\n")
+}
+
+test "titles cannot leave their Lua string" {
+    assert quote(std.bytes.Bytes.from_vec([97u8, 39u8, 10u8])) == "'\\097\\039\\010'"
+    assert quote(std.bytes.Bytes.new()) == "''"
+}
+
+test "titles are cut where Hyprland cuts them" {
+    let title = std.bytes.Bytes.new()
+    title.push_byte('a')
+    for _ in 0..300 { title.push_str("é") }
+    assert kept_title(title).len() == 511
+    title.set(3, 0)
+    assert kept_title(title).len() == 3
+    // Invalid bytes stay.
+    assert kept_title(std.bytes.Bytes.from_vec([99u8, 233u8])).len() == 2
+}

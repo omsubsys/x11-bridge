@@ -868,6 +868,22 @@ pub fn window_title(mut d: Display, id: u32) -> Option<str> needs { std.os.Libc 
     } else {
         first_reply
     }
+    .Some(property_bytes(title_reply).into_str_lossy())
+}
+
+/// Read a window title as stored, from a property of any type.
+pub fn raw_title(mut d: Display, id: u32) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
+    let title_atom = intern_atom(mut d, "_NET_WM_NAME")?
+    for atom in [title_atom, ATOM_WM_NAME] {
+        let request = get_property_request(id, atom, 0, TITLE_WORDS, false)
+        let .Some(reply) = call(mut d, request)? else { break }
+        if std.bytes.load_u32_le(reply.view_of(), 8) != 0 { return property_bytes(reply) }
+    }
+    std.bytes.Bytes.new()
+}
+
+/// The value in a GetProperty reply.
+priv fn property_bytes(title_reply: std.bytes.Bytes) -> std.bytes.Bytes {
     let format = title_reply.byte(1)
     let title_view = title_reply.view_of()
     let value_len = std.bytes.load_u32_le(title_view, 16).to_u64()
@@ -882,7 +898,9 @@ pub fn window_title(mut d: Display, id: u32) -> Option<str> needs { std.os.Libc 
     }
     let available = if title_reply.len() > 32 { title_reply.len() - 32 } else { 0 }
     let title_length = if raw_length < available { raw_length } else { available }
-    .Some(std.text.from_utf8_lossy(title_reply.view_range(32, 32 + title_length)))
+    let value = std.bytes.Bytes.new()
+    value.push_bytes(title_reply.view_range(32, 32 + title_length))
+    value
 }
 
 /// Enumerate every _NET_CLIENT_LIST window, minimised ones included, in the

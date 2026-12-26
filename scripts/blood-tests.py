@@ -1140,6 +1140,244 @@ def check_desktop(env, spawn, work):
     print("the graphical session environment is imported")
 
 
+# A stand-in for hyprctl. It runs the agent's script against a `hl` table built
+# from a state file and applies the result through X11. Like Hyprland, it takes
+# logical units and reports a refused dispatch in its result.
+HYPRCTL = r"""#!/usr/bin/lua5.4
+local dir = os.getenv("HYPR_TEST_DIR")
+local mode = io.open(dir .. "/mode"):read("a")
+local log = io.open(dir .. "/log", "a")
+log:setvbuf("no")
+log:write("call\n")
+if mode == "fail" then os.exit(1) end
+if mode == "hang" then os.execute("exec sleep 30") end
+if mode == "slow" then os.execute("sleep 0.4") end
+assert(arg[1] == "eval" and #arg == 2)
+local state = dofile(dir .. "/state.lua")
+local function run(...) assert(os.execute(string.format(...))) end
+local function action(name, apply)
+  return function(args)
+    return function()
+      if mode == "refuse" then return {ok = false, error = "Window is fullscreen"} end
+      log:write(name, " ", args.window.xid, args.x and string.format(" %.2f %.2f", args.x, args.y) or "", "\n")
+      if apply then apply(args.window.xid, args) end
+      return {ok = true}
+    end
+  end
+end
+local function resize(xid, args)
+  local scale = state.scale
+  run("xdotool windowsize %d %d %d", xid, math.floor(args.x * scale + 0.5), math.floor(args.y * scale + 0.5))
+end
+hl = {
+  get_config = function(key) assert(key == "xwayland.force_zero_scaling") return state.forced end,
+  get_monitors = function() return state.monitors end,
+  get_windows = function() return state.windows end,
+  dispatch = function(call) return call() end,
+  dsp = {
+    focus = action("focus", function(xid) run("xdotool windowfocus --sync %d", xid) end),
+    window = {
+      float = action("float"),
+      resize = action("resize", resize),
+      move = action("move"),
+      alter_zorder = action("raise", function(xid) run("xdotool windowraise %d", xid) end),
+    },
+  },
+}
+local ok, reason = pcall(assert(load(arg[2])))
+log:close()
+print(ok and "ok" or "error: " .. tostring(reason))
+os.exit(ok and 0 or 7)
+"""
+
+
+def check_hyprland(env, work):
+    state = Path(work, "hypr")
+    state.mkdir()
+    Path(state, "hyprctl").write_text(HYPRCTL)
+    Path(state, "hyprctl").chmod(0o755)
+    env = dict(env, PATH=f"{state}:{env['PATH']}", HYPR_TEST_DIR=str(state),
+               HYPRLAND_INSTANCE_SIGNATURE="test")
+    token = "ab" * 16
+    log = Path(state, "log")
+
+    def mode(name):
+        Path(state, "mode").write_text(name)
+        log.write_text("")
+
+    def actions():
+        return [line for line in log.read_text().splitlines() if line != "call"]
+
+    def place(xid):
+        text = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True,
+                                       errors="replace", timeout=5)
+        return [int(re.search(rf"{name}:\s+(-?\d+)", text).group(1))
+                for name in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")]
+
+    # The windows are on the second of two monitors. In X11 it starts where the
+    # first ends, at 100; its logical position is elsewhere.
+    left, top = 700, 40
+
+    def logical(rect, scale, forced):
+        unit = scale if forced else 1
+        x, y, width, height = rect
+        return [int(left + (x - 100) / unit), int(top + y / unit), int(width / unit), int(height / unit)]
+
+    def describe(windows, scale=1, forced=True, size=(4000, 4000), transform=0, floating="true"):
+        monitors = ("{name = 'one', x = 0, y = 0, width = 100, height = 90, scale = 1, transform = 0}, "
+                    f"{{name = 'two', x = {left}, y = {top}, width = {size[0]}, height = {size[1]},"
+                    f" scale = {scale}, transform = {transform}}}")
+        rows = []
+        for xid, pid, title, rect in windows:
+            x, y, width, height = logical(rect, scale, forced)
+            title = "".join(f"\\{byte:03}" for byte in (title if isinstance(title, bytes) else title.encode()))
+            rows.append(f"{{xid = {xid}, pid = {pid}, title = '{title}', xwayland = true, mapped = true,"
+                        f" floating = {floating}, fullscreen = 0, at = {{x = {x}, y = {y}}},"
+                        f" size = {{x = {width}, y = {height}}}, monitor = monitors[2]}}")
+        Path(state, "state.lua").write_text(
+            f"local monitors = {{{monitors}}}\nreturn {{monitors = monitors, forced = {str(forced).lower()},"
+            f" scale = {scale if forced else 1}, windows = {{{', '.join(rows)}}}}}")
+
+    def attach():
+        stream = Stream(env, target.xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach", token, str(target.xid)])
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream
+
+    def resize(stream, width, height):
+        stream.send(RESIZE, payload=struct.pack("<II", width, height))
+        stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (width, height))
+
+    def logged(stream, text):
+        os.set_blocking(stream.process.stderr.fileno(), False)
+        data = b""
+
+        def seen():
+            nonlocal data
+            data += stream.process.stderr.read() or b""
+            return text in data
+        settle(seen, f"{text} was not logged")
+        return data
+
+    name = "blood-hypr"
+    target = Events(dict(env, X11_BRIDGE_LAUNCH_ID=token), work, name, "200x150+300+200")
+    pid = target.process.pid
+    here = place(target.xid)
+    aside = [here[0] + 500, here[1], here[2], here[3]]
+
+    # A window that hangs off a scaled, rotated monitor is moved back onto it.
+    # The monitor is 150 by 120 units, the window 100 by 75.
+    mode("ok")
+    spot = logical(here, 2, True)
+    describe([(1, pid, name, aside), (target.xid, pid, name, here), (2, pid + 1, name, here)],
+             scale=2, size=(240, 300), transform=1)
+    stream = attach()
+    moved = [max(left, min(spot[0], left + 150 - spot[2])), max(top, min(spot[1], top + 120 - spot[3]))]
+    assert moved != spot[:2]
+    assert actions() == [f"move {target.xid} {moved[0]:.2f} {moved[1]:.2f}"], (actions(), moved)
+
+    # Sizes arrive in X11 pixels at any scale. A tiled window is floated first.
+    mode("ok")
+    describe([(1, pid, name, aside), (target.xid, pid, name, here)], scale=1.5, floating="false")
+    resize(stream, 241, 181)
+    assert actions() == [f"float {target.xid}", f"resize {target.xid} {241 / 1.5:.2f} {181 / 1.5:.2f}"], actions()
+    mode("ok")
+    now = place(target.xid)
+    describe([(1, pid, name, [now[0], now[1], now[2] + 9, now[3]]), (target.xid, pid, name, now)],
+             scale=2, forced=False)
+    resize(stream, 250, 190)
+    assert actions() == [f"resize {target.xid} 250.00 190.00"], actions()
+
+    # Windows in the same place are told apart by title.
+    odd = "it's \"]] \\ é"
+    subprocess.run(["xprop", "-id", str(target.xid), "-f", "_NET_WM_NAME", "8u", "-set", "_NET_WM_NAME", odd],
+                   env=dict(env, LC_ALL="C.UTF-8"), check=True, timeout=5)
+    mode("ok")
+    now = place(target.xid)
+    describe([(1, pid, name, now), (target.xid, pid, odd, now)])
+    resize(stream, 240, 180)
+    assert actions() == [f"resize {target.xid} 240.00 180.00"], actions()
+
+    # Otherwise the window is asked directly, and the reason is logged.
+    mode("ok")
+    now = place(target.xid)
+    describe([(1, pid, odd, now), (target.xid, pid, odd, now)])
+    resize(stream, 230, 170)
+    assert actions() == [], actions()
+    logged(stream, b"2 matching Xwayland windows")
+    mode("refuse")
+    describe([(target.xid, pid, odd, now)])
+    resize(stream, 220, 160)
+    logged(stream, b"Window is fullscreen")
+    mode("fail")
+    resize(stream, 210, 150)
+    resize(stream, 211, 150)
+    assert logged(stream, b"hyprctl failed").count(b"hyprctl failed") == 1, "a repeated failure was logged again"
+
+    # Hyprland cuts titles at 512 bytes and at a NUL, and keeps invalid bytes.
+    # The other window has the title a careless comparison would look for.
+    for width, raw, kept in ((221, ("a" + "é" * 300).encode(), ("a" + "é" * 255).encode()),
+                             (222, b"caf\xe9", b"caf\xe9"), (223, b"front\0back", b"front")):
+        subprocess.run([sys.executable, "-c",
+            "import ctypes as c,sys; x=c.CDLL('libX11.so.6'); x.XOpenDisplay.restype=c.c_void_p; "
+            "d=c.c_void_p(x.XOpenDisplay(None)); t=bytes.fromhex(sys.argv[2]); "
+            "x.XChangeProperty(d,c.c_ulong(int(sys.argv[1])),c.c_ulong(x.XInternAtom(d,b'_NET_WM_NAME',0)),"
+            "c.c_ulong(x.XInternAtom(d,b'UTF8_STRING',0)),8,0,t,len(t)); x.XSync(d,0)",
+            str(target.xid), raw.hex()], env=env, check=True, timeout=5)
+        mode("ok")
+        now = place(target.xid)
+        describe([(1, pid, raw.decode("utf-8", "replace"), now), (target.xid, pid, kept, now)])
+        resize(stream, width, 150)
+        assert actions() == [f"resize {target.xid} {width}.00 150.00"], (raw, actions())
+    odd = kept
+
+    # Only the newest of several waiting resizes is carried out.
+    mode("slow")
+    for width in range(231, 240):
+        stream.send(RESIZE, payload=struct.pack("<II", width, 170))
+    stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (239, 170))
+    assert log.read_text().count("call") <= 3, log.read_text()
+
+    # A covered window is raised before a click, once.
+    mode("ok")
+    here = place(target.xid)
+    cover = Events(env, work, "blood-hypr-cover", f"300x300+{here[0] - 40}+{here[1] - 40}")
+    subprocess.run(["xdotool", "windowraise", str(cover.xid)], env=env, check=True, timeout=5)
+    describe([(target.xid, pid, odd, here)])
+    stream.send(INPUT, payload=motion(50, 60))
+    stream.send(INPUT, payload=button(4, 1))
+    stream.send(INPUT, payload=button(4, 0))
+    stream.send(INPUT, payload=motion(50, 60))
+    stream.send(INPUT, payload=button(1, 1))
+    settle(lambda: target.records("ButtonPress"), "click did not reach the raised window")
+    stream.send(INPUT, payload=button(1, 0))
+    settle(lambda: target.records("ButtonRelease"), "click was not released")
+    stream.send(INPUT, payload=button(1, 1))
+    settle(lambda: len(target.records("ButtonPress")) == 2, "second click did not arrive")
+    assert actions() == [f"focus {target.xid}", f"raise {target.xid}"], actions()
+    assert not cover.records("ButtonPress"), "the covering window was clicked"
+
+    # A stuck hyprctl delays a held button once, then is left alone.
+    mode("hang")
+    began = time.monotonic()
+    for width in range(241, 246):
+        stream.send(RESIZE, payload=struct.pack("<II", width, 170))
+        stream.send(INPUT, payload=motion(50, 60))
+    stream.send(INPUT, payload=button(1, 0))
+    while button_down(env, 1):
+        assert time.monotonic() - began < 2.5, "a stuck hyprctl held up input"
+        time.sleep(0.05)
+    assert time.monotonic() - began > 0.8, "hyprctl did not hang"
+    stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (245, 170))
+    assert log.read_text() == "call\n", "a stuck hyprctl was called again"
+    logged(stream, b"did not answer")
+    assert stream.close() == 0
+    cover.stop()
+    target.stop()
+    print("Hyprland resizes, raises and fits windows, with a fallback")
+
+
 def spawn_logged(env, command, path):
     with open(path, "wb") as output:
         return subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -1212,6 +1450,7 @@ def main():
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
+        check_hyprland(env, work)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)

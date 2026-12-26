@@ -134,28 +134,40 @@ priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fail
     }
 }
 
-priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     match command {
         .Nothing => ()
         .FetchClipboard => board.request(mut d, 0)?
         .Copy(text) => board.set(mut d, text.clone())?
         .Release => injector.release(mut d)?
-        .Resize { width, height } => x11.resize_window(mut d, window, width, height)?
+        .Resize { width, height } => if !injector.compositor.resize(mut d, window, width, height)? {
+            x11.resize_window(mut d, window, width, height)?
+        }
         // Only negotiated when the injector was started with input allowed.
         .Inject(input) => injector.apply(mut d, input)?
     }
 }
 
-/// Consume every complete packet in `inbox`.
-priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+/// Consume every complete packet in `inbox`. Of several resizes in a row only
+/// the last one matters.
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    let resize = Command.Nothing
     loop {
         match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
             .Ready { packet, consumed } => {
                 inbox.consume(consumed)
-                perform(s.receive(packet)?, mut d, mut injector, mut board, window)?
+                let command = s.receive(packet)?
+                if !(command is .Resize { .. }) {
+                    perform(std.mem.replace(mut resize, .Nothing), mut d, mut injector, mut board, window)?
+                    perform(command, mut d, mut injector, mut board, window)?
+                } else {
+                    resize = command
+                }
             }
-            .Empty => return
-            .Incomplete => return
+            .Empty | .Incomplete => {
+                perform(resize, mut d, mut injector, mut board, window)?
+                return
+            }
         }
     }
 }
@@ -296,7 +308,7 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
 }
 
 /// Stream one window over stdin and stdout until EOF or its destruction.
-pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) needs { std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
+pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) needs { std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
     if window == d.root {
         fail Stopped { reason: "select a client window, not the root" }
     }
@@ -310,6 +322,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
     } else {
         inject.disabled(window)
     }
+    if mode is .Desktop { let _ = injector.compositor.fit(mut d, window)? }
     let input_flags = set_nonblocking(STDIN)?
     defer restore(STDIN, input_flags)
     let output_flags = set_nonblocking(STDOUT)?
