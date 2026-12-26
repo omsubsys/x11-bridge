@@ -1956,8 +1956,12 @@ def check_launching(env, work):
         "[Desktop Entry]\nType=Application\nName=Stuck\nExec=true\n")
 
     # Closing a D-Bus application leaves no zombie while the agent runs on.
-    bus = Watch(env, "launch", token, "bus.desktop")
+    # The agent's parent also hands it a descriptor that survives exec.
+    secret = os.open(home / "parents-file", os.O_CREAT | os.O_RDONLY, 0o600)
+    bus = Watch(env, "launch", token, "bus.desktop", pass_fds=(secret,))
+    os.close(secret)
     xid = bus.window()
+    assert "parents-file" not in report.read_text(), report.read_text()
     assert xid and children_of(bus.process.pid), "nothing was launched"
     subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5,
                    stdout=subprocess.DEVNULL)

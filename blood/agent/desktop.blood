@@ -10,6 +10,7 @@ const SESSION_NS: u64 = 10_000_000_000
 // Longer than the 25 seconds D-Bus allows an activated application to start.
 const LAUNCH_NS: u64 = 30_000_000_000
 const EINTR: i32 = 4
+const F_SETFD: i32 = 2
 // waitid: one process, only if it has already exited.
 const P_PID: i32 = 1
 const WNOHANG: i32 = 1
@@ -342,6 +343,22 @@ priv fn valid_token(token: str) -> bool {
     true
 }
 
+/// A launched application inherits every descriptor not marked otherwise, so
+/// mark all but the standard three, including those this process was given.
+priv fn keep_descriptors() needs { std.sys.Fs, std.os.Libc } fails { stream.Stopped } {
+    let open = std.sys.Fs.list("/proc/self/fd") catch {
+        std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot list open descriptors" }
+    }
+    for file in open {
+        let fd = std.num.parse_u64(file.name) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if fd <= 2 { continue }
+        // The listing's own descriptor is closed by now.
+        let _ = std.os.Libc.fcntl(fd.to_i32(), F_SETFD, std.os.FD_CLOEXEC) catch {
+            std.os.Errno { .. } => continue
+        }
+    }
+}
+
 /// Run one `--desktop` operation.
 pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, std.sys.IoError, stream.Stopped } {
     // Launched programs inherit the signal mask, so clear it.
@@ -350,6 +367,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } 
     if std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut unblocked, mut previous) != 0 {
         fail stream.Stopped { reason: "cannot reset the signal mask" }
     }
+    keep_descriptors()?
     enter_session()?
     if args.len() == 1 && args[0] == "list" {
         list()?
