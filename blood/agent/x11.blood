@@ -17,6 +17,7 @@ const AUTH_NAME: str = "MIT-MAGIC-COOKIE-1"
 const FAMILY_LOCAL: u16 = 256
 const FAMILY_WILD: u16 = 65535
 const POLLIN: i16 = 1
+const POLLOUT: i16 = 4
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const O_NONBLOCK: i32 = 2048
@@ -340,9 +341,31 @@ priv fn padded4(length: u64) -> u64 {
     }
 }
 
-priv fn write_all_raw(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Unavailable } {
-    std.os.write_raw_all(fd, bytes) catch {
-        std.os.Errno { .. } => fail Unavailable {}
+/// Write everything, waiting no longer than `patience_ms` each time the server
+/// takes nothing. The socket does not block.
+priv fn write_all_raw(fd: i32, bytes: [u8], patience_ms: i32) needs { std.os.Libc } fails { Unavailable } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let written = std.os.Libc.write(fd, bytes[at..bytes.len()]) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                if code != EAGAIN { fail Unavailable {} }
+                wait_to_write(fd, patience_ms)?
+                continue
+            }
+        }
+        at += written.to_u64()
+    }
+}
+
+priv fn wait_to_write(fd: i32, patience_ms: i32) needs { std.os.Libc } fails { Unavailable } {
+    loop {
+        let fds = std.os.poll_batch(fd, POLLOUT)
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), patience_ms) catch {
+            std.os.Errno { code } => if code == EINTR { continue } else { fail Unavailable {} }
+        }
+        if ready <= 0 { fail Unavailable {} }
+        return
     }
 }
 
@@ -407,7 +430,7 @@ priv fn send_handshake(fd: i32, cookie: Option<Vec<u8>>) needs { std.os.Libc } f
         request.push_u16_le(0)
         request.push_u16_le(0)
     }
-    write_all_raw(fd, request.view_of())?
+    write_all_raw(fd, request.view_of(), REPLY_MS)?
 }
 
 priv fn read_setup(fd: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
@@ -567,12 +590,15 @@ priv fn send_request(mut d: Display, packet: std.bytes.Bytes) -> u16 needs { std
     if packet.len() < 4 || packet.len() % 4 != 0 {
         fail Unavailable {}
     }
+    // One silence is enough: whatever is still to be asked would only wait too,
+    // and a server drops what follows a reply it cannot deliver.
+    if d.stuck { fail Unavailable {} }
     let words = packet.len() / 4
     if words > 65535 || packet.len() > d.max_request_bytes {
         fail Unavailable {}
     }
     let sequence = bump_sequence(mut d)
-    write_all_raw(d.fd, packet.view_of())?
+    write_all_raw(d.fd, packet.view_of(), REPLY_MS)?
     sequence
 }
 
@@ -614,8 +640,6 @@ priv fn next_packet(mut d: Display, timeout_ms: i32) -> Option<std.bytes.Bytes> 
 /// Send a request and wait for its reply. Errors return None and set
 /// last_error; unrelated events queue for take_events.
 priv fn call(mut d: Display, packet: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
-    // One silence is enough: whatever is still to be asked would only wait too.
-    if d.stuck { fail Unavailable {} }
     let sequence = send_request(mut d, packet)?
     loop {
         let .Some(reply_packet) = next_packet(mut d, REPLY_MS)? else {

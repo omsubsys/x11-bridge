@@ -1253,6 +1253,42 @@ def check_input_burst(env, spawn, work):
     print("a burst of input leaves frames flowing and arrives whole and in order")
 
 
+def check_frozen_server(env, work, xserver):
+    """A server that has stopped answering cannot keep the agent from ending."""
+    target = Events(env, work, "blood-frozen", "200x150+50+50")
+    for ending in ("end of input", "SIGTERM"):
+        subprocess.run(["xdotool", "windowfocus", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+        stream = Stream(env, target.xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        stream.send(INPUT, payload=motion(30, 40))
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        stream.send(INPUT, payload=button(1, 1))
+        settle(lambda: button_down(env, 1), "the button was not pressed")
+        xserver.send_signal(signal.SIGSTOP)
+        try:
+            for _ in range(200):
+                stream.send(INPUT, payload=motion(31, 41))
+                stream.send(INPUT, payload=key(0x61, 1))
+                stream.send(INPUT, payload=key(0x61, 0))
+            if ending == "SIGTERM":
+                stream.process.terminate()
+            else:
+                stream.process.stdin.close()
+            stream.process.wait(timeout=8)
+        finally:
+            xserver.send_signal(signal.SIGCONT)
+        # The server drops what an agent that has left wrote to it, so the
+        # releases are lost, as when the agent is killed.
+        subprocess.run(["xdotool", "mouseup", "1", "keyup", "Shift_L", "keyup", "a"], env=env, check=True, timeout=5)
+        if not stream.process.stdin.closed:
+            stream.process.stdin.close()
+        stream.process.stdout.close()
+        stream.process.stderr.close()
+    target.stop()
+    print("a frozen server does not keep the agent running")
+
+
 def check_clipboard(env, spawn):
     """Copy text in both directions, larger than one X request."""
     spawn(["xlogo", "-title", "blood-clip", "-geometry", "100x80+10+10"])
@@ -2614,6 +2650,7 @@ def main():
         check_grabs(env, work)
         check_modifiers(env, work)
         check_input_burst(env, spawn, work)
+        check_frozen_server(env, work, xserver)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
