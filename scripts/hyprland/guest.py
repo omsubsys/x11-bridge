@@ -1489,6 +1489,9 @@ def first_key_of_the_session(desk):
     one that types nothing, so the first key a consumer sends arrives. This has
     to run before anything else types."""
     app = desk.open("xterm-test.desktop")
+    # The spare key goes out as the agent starts, here while a Wayland window
+    # has the keyboard.
+    desk.native()
     stream = app.attach()
     focus(app.client)
     stream.type("ab")

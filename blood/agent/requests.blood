@@ -43,12 +43,69 @@ pub fn start_xtest(mut d: Display) -> u8 needs { std.os.Libc } fails { Unavailab
     xtest.major
 }
 
-/// XTEST FakeInput. `kind` is a core event code; motion uses absolute root coordinates.
-pub fn fake_input(mut d: Display, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) needs { std.os.Libc } fails { Unavailable } {
-    let packet = fake_input_request(d.root, xtest, kind, detail, x, y)
-    if checked(mut d, packet)? != 0 {
-        fail Unavailable {}
+/// Requests sent in one write and answered in one round trip.
+pub struct Batch {
+    priv bytes: std.bytes.Bytes
+    priv count: u16
+}
+
+pub fn batch() -> Batch {
+    Batch { bytes: std.bytes.Bytes.new(), count: 0 }
+}
+
+pub fn Batch.add(mut b: Batch, request: std.bytes.Bytes) {
+    b.bytes.push_bytes(request.view_of())
+    b.count += 1
+}
+
+pub fn Batch.append(mut b: Batch, other: Batch) {
+    b.bytes.push_bytes(other.bytes.view_of())
+    b.count += other.count
+}
+
+/// XTEST FakeInput. `kind` is a core event code; motion uses absolute root
+/// coordinates.
+pub fn Batch.input(mut b: Batch, root: u32, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) {
+    b.add(fake_input_request(root, xtest, kind, detail, x, y))
+}
+
+/// Lock or unlock `modifiers`, which must be ones not otherwise in effect.
+pub fn Batch.lock(mut b: Batch, xkb: u8, modifiers: u8, values: u8) {
+    b.add(lock_modifiers_request(xkb, modifiers, values))
+}
+
+/// Ask for the modifier state; `modifiers_in` reads the reply.
+pub fn Batch.state(mut b: Batch, xkb: u8) {
+    b.add(state_request(xkb))
+}
+
+/// Send everything, and return the replies in order. Any error fails.
+pub fn Batch.send(mut b: Batch, mut d: Display) -> Vec<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
+    let replies = Vec.new<std.bytes.Bytes>()
+    if b.count == 0 { return replies }
+    let fence = get_input_focus_request()
+    b.bytes.push_bytes(fence.view_of())
+    // The last number is the fence's.
+    for _ in 0..b.count { let _ = bump_sequence(mut d) }
+    let last = bump_sequence(mut d)
+    write_all_raw(mut d, b.bytes.view_of())?
+    let failed = false
+    loop {
+        let .Some(reply) = next_packet(mut d, true)? else { fail Unavailable {} }
+        let kind = reply.byte(0)
+        let sequence = std.bytes.load_u16_le(reply.view_of(), 2)
+        if kind == 0u8 {
+            if sequence == last { fail Unavailable {} }
+            failed = true
+        } else if kind == 1u8 {
+            if sequence == last { break }
+            replies.push(reply)
+        } else {
+            d.events.push(reply)
+        }
     }
+    if failed { fail Unavailable {} }
+    replies
 }
 
 /// Whether the server is XWayland, 23.1 or later, which names itself with an
@@ -83,16 +140,24 @@ priv fn enable_xkb(mut d: Display) -> u8 needs { std.os.Libc } fails { Unavailab
     xkb.major
 }
 
-/// The modifiers in effect, however they came to be.
-pub fn effective_modifiers(mut d: Display, xkb: u8) -> u8 needs { std.os.Libc } fails { Unavailable } {
+priv fn state_request(xkb: u8) -> std.bytes.Bytes {
     let packet = std.bytes.Bytes.with_capacity(8)
     packet.push_byte(xkb)
     packet.push_byte(4)
     packet.push_u16_le(2)
     packet.push_u16_le(USE_CORE_KEYBOARD)
     packet.push_u16_le(0)
-    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    packet
+}
+
+/// The modifiers in effect, however they came to be.
+pub fn modifiers_in(reply: std.bytes.Bytes) -> u8 {
     reply.byte(8)
+}
+
+pub fn effective_modifiers(mut d: Display, xkb: u8) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, state_request(xkb))? else { fail Unavailable {} }
+    modifiers_in(reply)
 }
 
 /// The keycodes that stand for each of the eight modifiers.
@@ -101,8 +166,7 @@ pub struct ModifierMap {
     pub keycodes: std.bytes.Bytes
 }
 
-pub fn modifier_mapping(mut d: Display) -> ModifierMap needs { std.os.Libc } fails { Unavailable } {
-    let .Some(reply) = call(mut d, request(119, 0, []))? else { fail Unavailable {} }
+priv fn parse_modifiers(reply: std.bytes.Bytes) -> ModifierMap fails { Unavailable } {
     let per = reply.byte(1).to_u64()
     if reply.len() < 32 + 8 * per { fail Unavailable {} }
     let keycodes = std.bytes.Bytes.new()
@@ -136,20 +200,6 @@ priv fn lock_modifiers_request(xkb: u8, affect: u8, values: u8) -> std.bytes.Byt
     packet.set(6, affect)
     packet.set(7, values)
     packet
-}
-
-/// FakeInput with `modifiers` locked around it. Lock, event and unlock go to
-/// the server in one write, so an agent killed at any moment leaves no lock
-/// behind. Only the bits given are touched: they must be ones not in effect.
-pub fn fake_input_locked(mut d: Display, xkb: u8, modifiers: u8, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) needs { std.os.Libc } fails { Unavailable } {
-    let together = lock_modifiers_request(xkb, modifiers, modifiers)
-    let event = fake_input_request(d.root, xtest, kind, detail, x, y)
-    together.push_bytes(event.view_of())
-    let unlock = lock_modifiers_request(xkb, modifiers, 0)
-    together.push_bytes(unlock.view_of())
-    if checked_together(mut d, mut together, 3)? != 0 {
-        fail Unavailable {}
-    }
 }
 
 priv fn fake_input_request(root: u32, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) -> std.bytes.Bytes {
@@ -231,38 +281,45 @@ pub fn translate(mut d: Display, window: u32, into: u32, x: i16, y: i16) -> Loca
     }
 }
 
-/// The keycode is down anywhere on the server, whoever pressed it.
-pub fn key_is_down(mut d: Display, keycode: u8) -> bool needs { std.os.Libc } fails { Unavailable } {
-    let .Some(reply) = call(mut d, request(44, 0, []))? else { fail Unavailable {} }
-    if reply.len() < 40 {
-        fail Unavailable {}
-    }
-    (reply.byte(8 + (keycode / 8).to_u64()) & (1u8 << (keycode % 8))) != 0
+/// What a key press needs to know about the keyboard.
+pub struct Keyboard {
+    pub map: Keymap
+    pub modifiers: ModifierMap
+    priv down: std.bytes.Bytes
 }
 
-pub fn keyboard_mapping(mut d: Display) -> Keymap needs { std.os.Libc } fails { Unavailable } {
+/// The keycode is down anywhere on the server, whoever pressed it.
+pub fn Keyboard.is_down(k: Keyboard, keycode: u8) -> bool {
+    (k.down.byte(8 + (keycode / 8).to_u64()) & (1u8 << (keycode % 8))) != 0
+}
+
+pub fn keyboard(mut d: Display) -> Keyboard needs { std.os.Libc } fails { Unavailable } {
     if d.max_keycode < d.min_keycode || d.max_keycode - d.min_keycode == 255 {
         fail Unavailable {}
     }
     let count = d.max_keycode - d.min_keycode + 1
-    let packet = std.bytes.Bytes.with_capacity(8)
-    packet.push_byte(101)
-    packet.push_byte(0)
-    packet.push_u16_le(2)
-    packet.push_byte(d.min_keycode)
-    packet.push_byte(count)
-    packet.push_u16_le(0)
-    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
-    if reply.len() < 32 {
-        fail Unavailable {}
-    }
-    let per = reply.byte(1).to_u64()
-    let total = (reply.len() - 32) / 4
+    let mapping = std.bytes.Bytes.with_capacity(8)
+    mapping.push_byte(101)
+    mapping.push_byte(0)
+    mapping.push_u16_le(2)
+    mapping.push_byte(d.min_keycode)
+    mapping.push_byte(count)
+    mapping.push_u16_le(0)
+    let queries = batch()
+    queries.add(mapping)
+    queries.add(request(119, 0, []))
+    queries.add(request(44, 0, []))
+    let replies = queries.send(mut d)?
+    if replies.len() != 3 || replies[0].len() < 32 || replies[2].len() < 40 { fail Unavailable {} }
+    let per = replies[0].byte(1).to_u64()
+    let total = (replies[0].len() - 32) / 4
     let symbols = Vec.with_capacity<u32>(total)
     for i in 0..total {
-        symbols.push(std.bytes.load_u32_le(reply.view_of(), 32 + i * 4))
+        symbols.push(std.bytes.load_u32_le(replies[0].view_of(), 32 + i * 4))
     }
-    Keymap { per: per, symbols: symbols }
+    let down = std.bytes.Bytes.new()
+    down.push_bytes(replies[2].view_of())
+    Keyboard { map: Keymap { per: per, symbols: symbols }, modifiers: parse_modifiers(replies[1])?, down: down }
 }
 
 /// ConfigureWindow with a new width and height.
