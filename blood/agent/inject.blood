@@ -11,6 +11,8 @@ const MAX_DEPTH: u64 = 64
 /// How long a press waits for the focus the compositor was asked for.
 const FOCUS_WAIT_NS: u64 = 200000000
 const FOCUS_CHECK_MS: i32 = 5
+/// How long presses stop waiting after the focus never came.
+const FOCUS_REST_NS: u64 = 30000000000
 
 @derive(Copy)
 priv struct Held {
@@ -47,16 +49,18 @@ pub struct Injector {
     /// Where the consumer's pointer is. Only desktop transports keep it.
     priv at: Option<Point>
     pub compositor: hyprland.Compositor
+    /// Until then a press does not wait for focus.
+    priv no_wait_until: u64
 }
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent() }
+    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
     let xtest = x11.start_xtest(mut d)?
-    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect() }
+    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -137,16 +141,18 @@ priv fn Injector.present(mut i: Injector, mut d: x11.Display) needs { std.sys.En
     let .Some(geometry) = x11.get_geometry(mut d, i.window)? else { return }
     if attrs.map_state != MAP_STATE_VIEWABLE || to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() { return }
     if i.uncovered_point(mut d, geometry, to)?.is_some() && i.has_focus(mut d)? { return }
-    if i.compositor.raise(mut d, i.window)? { i.await_focus(mut d)? }
+    if i.compositor.raise(mut d, i.window)? && std.sys.Clock.now() >= i.no_wait_until { i.await_focus(mut d)? }
 }
 
 /// The compositor's focus change can reach the X server after its reply, and a
 /// key that follows the click needs it.
-priv fn Injector.await_focus(i: Injector, mut d: x11.Display) needs { std.sys.Clock, std.os.Libc } fails { x11.Unavailable } {
+priv fn Injector.await_focus(mut i: Injector, mut d: x11.Display) needs { std.sys.Clock, std.os.Libc } fails { x11.Unavailable } {
     let deadline = std.sys.Clock.now() + FOCUS_WAIT_NS
     while !i.has_focus(mut d)? && std.sys.Clock.now() < deadline {
         pause(FOCUS_CHECK_MS)
     }
+    // A window that never takes focus must not slow every click.
+    if !i.has_focus(mut d)? { i.no_wait_until = std.sys.Clock.now() + FOCUS_REST_NS }
 }
 
 priv fn pause(ms: i32) needs { std.os.Libc } {

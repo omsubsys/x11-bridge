@@ -1444,6 +1444,8 @@ log:write("call\n")
 if mode == "fail" then os.exit(1) end
 if mode == "hang" then os.execute("exec sleep 30") end
 if mode == "slow" then os.execute("sleep 0.4") end
+-- "ignore": answers ok, but the focus never arrives.
+if mode == "ignore" then os.execute("sleep 0.1") end
 assert(arg[1] == "eval" and #arg == 2)
 local state = dofile(dir .. "/state.lua")
 local function run(...) assert(os.execute(string.format(...))) end
@@ -1469,7 +1471,8 @@ hl = {
   dsp = {
     focus = action("focus", function(xid)
       -- "late": the focus change lands after the reply.
-      if mode == "late" then run("(sleep 0.1; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
+      if mode == "ignore" then return
+      elseif mode == "late" then run("(sleep 0.1; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
       else run("xdotool windowfocus --sync %d", xid) end
     end),
     window = {
@@ -1871,6 +1874,30 @@ def check_click_focus(env, work, wm):
         stream.send(INPUT, payload=button(1, 0))
         assert stream.close() == 0
         print("a focus loss still queued does not release the next press")
+
+        stream = desktop()
+        unfocus()
+        mode("ignore")
+        stream.send(INPUT, payload=motion(50, 60))
+        clicks = b"".join(packet(INPUT, stream.generation, 1, button(1, pressed))
+                          for _ in range(10) for pressed in (1, 0))
+        began = time.monotonic()
+        stream.process.stdin.write(clicks)
+        stream.process.stdin.flush()
+        processed(stream)
+        took = time.monotonic() - began
+        # Ten calls of 0.1 s and one wait of 0.2 s, not ten waits.
+        assert calls() == 10 and took < 2.4, f"{calls()} calls in {took:.1f} s"
+        stream.process.stdin.write(clicks * 5)
+        stream.process.stdin.flush()
+        time.sleep(0.3)
+        began = time.monotonic()
+        stream.process.send_signal(signal.SIGTERM)
+        assert stream.process.wait(timeout=30) == 0, stream.process.returncode
+        assert time.monotonic() - began < 2, f"SIGTERM took {time.monotonic() - began:.1f} s"
+        assert not button_down(env, 1), "a button stayed down"
+        stream.close()
+        print("focus that never comes is waited for once, and a signal ends the stream")
 
         wm.send_signal(signal.SIGCONT)
         set_focus(env, target.xid)

@@ -172,9 +172,11 @@ priv fn Session.inject(mut s: Session, input: protocol.Input, mut d: x11.Display
 
 /// Consume every complete packet in `inbox`. Of several resizes in a row only
 /// the last one matters.
-priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32, signals: i32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     let resize = Command.Nothing
     loop {
+        // A backlog of slow input must not delay the end of the stream.
+        if signalled(signals) { return }
         match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
             .Ready { packet, consumed } => {
                 inbox.consume(consumed)
@@ -222,6 +224,15 @@ priv fn Session.flush(mut s: Session) needs { std.os.Libc } fails { std.os.Errno
     }
     s.out.clear()
     s.sent = 0
+}
+
+/// A termination signal is waiting. It is left for the main loop to take.
+priv fn signalled(signals: i32) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(signals, POLLIN)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    fds.items[0].revents != 0
 }
 
 /// Wait until the consumer, the X server or the capture timer needs attention.
@@ -457,7 +468,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         }
         if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {
             let eof = fill(mut inbox, mut scratch)?
-            s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window) catch {
+            s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window, signal_fd) catch {
                 protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
                     fail Stopped { reason: "invalid consumer message or unavailable capability" }
                 x11.Unavailable { .. } => fail Stopped { reason: "X11 request failed" }
