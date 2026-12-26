@@ -56,6 +56,13 @@ server needs XRes 1.2. A click may land on an unfocused window; keys need focus.
 Not ported yet: separate Chromium and web-app profiles, AppImage ownership, the
 ChatGPT and Hermes launchers, and raising or resizing windows through Hyprland.
 
+## Releases
+
+Pushing a tag that starts with `v` runs the end-to-end tests on ARM64 and x86-64,
+then publishes the tested static agents as `x11-bridge-agent-aarch64` and
+`x11-bridge-agent-x86_64`, each with a `.sha256` file. Running the Release
+workflow by hand builds and tests without publishing.
+
 ## Protocol
 
 Run `cd blood/protocol && blood test --release` with Blood 0.0.19.

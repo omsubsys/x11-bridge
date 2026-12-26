@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # Builds and tests without publishing.
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Agent (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: sh scripts/test-blood-e2e.sh
+      - name: Extract the tested agent
+        env:
+          AGENT: x11-bridge-agent-${{ matrix.arch }}
+        run: |
+          container=$(docker create x11-bridge-blood-test)
+          docker cp "$container:/usr/local/bin/x11-bridge-agent" "$AGENT"
+          docker rm "$container"
+          file "$AGENT" | tee /dev/stderr | grep -q 'statically linked'
+          sha256sum "$AGENT" > "$AGENT.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ matrix.arch }}
+          path: x11-bridge-agent-*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: agent-*
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          for arch in aarch64 x86_64; do
+              sha256sum --strict --check "x11-bridge-agent-$arch.sha256"
+          done
+          gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" x11-bridge-agent-*
