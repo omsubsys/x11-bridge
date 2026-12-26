@@ -275,6 +275,12 @@ priv fn valid_token(token: str) -> bool {
 
 /// Run one `--desktop` operation.
 pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, std.sys.IoError, stream.Stopped } {
+    // Launched programs inherit the signal mask, so clear it.
+    let unblocked = std.sys.SigSet { words: [0u64; 16] }
+    let previous = std.sys.SigSet { words: [0u64; 16] }
+    if std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut unblocked, mut previous) != 0 {
+        fail stream.Stopped { reason: "cannot reset the signal mask" }
+    }
     enter_session()?
     if args.len() == 1 && args[0] == "list" {
         list()?
