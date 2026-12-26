@@ -387,6 +387,115 @@ def check_streaming(env, spawn):
         print("destroy ends the subscription")
 
 
+def check_damage(env, spawn):
+    """The last change to a window reaches the consumer, whenever it happens,
+    and reporting it costs no request while a frame is being written."""
+    title = "blood-damage"
+    child = spawn(["xlogo", "-title", title, "-bg", "black", "-fg", "black", "-geometry", "800x600+10+10"])
+    xid = wait_for_title(env, title)
+    tree = subprocess.check_output(["xwininfo", "-children", "-id", str(xid)], env=env, text=True, timeout=5)
+    canvas = int(re.search(r"child.*\n\s+(0x[0-9a-f]+)", tree).group(1), 16)
+    proxy = GrabCounter(env, 95)
+
+    def paint(colour):
+        repaint(env, canvas, int.from_bytes(bytes(colour), "big"))
+
+    def shows(colour, size=(800, 600)):
+        def wanted(packet):
+            kind, _, _, payload = packet
+            return (kind == FRAME and struct.unpack_from("<II", payload, 0) == size
+                    and solid(payload[8:], colour))
+        stream.until(wanted, timeout=5)
+
+    def settle_down():
+        while not stream.quiet():
+            stream.read()
+
+    def window(*command):
+        subprocess.run(["xdotool", command[0], "--sync", str(xid), *command[1:]], env=env, check=True, timeout=5)
+
+    try:
+        stream = Stream(env, xid, command=[BLOOD_AGENT, "--display", proxy.display, "--window", str(xid)])
+        stream.send(HELLO, 0, struct.pack("<I", VIEW))
+        stream.frame()
+        settle_down()
+
+        proxy.after_image = lambda: paint((0, 255, 0))
+        paint((255, 0, 0))
+        shows((0, 255, 0))
+        assert proxy.after_image is None, "nothing changed during a capture"
+        settle_down()
+        print("a change during a capture is not lost")
+
+        # The frame is far larger than the pipe, so the agent is left in it.
+        paint((255, 0, 0))
+        assert stream.fill(32, time.monotonic() + 5), "no frame"
+        time.sleep(0.2)
+        asked = len(proxy.requests)
+        for colour in ((0, 255, 0), (255, 255, 0), (0, 0, 255)):
+            paint(colour)
+        time.sleep(0.3)
+        assert len(proxy.requests) == asked, f"{len(proxy.requests) - asked} requests during a frame"
+        shows((0, 0, 255))
+        settle_down()
+        print("a change during a long write costs no request and is not lost")
+
+        window("windowunmap")
+        stream.until(lambda p: p[0] == PAUSE)
+        window("windowmap")
+        paint((255, 0, 0))
+        shows((255, 0, 0))
+        settle_down()
+        paint((0, 255, 0))
+        shows((0, 255, 0))
+        window("windowsize", "700", "500")
+        paint((0, 0, 255))
+        shows((0, 0, 255), (700, 500))
+        settle_down()
+        paint((255, 0, 0))
+        shows((255, 0, 0), (700, 500))
+        print("changes right after hide, show and resize are not lost")
+        assert stream.close() == 0
+    finally:
+        proxy.close()
+
+    # A frame goes out in many writes; looking at the focus must not follow each.
+    proxy = GrabCounter(env, 94)
+    try:
+        subprocess.run(["xdotool", "windowactivate", "--sync", str(xid), "windowfocus", "--sync", str(xid)],
+                       env=env, check=True, timeout=5)
+        stream = Stream(env, xid, allow_input=True, command=[
+            BLOOD_AGENT, "--display", proxy.display, "--window", str(xid), "--allow-input"])
+        stream.send(HELLO, 0, struct.pack("<I", CONTROL))
+        stream.frame()
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        settle(lambda: any(r[0] != 0 and len(r) == 36 and r[4] == 2 for r in proxy.requests), "no key")
+        settle_down()
+        asked = len(proxy.requests)
+        paint((0, 255, 0))
+        began = time.monotonic()
+        assert stream.fill(32, began + 5), "no frame"
+        fd, left = stream.process.stdout.fileno(), 700 * 500 * 4 - len(stream.pending)
+        while left > 0:
+            left -= len(os.read(fd, min(left, 65536)))
+            time.sleep(0.001)
+        looked = sum(r[0] == 43 for r in proxy.requests[asked:])
+        allowed = (time.monotonic() - began) / 0.01 + 8
+        assert looked <= allowed, f"looked at the focus {looked} times, {allowed:.0f} allowed"
+        stream.process.kill()
+        stream.process.wait(timeout=5)
+        stream.process.stdin.close()
+        stream.process.stdout.close()
+        stream.process.stderr.close()
+        # The next agent releases what this one held.
+        other = Stream(env, xid, allow_input=True)
+        assert other.close() == 0
+    finally:
+        proxy.close()
+        child.terminate()
+    print("the focus is not looked at between every write")
+
+
 def motion(x, y):
     return struct.pack("<BII", 0, x, y)
 
@@ -477,6 +586,8 @@ class GrabCounter:
 
     def __init__(self, env, number=98, xwayland=False, before_grab=None):
         self.xwayland = xwayland
+        # Run once, when the next image has been read but not yet delivered.
+        self.after_image, self.image_asked = None, False
         self.before_grab = before_grab
         self.grabs = self.writes = 0
         self.requests = []
@@ -499,6 +610,10 @@ class GrabCounter:
         def back():
             try:
                 while data := server.recv(65536):
+                    # Far longer than anything else the server sends.
+                    if self.image_asked and len(data) > 4096:
+                        self.image_asked, hook, self.after_image = False, self.after_image, None
+                        hook()
                     client.sendall(data)
             except OSError:
                 pass  # The agent has gone.
@@ -517,6 +632,8 @@ class GrabCounter:
                 if size == 0 or len(pending) < size:
                     break
                 self.requests.append(pending[:size])
+                if pending[0] == 73 and self.after_image:
+                    self.image_asked = True
                 if pending[0] == 36:
                     self.grabs += 1
                     if self.before_grab:
@@ -3201,6 +3318,7 @@ def main():
             return child
 
         check_streaming(env, spawn)
+        check_damage(env, spawn)
         check_stream_errors(env, spawn)
         check_interrupted_captures(env)
         check_resize_burst(env)

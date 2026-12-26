@@ -13,6 +13,8 @@ const EVENT_PROPERTY: u8 = 28
 // StructureNotify, FocusChange and PropertyChange.
 const WINDOW_EVENTS: u32 = 0x620000
 const FRAME_NS: u64 = 33000000
+/// Between looks at the focus, which cost a round trip while input is held.
+const FOCUS_NS: u64 = 10000000
 /// Failed captures in a row before giving up, about 5 seconds' worth. A window
 /// that keeps resizing can spoil many.
 const MAX_RACES: u32 = 150
@@ -66,6 +68,8 @@ priv struct Session {
     negotiated: bool
     paused: bool
     dirty: bool
+    /// Damage was reported and has not been acknowledged.
+    damaged: bool
     closing: bool
     failures: u32
     last_capture: u64
@@ -296,11 +300,9 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
             s.copied = .Some(text.clone())
         }
         if kind == capture.damage_event {
-            if !x11.acknowledge_damage(mut d, capture)? {
-                injector.release(mut d)?
-                s.destroy()?
-                return
-            }
+            // Acknowledged before the next capture: a round trip here would
+            // wait behind the drawing, between the writes of a frame.
+            s.damaged = true
             s.dirty = true
         } else if kind == EVENT_DESTROY && view.load_u32_le(8) == window {
             injector.release(mut d)?
@@ -344,6 +346,15 @@ priv fn Session.queue_frame(mut s: Session, mut d: x11.Display, capture: x11.Cap
 }
 
 priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error, Stopped } {
+    // Before the capture, so that whatever it misses is reported again.
+    if s.damaged {
+        s.damaged = false
+        if !x11.acknowledge_damage(mut d, capture)? {
+            injector.release(mut d)?
+            s.destroy()?
+            return
+        }
+    }
     let start = s.out.len()
     match s.queue_frame(mut d, capture, window)? {
         .Ready(_) => {
@@ -410,6 +421,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         negotiated: false
         paused: false
         dirty: true
+        damaged: false
         closing: false
         failures: 0
         last_capture: 0
@@ -442,6 +454,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         }
     }
     let drain_deadline: u64 = 0
+    let focus_due: u64 = 0
     loop {
         let signal = std.sys.Signals.try_recv(signals) catch {
             std.sys.IoError { .. } => fail Stopped { reason: "cannot read termination signals" }
@@ -500,7 +513,12 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
             if eof { return }
         }
         s.handle_events(mut d, capture, mut injector, mut board, window)?
-        injector.check_focus(mut d)?
+        // A large frame goes out in hundreds of writes, each a pass of this loop.
+        let after = std.sys.Clock.now()
+        if after >= focus_due {
+            focus_due = after + FOCUS_NS
+            injector.check_focus(mut d)?
+        }
     }
 }
 
@@ -512,6 +530,7 @@ priv fn session() -> Session {
         negotiated: false
         paused: false
         dirty: false
+        damaged: false
         closing: false
         failures: 0
         last_capture: 0
