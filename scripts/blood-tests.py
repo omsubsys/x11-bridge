@@ -1209,7 +1209,8 @@ def check_hyprland(env, work):
         return [line for line in log.read_text().splitlines() if line != "call"]
 
     def place(xid):
-        text = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+        text = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True,
+                                       errors="replace", timeout=5)
         return [int(re.search(rf"{name}:\s+(-?\d+)", text).group(1))
                 for name in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")]
 
