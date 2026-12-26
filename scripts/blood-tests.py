@@ -174,7 +174,8 @@ def wait_for_title(env, title, timeout=30):
 
 
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
-VIEW, CONTROL = 1, 1 | 2 | 4
+CLIPBOARD = 10
+VIEW, CONTROL = 1, 1 | 2 | 4 | 8
 
 
 def packet(kind, generation, window, payload=b""):
@@ -360,6 +361,14 @@ def button_down(env, number):
         f"print(m.value >> {7 + number} & 1)")) == "1"
 
 
+def xev_records(log, kind):
+    """Fully written records only; xev may still be printing the newest one."""
+    # The blank line comes before a record, so look for each kind's last line.
+    last = "XFilterEvent returns:" if kind.startswith("Key") else "same_screen"
+    return [r for r in re.split(r"(?<=\n)\n(?=\w+ event,)", log)
+            if r.lstrip().startswith(kind + " event") and re.search(last + r".*\n", r)]
+
+
 def settle(predicate, what):
     deadline = time.monotonic() + 10
     while not predicate():
@@ -380,8 +389,7 @@ class Events:
         self.xid = wait_for_title(env, name)
 
     def records(self, kind):
-        log = self.path.read_text(errors="replace")
-        return [r for r in log.split("\n\n") if r.lstrip().startswith(kind + " event")]
+        return xev_records(self.path.read_text(errors="replace"), kind)
 
     def saw(self, kind, text):
         return any(text in r for r in self.records(kind))
@@ -405,9 +413,14 @@ def check_release_paths(env, spawn, work):
         return stream
 
     def hold_key(stream, target, keysym, name):
+        before = len(target.records("KeyPress"))
         stream.send(INPUT, payload=key(keysym, 1))
-        settle(lambda: target.saw("KeyPress", name), f"{name} was not pressed")
-        code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+
+        def pressed():
+            return [r for r in target.records("KeyPress")[before:] if name in r]
+
+        settle(pressed, f"{name} was not pressed")
+        code = int(pressed()[0].split("keycode ")[1].split()[0])
         assert key_down(env, code), f"{name} is not held"
         return code
 
@@ -472,8 +485,11 @@ def check_release_paths(env, spawn, work):
 
         stream = connect(target)
         stream.send(INPUT, payload=motion(30, 40))
+        presses = len(target.records("ButtonPress"))
         stream.send(INPUT, payload=button(3, 1))
         settle(lambda: button_down(env, 3), "button is not held")
+        # Otherwise xev can log this press late and upset the count below.
+        settle(lambda: len(target.records("ButtonPress")) > presses, "press was not reported")
         menu = subprocess.Popen(
             [sys.executable, "-I", "-c", POPUP], env=env, stdout=subprocess.PIPE, text=True)
         assert menu.stdout.readline().strip() == "mapped"
@@ -550,7 +566,7 @@ def check_input(env, spawn, work):
                 time.sleep(0.05)
 
         def records(kind):
-            return [r for r in log().split("\n\n") if r.lstrip().startswith(kind + " event")]
+            return xev_records(log(), kind)
 
         def saw(kind, text):
             return lambda _: any(text in r for r in records(kind))
@@ -653,6 +669,210 @@ def check_input(env, spawn, work):
         children.wait(timeout=5)
 
 
+def check_clipboard(env, spawn):
+    """Copy text in both directions, larger than one X request."""
+    spawn(["xlogo", "-title", "blood-clip", "-geometry", "100x80+10+10"])
+    xid = wait_for_title(env, "blood-clip")
+
+    def copy(text):
+        # xclip stays alive to serve the selection it owns.
+        owner = spawn(["xclip", "-quiet", "-selection", "clipboard", "-target", "UTF8_STRING", "-in"],
+                      stdin=subprocess.PIPE)
+        owner.stdin.write(text.encode())
+        owner.stdin.close()
+
+    def paste(expected):
+        deadline = time.monotonic() + 10
+        while True:
+            result = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+                env=env, capture_output=True, timeout=5)
+            if result.stdout == expected.encode():
+                return
+            assert time.monotonic() < deadline, f"paste returned {len(result.stdout)} bytes"
+            time.sleep(0.1)
+
+    def received(stream, text):
+        stream.until(lambda p: p[0] == CLIPBOARD and p[2] == 1 and p[3] == text.encode())
+
+    copy("copied before connect")
+    time.sleep(0.5)
+    stream = Stream(env, xid, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    received(stream, "copied before connect")
+    for text in ("from consumer \u2713", "large " * 100_000):
+        stream.send(CLIPBOARD, payload=text.encode())
+        paste(text)
+    for text in ("from x11 \u2713", "wide " * 60_000):
+        copy(text)
+        received(stream, text)
+    assert stream.close() == 0
+    print("clipboard text flows both ways")
+
+
+def check_clipboard_order(env, spawn):
+    """Newer text always wins, with each race forced rather than timed."""
+    spawn(["xlogo", "-title", "blood-race", "-geometry", "600x400+10+10"])
+    xid = wait_for_title(env, "blood-race")
+
+    def owner():
+        return server_query(env, (
+            "x.XInternAtom.restype=x.XGetSelectionOwner.restype=c.c_ulong; "
+            "print(x.XGetSelectionOwner(d,c.c_ulong(x.XInternAtom(d,b'CLIPBOARD',0))))"))
+
+    def copy(text, *options):
+        """Return once the new xclip owns the selection."""
+        before = owner()
+        child = spawn(["xclip", "-quiet", *options, "-selection", "clipboard",
+                       "-target", "UTF8_STRING", "-in"], stdin=subprocess.PIPE)
+        child.stdin.write(text.encode())
+        child.stdin.close()
+        # A one-shot xclip can serve its only request and exit before this looks.
+        settle(lambda: owner() not in ("0", before) or child.poll() == 0,
+               "xclip did not take the selection")
+        return child
+
+    def paste(expected):
+        deadline = time.monotonic() + 10
+        while True:
+            result = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+                env=env, capture_output=True, timeout=5)
+            if result.stdout == expected.encode():
+                return
+            assert time.monotonic() < deadline, f"paste returned {result.stdout[:40]!r}"
+            time.sleep(0.1)
+
+    def window_size(window):
+        info = subprocess.check_output(["xwininfo", "-id", str(window)], env=env, text=True, timeout=5)
+        fields = dict(line.strip().split(": ", 1) for line in info.splitlines() if ": " in line)
+        return int(fields["Width"]), int(fields["Height"])
+
+    def sync(stream, window=None):
+        """Two resizes: the agent has then handled every event queued before."""
+        for size in ((602, 402), (600, 400)):
+            stream.send(RESIZE, payload=struct.pack("<II", *size))
+            settle(lambda: window_size(window or xid) == size, "resize was not applied")
+
+    def drain(stream):
+        """Every clipboard packet the agent still has for the consumer."""
+        received = []
+        while not stream.quiet(1.0):
+            kind, _, _, payload = stream.read()
+            if kind == CLIPBOARD:
+                received.append(payload.decode())
+        return received
+
+    def connect(capabilities=CONTROL):
+        stream = Stream(env, xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", capabilities))
+        stream.frame()
+        return stream
+
+    # A forged SelectionNotify must not send text nobody negotiated.
+    stream = connect(7)
+    tree = subprocess.check_output(
+        ["xwininfo", "-root", "-children"], env=env, text=True, timeout=5)
+    hidden = [line.split()[0] for line in tree.splitlines() if "1x1+-1+-1" in line]
+    assert hidden, tree
+    for window in hidden:
+        forge = (
+            "class E(c.Structure): _fields_=[('type',c.c_int),('serial',c.c_ulong),"
+            "('send_event',c.c_int),('display',c.c_void_p),('requestor',c.c_ulong),"
+            "('selection',c.c_ulong),('target',c.c_ulong),('property',c.c_ulong),"
+            "('time',c.c_ulong),('pad',c.c_long*15)]\n"
+            "x.XInternAtom.restype=c.c_ulong\n"
+            "a=lambda n: c.c_ulong(x.XInternAtom(d,n,0))\n"
+            f"w=c.c_ulong({int(window, 16)}); p=a(b'X11_BRIDGE_CLIPBOARD'); u=a(b'UTF8_STRING')\n"
+            "x.XChangeProperty(d,w,p,u,8,0,b'forged',6)\n"
+            "e=E(type=31,requestor=w.value,selection=a(b'CLIPBOARD').value,target=u.value,property=p.value)\n"
+            "x.XSendEvent(d,w,0,0,c.byref(e)); x.XSync(d,0)\n"
+        )
+        server_query(env, "\n" + forge)
+    sync(stream)
+    assert drain(stream) == [], "forged text reached the consumer"
+    assert stream.close() == 0
+    print("a forged selection reply is ignored")
+
+    # A consumer without the capability is never sent guest text.
+    stream = connect(7)
+    copy("not for this consumer", "-loops", "1")
+    sync(stream)
+    assert drain(stream) == []
+    assert stream.close() == 0
+    print("clipboard stays off without the capability")
+
+    # The agent is stopped while the guest copies, so consumer text is read
+    # before the ownership events. First with XFIXES alone, then with
+    # SelectionClear too because the agent already owns the selection.
+    stream = connect()
+    drain(stream)
+    for guest, consumer in (("guest one", "consumer one"), ("guest two", "consumer two")):
+        stream.process.send_signal(signal.SIGSTOP)
+        copy(guest)
+        stream.send(CLIPBOARD, payload=consumer.encode())
+        stream.process.send_signal(signal.SIGCONT)
+        sync(stream)
+        paste(consumer)
+        drain(stream)
+    assert stream.close() == 0
+    print("stale ownership events keep the newer consumer text")
+
+    # A guest copy is waiting behind a frame the consumer has not read.
+    stream = connect()
+    drain(stream)
+    stream.send(PAUSE)
+    stream.send(RESUME)
+    assert select.select([stream.process.stdout], [], [], 10)[0], "no frame pending"
+    served = copy("older guest text", "-loops", "1")
+    served.wait(timeout=10)
+    sync(stream)
+    stream.send(CLIPBOARD, payload=b"newer consumer text")
+    sync(stream)
+    assert drain(stream) == [], "older guest text followed newer consumer text"
+    paste("newer consumer text")
+    assert stream.close() == 0
+    print("queued guest text is dropped by newer consumer text")
+
+    # The window goes away while a copy still waits behind a frame.
+    doomed = spawn(["xlogo", "-title", "blood-doomed", "-geometry", "600x400+10+10"])
+    doomed_id = wait_for_title(env, "blood-doomed")
+    stream = Stream(env, doomed_id, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    stream.frame()
+    drain(stream)
+    stream.send(PAUSE)
+    stream.send(RESUME)
+    assert select.select([stream.process.stdout], [], [], 10)[0], "no frame pending"
+    served = copy("copied before close", "-loops", "1")
+    served.wait(timeout=10)
+    sync(stream, doomed_id)
+    doomed.terminate()
+    doomed.wait(timeout=5)
+    received = []
+    while not received or received[-1][0] != DESTROY:
+        kind, _, _, payload = stream.read()
+        received.append((kind, payload))
+    assert (CLIPBOARD, b"copied before close") in received, "the copy was lost on close"
+    assert stream.process.wait(timeout=10) == 0
+    stream.close()
+    print("a waiting copy is sent before Destroy")
+
+    # The guest already holds text and the consumer connects with its own.
+    served = copy("already in the guest")
+    stream = Stream(env, xid, allow_input=True)
+    stream.process.stdin.write(
+        packet(HELLO, stream.generation, 0, struct.pack("<I", CONTROL))
+        + packet(CLIPBOARD, stream.generation, 1, b"sent with hello"))
+    stream.process.stdin.flush()
+    served.wait(timeout=10)
+    sync(stream)
+    assert drain(stream) == [], "old guest text replaced the consumer's"
+    paste("sent with hello")
+    assert stream.close() == 0
+    print("consumer text sent with Hello wins")
+
+
 def check_stream_errors(env, spawn):
     spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
     xid = wait_for_title(env, "blood-errors")
@@ -709,9 +929,11 @@ def main():
     env = dict(os.environ, DISPLAY=DISPLAY, XAUTHORITY=authority)
     children = []
     try:
+        # Without -noreset, Xvfb resets whenever its last client leaves. An
+        # xprop poll below can be that client and make Openbox fail to connect.
         xserver = subprocess.Popen(
             ["Xvfb", DISPLAY, "-screen", "0", "1024x768x24",
-             "-nolisten", "tcp", "-auth", authority],
+             "-nolisten", "tcp", "-noreset", "-auth", authority],
             stdout=log, stderr=log,
         )
         children.append(xserver)
@@ -727,7 +949,10 @@ def main():
                                   env=env, capture_output=True, timeout=3)
             if b"window id #" in prop.stdout:
                 break
-            assert time.monotonic() < deadline and wm.poll() is None, "Openbox did not start"
+            assert time.monotonic() < deadline and wm.poll() is None, (
+                f"Openbox did not start (exit status {wm.poll()}):\n"
+                + Path(log.name).read_text(errors="replace")[-2000:]
+            )
             time.sleep(0.1)
         for title in ("blood-fixture-a", "blood-fixture-b"):
             children.append(subprocess.Popen(
@@ -749,8 +974,8 @@ def main():
 
         check_minimised_and_order(env, children, log)
 
-        def spawn(command):
-            child = subprocess.Popen(command, env=env, stdout=log, stderr=log)
+        def spawn(command, **options):
+            child = subprocess.Popen(command, env=env, stdout=log, stderr=log, **options)
             children.append(child)
             return child
 
@@ -758,6 +983,8 @@ def main():
         check_stream_errors(env, spawn)
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
+        check_clipboard(env, spawn)
+        check_clipboard_order(env, spawn)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)

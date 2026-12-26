@@ -37,9 +37,10 @@ pub fn bounded_title(move title: str) -> str {
 }
 
 /// What an accepted consumer packet asks the X server to do.
-@derive(Copy, Eq)
 priv enum Command {
     Nothing
+    FetchClipboard
+    Copy(str)
     Release
     Resize { width: u32, height: u32 }
     Inject(protocol.Input)
@@ -56,6 +57,8 @@ priv struct Session {
     failures: u32
     last_capture: u64
     out: std.bytes.Bytes
+    /// The newest X11 copy not yet queued. Older ones are superseded.
+    copied: Option<str>
     /// Bytes of `out` already written. Consuming after each partial write
     /// would move the rest of a large frame every time.
     sent: u64
@@ -67,6 +70,10 @@ priv fn Session.send(mut s: Session, move message: protocol.Message) fails { pro
 }
 
 priv fn Session.destroy(mut s: Session) fails { protocol.Error } {
+    // A copy still waiting behind a frame would otherwise be lost.
+    if std.mem.take(mut s.copied) is .Some(text) {
+        s.send(protocol.Message.Clipboard(text.clone()))?
+    }
     s.send(protocol.Message.Destroy)?
     s.closing = true
 }
@@ -85,7 +92,8 @@ priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fail
         }
         s.accepted = capabilities
         s.negotiated = true
-        return .Nothing
+        // Start the consumer with whatever X11 clients already copied.
+        return if (capabilities & protocol.CAP_CLIPBOARD) != 0 { .FetchClipboard } else { .Nothing }
     }
     if packet.window != WINDOW {
         fail .Invalid
@@ -104,6 +112,12 @@ priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fail
             if (s.accepted & protocol.CAP_RESIZE) == 0 || s.paused { fail .Invalid }
             .Resize { width: width, height: height }
         }
+        .Clipboard(text) => {
+            if (s.accepted & protocol.CAP_CLIPBOARD) == 0 { fail .Invalid }
+            // Guest text still waiting to be sent is older than this.
+            s.copied = .None
+            .Copy(text.clone())
+        }
         .Input(input) => {
             if (s.accepted & protocol.CAP_INPUT) == 0 || (s.paused && !(input is .ReleaseAll)) {
                 fail .Invalid
@@ -114,9 +128,11 @@ priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fail
     }
 }
 
-priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.os.Libc } fails { x11.Unavailable } {
     match command {
         .Nothing => ()
+        .FetchClipboard => board.request(mut d, 0)?
+        .Copy(text) => board.set(mut d, text.clone())?
         .Release => injector.release(mut d)?
         .Resize { width, height } => x11.resize_window(mut d, window, width, height)?
         // Only negotiated when the injector was started with input allowed.
@@ -125,12 +141,12 @@ priv fn perform(command: Command, mut d: x11.Display, mut injector: inject.Injec
 }
 
 /// Consume every complete packet in `inbox`.
-priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     loop {
         match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
             .Ready { packet, consumed } => {
                 inbox.consume(consumed)
-                perform(s.receive(packet)?, mut d, mut injector, window)?
+                perform(s.receive(packet)?, mut d, mut injector, mut board, window)?
             }
             .Empty => return
             .Incomplete => return
@@ -216,11 +232,15 @@ priv fn fill(mut inbox: std.bytes.Bytes, mut scratch: std.bytes.Bytes) -> bool n
     false
 }
 
-priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     let _ = x11.poll_events(mut d)?
     for event in x11.take_events(mut d) {
         let view = event.view_of()
         let kind = x11.event_kind(view)
+        let wanted = (s.accepted & protocol.CAP_CLIPBOARD) != 0
+        if board.handle(mut d, view, wanted)? is .Some(text) {
+            s.copied = .Some(text.clone())
+        }
         if kind == capture.damage_event {
             if !x11.acknowledge_damage(mut d, capture)? {
                 injector.release(mut d)?
@@ -288,10 +308,17 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
     let output_flags = set_nonblocking(STDOUT)?
     defer restore(STDOUT, output_flags)
 
-    let offered = if allow_input {
-        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+    let board = if allow_input {
+        clipboard.start(mut d)?
     } else {
+        clipboard.disabled()
+    }
+    let offered = if !allow_input {
         protocol.CAP_CAPTURE
+    } else if board.available() {
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD
+    } else {
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
     }
     let s = Session {
         generation: generation
@@ -304,6 +331,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
         failures: 0
         last_capture: 0
         out: std.bytes.Bytes.new()
+        copied: .None
         sent: 0
     }
     s.send(protocol.Message.Hello { capabilities: offered })?
@@ -348,6 +376,12 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
                 fail Stopped { reason: "output transport stalled during shutdown" }
             }
         }
+        if !s.closing && s.out.len() == 0 {
+            if std.mem.take(mut s.copied) is .Some(text) {
+                s.send(protocol.Message.Clipboard(text.clone()))?
+                continue
+            }
+        }
         // Capture only once earlier output has drained, so a slow consumer
         // always receives the newest frame and never a backlog.
         let wanted = s.negotiated && s.dirty && !s.paused && !s.closing && s.out.len() == 0
@@ -375,14 +409,14 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
         }
         if wait(d.socket(), signal_fd, s.out.len() > 0, timeout)? {
             let eof = fill(mut inbox, mut scratch)?
-            s.receive_all(mut inbox, eof, mut d, mut injector, window) catch {
+            s.receive_all(mut inbox, eof, mut d, mut injector, mut board, window) catch {
                 protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
                     fail Stopped { reason: "invalid consumer message or unavailable capability" }
                 x11.Unavailable { .. } => fail Stopped { reason: "X11 request failed" }
             }
             if eof { return }
         }
-        s.handle_events(mut d, capture, mut injector, window)?
+        s.handle_events(mut d, capture, mut injector, mut board, window)?
         injector.check_focus(mut d)?
     }
 }
@@ -399,6 +433,7 @@ priv fn session() -> Session {
         failures: 0
         last_capture: 0
         out: std.bytes.Bytes.new()
+        copied: .None
         sent: 0
     }
 }
@@ -447,6 +482,16 @@ test "input and resize need their negotiated capabilities" {
     assert accepts(mut s, release, 7, 1)
     assert !accepts(mut s, protocol.Message.Input(.Motion { x: 1, y: 1 }), 7, 1)
     assert !accepts(mut s, protocol.Message.Resize { width: 10, height: 10 }, 7, 1)
+}
+
+test "clipboard text needs the negotiated capability" {
+    let s = session()
+    s.offered = protocol.CAP_CAPTURE | protocol.CAP_CLIPBOARD
+    assert accepts(mut s, protocol.Message.Hello { capabilities: protocol.CAP_CAPTURE }, 7, 0)
+    assert !accepts(mut s, protocol.Message.Clipboard("text"), 7, 1)
+    s.negotiated = false
+    assert accepts(mut s, protocol.Message.Hello { capabilities: s.offered }, 7, 0)
+    assert accepts(mut s, protocol.Message.Clipboard("text"), 7, 1)
 }
 
 test "titles stay within the wire limit on char boundaries" {

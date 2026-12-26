@@ -1,0 +1,147 @@
+namespace clipboard
+
+const ATOM_ATOM: u32 = 4
+const SELECTION_CLEAR: u8 = 29
+const SELECTION_REQUEST: u8 = 30
+const SELECTION_NOTIFY: u8 = 31
+
+/// Plain-text CLIPBOARD bridge. It owns the selection for consumer text and
+/// reports text that other X11 clients copy.
+pub struct Clipboard {
+    priv window: u32
+    priv selection: u32
+    priv targets: u32
+    priv utf8: u32
+    priv text_target: u32
+    priv property: u32
+    priv xfixes_event: u8
+    priv owned: Option<str>
+}
+
+/// The stand-in for view-only streams and servers without XFIXES.
+pub fn disabled() -> Clipboard {
+    Clipboard {
+        window: 0
+        selection: 0
+        targets: 0
+        utf8: 0
+        text_target: 0
+        property: 0
+        xfixes_event: 0
+        owned: .None
+    }
+}
+
+pub fn start(mut d: x11.Display) -> Clipboard needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(xfixes) = x11.start_xfixes(mut d)? else { return disabled() }
+    let window = x11.create_hidden_window(mut d)?
+    let selection = x11.intern_atom(mut d, "CLIPBOARD")?
+    let targets = x11.intern_atom(mut d, "TARGETS")?
+    let utf8 = x11.intern_atom(mut d, "UTF8_STRING")?
+    let text_target = x11.intern_atom(mut d, "TEXT")?
+    let property = x11.intern_atom(mut d, "X11_BRIDGE_CLIPBOARD")?
+    x11.watch_selection(mut d, xfixes.0, window, selection)?
+    Clipboard {
+        window: window
+        selection: selection
+        targets: targets
+        utf8: utf8
+        text_target: text_target
+        property: property
+        xfixes_event: xfixes.1
+        owned: .None
+    }
+}
+
+pub fn Clipboard.available(c: Clipboard) -> bool {
+    c.window != 0
+}
+
+/// Take CLIPBOARD ownership so X11 clients paste `text`.
+pub fn Clipboard.set(mut c: Clipboard, mut d: x11.Display, move text: str) needs { std.os.Libc } fails { x11.Unavailable } {
+    x11.set_selection_owner(mut d, c.window, c.selection)?
+    c.owned = if x11.selection_owner(mut d, c.selection)? == c.window {
+        .Some(text)
+    } else {
+        .None
+    }
+}
+
+/// Ask the current owner for its text; the answer arrives through `handle`.
+pub fn Clipboard.request(c: Clipboard, mut d: x11.Display, time: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+    let owner = x11.selection_owner(mut d, c.selection)?
+    if owner != 0 && owner != c.window {
+        x11.convert_selection(mut d, c.window, c.selection, c.utf8, c.property, time)?
+    }
+}
+
+/// Handle one event. Returns text another X11 client put on the clipboard,
+/// which is only asked for when the consumer `wanted` it.
+pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8], wanted: bool) -> Option<str> needs { std.os.Libc } fails { x11.Unavailable } {
+    if !c.available() {
+        return .None
+    }
+    let kind = x11.event_kind(event)
+    if kind == c.xfixes_event && event.load_u32_le(12) == c.selection {
+        if event.load_u32_le(8) != c.window {
+            c.forget_unless_owner(mut d)?
+            if wanted {
+                c.request(mut d, event.load_u32_le(20))?
+            }
+        }
+    } else if wanted && kind == SELECTION_NOTIFY && event.load_u32_le(8) == c.window &&
+        event.load_u32_le(12) == c.selection && event.load_u32_le(20) != 0 {
+        return c.take_reply(mut d)?
+    } else if kind == SELECTION_REQUEST && event.load_u32_le(8) == c.window && event.load_u32_le(16) == c.selection {
+        c.answer(mut d, event)?
+    } else if kind == SELECTION_CLEAR && event.load_u32_le(8) == c.window && event.load_u32_le(12) == c.selection {
+        c.forget_unless_owner(mut d)?
+    }
+    .None
+}
+
+/// An ownership event can be stale: consumer text may have taken the selection
+/// back since it was sent.
+priv fn Clipboard.forget_unless_owner(mut c: Clipboard, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    if x11.selection_owner(mut d, c.selection)? != c.window {
+        c.owned = .None
+    }
+}
+
+priv fn Clipboard.take_reply(c: Clipboard, mut d: x11.Display) -> Option<str> needs { std.os.Libc } fails { x11.Unavailable } {
+    let words = (protocol.MAX_CLIPBOARD / 4 + 1).to_u32()
+    let .Some(reply) = x11.get_property(mut d, c.window, c.property, 0, words, true)? else { return .None }
+    // Consumer text that arrived since the request is newer than this reply.
+    if x11.selection_owner(mut d, c.selection)? == c.window {
+        return .None
+    }
+    // INCR transfers and non-UTF-8 targets are skipped.
+    if reply.typ != c.utf8 || reply.bytes_after != 0 || reply.value.len() > protocol.MAX_CLIPBOARD {
+        return .None
+    }
+    let text = try { std.text.from_utf8_slice(reply.value.view_of())? } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn Clipboard.answer(c: Clipboard, mut d: x11.Display, event: [u8]) needs { std.os.Libc } fails { x11.Unavailable } {
+    let time = event.load_u32_le(4)
+    let requestor = event.load_u32_le(12)
+    let target = event.load_u32_le(20)
+    // Obsolete requestors pass no property and expect the target name.
+    let property = if event.load_u32_le(24) == 0 { target } else { event.load_u32_le(24) }
+    let stored = false
+    if c.owned is .Some(text) {
+        if target == c.targets {
+            let list = std.bytes.Bytes.with_capacity(12)
+            list.push_u32_le(c.targets)
+            list.push_u32_le(c.utf8)
+            list.push_u32_le(c.text_target)
+            stored = x11.set_property(mut d, requestor, property, ATOM_ATOM, 32, list.view_of())?
+        } else if target == c.utf8 || target == c.text_target {
+            stored = x11.set_property(mut d, requestor, property, c.utf8, 8, std.bytes.of_str(text).view_of())?
+        }
+    }
+    x11.notify_selection(mut d, requestor, c.selection, target, if stored { property } else { 0 }, time)?
+}
