@@ -39,69 +39,115 @@ priv fn scale(value: u32, c: Channel) -> u8 {
     ((component * 255 + c.max / 2) / c.max).to_u8()
 }
 
-/// Convert to opaque RGBA8. None for unsupported or truncated input.
-pub fn convert(layout: Layout, width: u32, height: u32, data: [u8]) -> Option<Vec<u8>> {
+/// Convert the image that starts at `start` and ends `data` to opaque RGBA8 in
+/// place. False for unsupported or truncated input.
+pub fn convert(layout: Layout, width: u32, height: u32, mut data: std.bytes.Bytes, start: u64) -> bool {
     let bits = layout.bits
     let pad = layout.pad
     if !(bits == 16 || bits == 24 || bits == 32) || !(pad == 8 || pad == 16 || pad == 32) {
-        return .None
+        return false
     }
     if (layout.red & layout.green) != 0 || (layout.red & layout.blue) != 0 || (layout.green & layout.blue) != 0 {
-        return .None
+        return false
     }
-    let .Some(red) = channel(layout.red, bits) else { return .None }
-    let .Some(green) = channel(layout.green, bits) else { return .None }
-    let .Some(blue) = channel(layout.blue, bits) else { return .None }
+    let .Some(red) = channel(layout.red, bits) else { return false }
+    let .Some(green) = channel(layout.green, bits) else { return false }
+    let .Some(blue) = channel(layout.blue, bits) else { return false }
     let w = width.to_u64()
     let h = height.to_u64()
     if w == 0 || h == 0 || w > 16384 || h > 16384 {
-        return .None
+        return false
     }
     let size = w * h * 4
     if size > (protocol.MAX_PAYLOAD - 8).to_u64() {
-        return .None
+        return false
     }
     let step = bits.to_u64() / 8
     let pad_bits = pad.to_u64()
     let stride = (w * bits.to_u64() + pad_bits - 1) / pad_bits * pad_bits / 8
-    if data.len() < stride * h {
-        return .None
+    if data.len() - start < stride * h {
+        return false
     }
-    let out = Vec.with_capacity<u8>(size)
-    let packed = bits == 32 && layout.little_endian &&
-        layout.red == 0xff0000 && layout.green == 0xff00 && layout.blue == 0xff
+    // 32-bit rows have no padding, so the pixels are already in place.
+    if bits == 32 && layout.little_endian && layout.red == 0xff0000 && layout.green == 0xff00 && layout.blue == 0xff {
+        data.truncate(start + size)
+        swap_red_and_blue(mut data.slice_mut(start, start + size))
+        return true
+    }
+    let source = std.bytes.Bytes.new()
+    source.push_bytes(data.view_range(start, data.len()))
+    data.truncate(start)
+    data.reserve(size)
     for y in 0..h {
-        let start = y * stride
         for x in 0..w {
-            let at = start + x * step
-            if packed {
-                out.push(data[at + 2])
-                out.push(data[at + 1])
-                out.push(data[at])
-                out.push(255u8)
-                continue
-            }
+            let at = y * stride + x * step
             let value: u32 = 0
             for i in 0..step {
                 let offset = if layout.little_endian { step - 1 - i } else { i }
-                value = (value << 8) | data[at + offset].to_u32()
+                value = (value << 8) | source.byte(at + offset).to_u32()
             }
-            out.push(scale(value, red))
-            out.push(scale(value, green))
-            out.push(scale(value, blue))
-            out.push(255u8)
+            data.push_byte(scale(value, red))
+            data.push_byte(scale(value, green))
+            data.push_byte(scale(value, blue))
+            data.push_byte(255u8)
         }
     }
-    .Some(move out)
+    true
+}
+
+/// Turn BGRX pixels into RGBA with full alpha.
+priv fn swap_red_and_blue(mut pixels: [u8]) {
+    let order = std.simd.u8x16.from_array([2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let alpha = std.simd.u8x16.from_array([0u8, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let at: u64 = 0
+    while at + 16 <= pixels.len() {
+        let four = std.simd.u8x16.load(pixels, at)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(four, order) | alpha, mut pixels, at)
+        at += 16
+    }
+    while at + 4 <= pixels.len() {
+        let blue = pixels[at]
+        pixels[at] = pixels[at + 2]
+        pixels[at + 2] = blue
+        pixels[at + 3] = 255
+        at += 4
+    }
+}
+
+/// Convert a copy of `data` that follows other bytes, which must survive.
+priv fn converted(layout: Layout, width: u32, height: u32, data: [u8]) -> Option<Vec<u8>> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("keep")
+    bytes.push_bytes(data)
+    if !convert(layout, width, height, mut bytes, 4) { return .None }
+    assert std.bytes.eq(bytes.view_range(0, 4), std.bytes.of_str("keep").view_of())
+    .Some(bytes.view_range(4, bytes.len()).to_vec())
+}
+
+test "every pixel of a packed image is converted" {
+    // Widths around the 4 pixels handled at once, with junk after the image.
+    for width in [1u32, 3, 4, 5, 8, 11] {
+        let data: Vec<u8> = []
+        let expected: Vec<u8> = []
+        for i in 0..(width * 3) {
+            let value = i.to_u8() * 4
+            for byte in [value, value + 1, value + 2, value + 3] { data.push(byte) }
+            for byte in [value + 2, value + 1, value, 255u8] { expected.push(byte) }
+        }
+        data.push(9u8)
+        let layout = Layout { bits: 32, pad: 32, little_endian: true, red: 0xff0000, green: 0xff00, blue: 0xff }
+        let .Some(rgba) = converted(layout, width, 3, data.view_of()) else { assert false; return }
+        assert std.bytes.eq(rgba.view_of(), expected.view_of())
+    }
 }
 
 test "packed little-endian rows ignore the unused byte" {
     let layout = Layout { bits: 32, pad: 32, little_endian: true, red: 0xff0000, green: 0xff00, blue: 0xff }
     let data: Vec<u8> = [3u8, 2, 1, 99, 6, 5, 4, 0]
-    let .Some(rgba) = convert(layout, 2, 1, data.view_of()) else { assert false; return }
+    let .Some(rgba) = converted(layout, 2, 1, data.view_of()) else { assert false; return }
     let expected: Vec<u8> = [1u8, 2, 3, 255, 4, 5, 6, 255]
     assert std.bytes.eq(rgba.view_of(), expected.view_of())
-    assert convert(layout, 2, 2, data.view_of()).is_none()
+    assert converted(layout, 2, 2, data.view_of()).is_none()
 }
 
 test "byte order and scanline padding" {
@@ -112,7 +158,7 @@ test "byte order and scanline padding" {
         } else {
             [255u8, 0, 0, 42, 0, 255, 0, 42]
         }
-        let .Some(rgba) = convert(layout, 1, 2, data.view_of()) else { assert false; return }
+        let .Some(rgba) = converted(layout, 1, 2, data.view_of()) else { assert false; return }
         let expected: Vec<u8> = [255u8, 0, 0, 255, 0, 255, 0, 255]
         assert std.bytes.eq(rgba.view_of(), expected.view_of())
     }
@@ -121,7 +167,7 @@ test "byte order and scanline padding" {
 test "rgb565 scales each channel to full range" {
     let layout = Layout { bits: 16, pad: 16, little_endian: true, red: 0xf800, green: 0x7e0, blue: 0x1f }
     let data: Vec<u8> = [255u8, 255]
-    let .Some(rgba) = convert(layout, 1, 1, data.view_of()) else { assert false; return }
+    let .Some(rgba) = converted(layout, 1, 1, data.view_of()) else { assert false; return }
     let expected: Vec<u8> = [255u8, 255, 255, 255]
     assert std.bytes.eq(rgba.view_of(), expected.view_of())
 }
@@ -130,8 +176,8 @@ test "invalid masks and oversized frames are rejected" {
     let data = std.bytes.Bytes.zeroed(8)
     for red in [0u32, 0xff, 0x550000] {
         let layout = Layout { bits: 32, pad: 32, little_endian: true, red: red, green: 0xff00, blue: 0xff }
-        assert convert(layout, 1, 1, data.view_of()).is_none()
+        assert converted(layout, 1, 1, data.view_of()).is_none()
     }
     let layout = Layout { bits: 32, pad: 32, little_endian: true, red: 0xff0000, green: 0xff00, blue: 0xff }
-    assert convert(layout, 65535, 65535, data.view_of()).is_none()
+    assert converted(layout, 65535, 65535, data.view_of()).is_none()
 }
