@@ -469,9 +469,11 @@ def reported(stream, what):
 
 class GrabCounter:
     """An X display that passes everything to the real one, noting the server
-    grabs and the writes that name the agent's records."""
+    grabs and the writes that name the agent's records. With `xwayland`, it says
+    it has the extension XWayland names itself with."""
 
-    def __init__(self, env, number=98):
+    def __init__(self, env, number=98, xwayland=False):
+        self.xwayland = xwayland
         self.grabs = self.writes = 0
         listed = subprocess.check_output(["xauth", "-f", env["XAUTHORITY"], "list"], text=True, timeout=5)
         subprocess.run(["xauth", "-f", env["XAUTHORITY"], "add", f":{number}", ".", listed.split()[2]],
@@ -511,6 +513,9 @@ class GrabCounter:
                     break
                 self.grabs += pending[0] == 36
                 pending = pending[size:]
+            if self.xwayland:
+                # Ask about an extension the server does have, at the same length.
+                data = data.replace(b"\x08\0\0\0XWAYLAND", b"\x06\0\0\0XFIXES\0\0")
             server.sendall(data)
 
     def close(self):
@@ -1187,6 +1192,29 @@ def check_modifiers(env, work):
         watcher.wait(timeout=5)
         assert locks <= {"0"}, f"the agent locked modifiers under a group toggle: {locks}"
         print("a layout toggle gets no added modifier")
+
+        # XWayland's compositor overwrites the modifiers under a held Shift.
+        # Another client letting go of the key does the same to the state.
+        load(original)
+        counter = GrabCounter(env, 97, xwayland=True)
+        try:
+            stream = Stream(env, target.xid, command=[
+                BLOOD_AGENT, "--display", counter.display, "--window", str(target.xid), "--allow-input"],
+                allow_input=True)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            xdotool("windowfocus", "--sync", str(target.xid))
+            send(stream, "KeyPress", key(shift, 1))
+            assert send(stream, "KeyPress", key(0x61, 1)) == 1
+            send(stream, "KeyRelease", key(0x61, 0))
+            xdotool("keyup", "Shift_L")
+            assert send(stream, "KeyPress", key(0x61, 1)) == 1, "an overwritten Shift was not restored"
+            send(stream, "KeyRelease", key(0x61, 0))
+            stream.send(INPUT, payload=key(shift, 0))
+            assert stream.close() == 0
+        finally:
+            counter.close()
+        print("under XWayland a held modifier is checked at every event")
 
         # What one modifier press showed is checked again by the next.
         load(original)

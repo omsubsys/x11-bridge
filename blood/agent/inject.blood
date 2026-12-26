@@ -56,6 +56,9 @@ pub struct Injector {
     priv xkb: u8
     /// The last XTEST modifier key pressed alone set its modifier, as on Xorg.
     priv xtest_sets: bool
+    /// Under XWayland the compositor overwrites the modifiers whenever the
+    /// desktop's own change, so each event is checked whatever XTEST sets.
+    priv xwayland: bool
     /// Owns this transport's records on the server.
     priv owner: u32
     priv keys: Vec<Held>
@@ -75,7 +78,7 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, owner: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
@@ -84,7 +87,7 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     // An agent that was killed may have left input held or a key not repeating.
     let owner = x11.create_hidden_window(mut d)?
     x11.recover_input(mut d, xtest)?
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, owner: owner, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: x11.is_xwayland(mut d), owner: owner, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -429,7 +432,7 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     }
     // A modifier pressed alone shows whether XTEST sets modifiers, unless it was
     // already in effect. Judging each one again undoes a wrong reading.
-    let watch = modifiers != 0 && alone
+    let watch = modifiers != 0 && alone && !i.xwayland
     let before = if watch { x11.effective_modifiers(mut d, i.xkb)? } else { 0u8 }
     i.send(mut d, KEY_PRESS, keycode, 0, 0)?
     if watch && (before & modifiers) == 0 {

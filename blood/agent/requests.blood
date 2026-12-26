@@ -51,6 +51,15 @@ pub fn fake_input(mut d: Display, xtest: u8, kind: u8, detail: u8, x: i16, y: i1
     }
 }
 
+/// Whether the server is XWayland, 23.1 or later, which names itself with an
+/// extension.
+pub fn is_xwayland(mut d: Display) -> bool needs { std.os.Libc } {
+    let _ = query_extension(mut d, "XWAYLAND") catch {
+        Unavailable { .. } => return false
+    }
+    true
+}
+
 /// XWayland 26.1 and later leave the modifiers to the Wayland compositor: a
 /// modifier key sent through XTEST arrives but changes no state. XKB can still
 /// lock a modifier, so these requests bracket one input event with a lock.
