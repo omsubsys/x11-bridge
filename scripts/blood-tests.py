@@ -1538,6 +1538,18 @@ def check_hyprland(env, work):
         assert actions() == [f"resize {target.xid} {width}.00 150.00"], (raw, actions())
     odd = kept
 
+    # Hyprland ignores a title of another type and takes WM_NAME.
+    server_query(env, (
+        "x.XInternAtom.restype=c.c_ulong; a=lambda n: c.c_ulong(x.XInternAtom(d,n,0)); "
+        f"w=c.c_ulong({target.xid}); "
+        "x.XChangeProperty(d,w,a(b'_NET_WM_NAME'),a(b'CARDINAL'),8,0,b'junk',4); "
+        "x.XChangeProperty(d,w,a(b'WM_NAME'),a(b'STRING'),8,0,b'plain',5); x.XSync(d,0)"))
+    mode("ok")
+    now = place(target.xid)
+    describe([(1, pid, "junk", now), (target.xid, pid, "plain", now)])
+    resize(stream, 224, 150)
+    assert actions() == [f"resize {target.xid} 224.00 150.00"], actions()
+
     # Only the newest of several waiting resizes is carried out.
     mode("slow")
     for width in range(231, 240):
