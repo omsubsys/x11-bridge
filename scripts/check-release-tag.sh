@@ -13,9 +13,12 @@ fail() {
 version=$(git show "$commit:blood/agent/package.blood" | sed -n 's/^    version: "\(.*\)"$/\1/p')
 [ -n "$version" ] || fail "cannot read the agent version"
 case "$tag" in
-    "v$version") flags= ;;
-    "v$version"-?*) flags=--prerelease ;;
+    "v$version" | "v$version"-?*) ;;
     *) fail "tag $tag does not match agent version $version" ;;
+esac
+case "$tag" in
+    *-*) flags=--prerelease ;;
+    *) flags= ;;
 esac
 
 # Ask the remote: the tag can have moved since this run began. An annotated
