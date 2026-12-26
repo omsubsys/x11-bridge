@@ -523,11 +523,13 @@ def mouse_drag(app, start, end):
     move_mouse(app, start)
     time.sleep(0.2)
     send_to_devices("button 272 1")
-    time.sleep(0.2)
-    move_mouse(app, ((start[0] + end[0]) // 2, start[1]))
-    move_mouse(app, end)
-    time.sleep(0.2)
-    send_to_devices("button 272 0")
+    try:
+        time.sleep(0.2)
+        move_mouse(app, ((start[0] + end[0]) // 2, start[1]))
+        move_mouse(app, end)
+        time.sleep(0.2)
+    finally:
+        send_to_devices("button 272 0")
 
 
 def xtest_drag(app, start, end):
@@ -568,8 +570,8 @@ def compare_drags(desk, entry, span, selected):
         if parked:
             # Off the window, in the gap at the edge of the screen.
             lua('hl.config({input = {accel_profile = "flat", sensitivity = 0}})')
-            for _ in range(120):
-                send_to_devices("move 0 24", "move 1 24")
+            send_to_devices(*["move 0 24", "move 1 24"] * 120)
+            time.sleep(0.05 * 240 + 0.5)  # until all of it has been typed
             steady(lambda: hyprctl("cursorpos"), "the cursor to reach the corner")
         clear_selection()
         print(f"       desktop cursor at {hyprctl('cursorpos')}, window at {geometry(app.xid)}, drag {start} to {end}")
@@ -649,7 +651,8 @@ def drags_select_in_gtk(desk):
     stream.click(x, y)
     stream.type("selectme")
     until(lambda: app.records("entry") and app.records("entry")[-1]["text"] == "selectme", "the text", 4)
-    stream.drag((x - 116, y), (x + 100, y))
+    # Both ends are inside the entry: a press outside it selects nothing.
+    stream.drag((x - 110, y), (x + 100, y))
     steady(lambda: app.records("entry"), "the selection")
     entry = app.records("entry")[-1]
     assert entry["selected"] == "selectme", (entry, app.records("entrypointer")[-8:])
@@ -1432,7 +1435,7 @@ def probe_classic():
 
 
 def run(name, function, results):
-    if ONLY and not any(part in name for part in ONLY):
+    if ONLY and not any(part in name for part in ONLY + ["first_key_of_the_session"]):
         return
     desk = Desk()
     try:
@@ -1445,6 +1448,17 @@ def run(name, function, results):
         print("    " + traceback.format_exc().strip()[-1200:].replace("\n", "\n    "), flush=True)
     finally:
         desk.close()
+
+
+def first_key_of_the_session(desk):
+    """Xwayland 24.1 loses the first XTEST key it is ever sent, whoever sends it,
+    so one is spent before the checks, and what became of it is reported."""
+    app = desk.open("xterm-test.desktop")
+    focus(app.client)
+    output("xdotool", "type", "--delay", "50", "ab")
+    typed = steady(lambda: app.log().split(b"\n", 1)[1], "the keys", 0.5)
+    print(f"    XTEST typed a then b; the terminal got {typed}", flush=True)
+    assert typed.endswith(b"b"), typed
 
 
 def main():
@@ -1466,6 +1480,7 @@ def main():
     print("config errors:", hyprctl("configerrors") or "none")
     print("DISPLAY", os.environ["DISPLAY"], sorted(os.listdir("/tmp/.X11-unix")), output("xprop", "-root", "_NET_SUPPORTING_WM_CHECK"))
     results = []
+    run("first_key_of_the_session_known_behaviour", first_key_of_the_session, results)
     for function in CHECKS:
         run(function.__name__, function, results)
     for scale, forced in ((1, True), (1.5, False), (1.5, True), (2, False), (2, True)):
