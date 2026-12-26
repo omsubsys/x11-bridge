@@ -1854,6 +1854,26 @@ def check_click_focus(env, work, wm):
 
         wm.send_signal(signal.SIGCONT)
         set_focus(env, target.xid)
+        stream = desktop()
+        stream.send(INPUT, payload=motion(50, 60))
+        processed(stream)
+        # The focus loss and the press are both waiting when the agent wakes.
+        stream.process.send_signal(signal.SIGSTOP)
+        unfocus()
+        mode("ok")
+        stream.send(INPUT, payload=button(1, 1))
+        stream.process.send_signal(signal.SIGCONT)
+        processed(stream)
+        time.sleep(0.2)
+        processed(stream)
+        assert button_down(env, 1), "an earlier focus loss released a new press"
+        assert calls() == 1 and get_focus(env) == target.xid, log.read_text()
+        stream.send(INPUT, payload=button(1, 0))
+        assert stream.close() == 0
+        print("a focus loss still queued does not release the next press")
+
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
         stream = attach()
         unfocus()
         stream.send(INPUT, payload=motion(50, 60))

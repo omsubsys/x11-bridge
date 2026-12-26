@@ -111,12 +111,11 @@ priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.
     true
 }
 
-/// Validate and inject under one server grab, so no other X client can change
-/// focus or stacking in between. Closing the connection drops the grab.
-pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+/// What has to happen before the server grab. False when nothing is left to do.
+pub fn Injector.prepare(mut i: Injector, mut d: x11.Display, input: protocol.Input) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     if input is .ReleaseAll {
         i.release(mut d)?
-        return
+        return false
     }
     if i.desktop && i.buttons.is_empty() && i.compositor.present() {
         if input is .Button { button, pressed } {
@@ -124,10 +123,7 @@ pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input
             if pressed && button <= 3 { i.present(mut d)? }
         }
     }
-    x11.grab_server(mut d)?
-    let applied = try { i.apply_grabbed(mut d, input)? }
-    x11.ungrab_server(mut d)?
-    applied?
+    true
 }
 
 /// Ask the compositor to raise and focus the window when a click would miss it,
@@ -161,7 +157,10 @@ priv fn pause(ms: i32) needs { std.os.Libc } {
     }
 }
 
-priv fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
+/// Validate and inject. The caller holds the server grab, so no other X client
+/// can change focus or stacking in between, and has handled the events from
+/// before it. Closing the connection drops the grab.
+pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
     let focused = i.has_focus(mut d)?
     if !focused && (!i.desktop || input is .Key { .. }) {
         i.lose_focus(mut d)?
