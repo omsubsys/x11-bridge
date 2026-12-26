@@ -1108,11 +1108,11 @@ def check_stream_errors(env, spawn):
 class Watch:
     """A desktop operation that prints one window identity per line."""
 
-    def __init__(self, env, *args, blocked=()):
+    def __init__(self, env, *args, blocked=(), **options):
         self.process = subprocess.Popen(
             [BLOOD_AGENT, "--desktop", *args], env=env,
             preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, blocked),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.pending = b""
 
     def window(self, timeout=15):
@@ -1917,6 +1917,59 @@ def check_appimage(env, home, entry, rejected, attach):
         server.wait(timeout=5)
 
 
+def children_of(pid):
+    """The process IDs and states of a process's children, zombies included."""
+    found = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[1]) == pid:
+            found.append((int(stat.parent.name), fields[0]))
+    return found
+
+
+def alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def check_launching(env, work):
+    """What launching leaves behind: processes, descriptors and hangs."""
+    home, tools = Path(work, "launching"), Path(work, "launching/tools")
+    applications = home / "data/applications"
+    applications.mkdir(parents=True)
+    tools.mkdir()
+    env = dict(env, XDG_DATA_HOME=str(home / "data"), XDG_DATA_DIRS="/nowhere")
+    token = "ef" * 16
+    report = home / "descriptors"
+    script = home / "app"
+    script.write_text(f"#!/bin/sh\nls -l /proc/$$/fd > {report}\n"
+                      "exec xev -name blood-reaped -geometry 200x150+300+200\n")
+    script.chmod(0o755)
+    (applications / "bus.desktop").write_text(
+        f"[Desktop Entry]\nType=Application\nName=Bus\nDBusActivatable=true\nExec={script}\n")
+    (applications / "stuck.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Stuck\nExec=true\n")
+
+    # Closing a D-Bus application leaves no zombie while the agent runs on.
+    bus = Watch(env, "launch", token, "bus.desktop")
+    xid = bus.window()
+    assert xid and children_of(bus.process.pid), "nothing was launched"
+    subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5,
+                   stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 2.5
+    while children_of(bus.process.pid):
+        assert time.monotonic() < deadline, f"left behind: {children_of(bus.process.pid)}"
+        time.sleep(0.05)
+    assert bus.process.poll() is None, "the agent ended before the check"
+    assert bus.finish()[0] == 0
+    print("a closed D-Bus application is reaped")
+
+
 def spawn_logged(env, command, path):
     with open(path, "wb") as output:
         return subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -1992,6 +2045,7 @@ def main():
         check_desktop(env, spawn, work)
         check_hyprland(env, work)
         check_app_owners(env, work)
+        check_launching(env, work)
         check_click_focus(env, work, wm)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):

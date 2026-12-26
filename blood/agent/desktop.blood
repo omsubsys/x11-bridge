@@ -7,6 +7,10 @@ const POLL_MS: i32 = 250
 const FIRST_WINDOW_NS: u64 = 20_000_000_000
 const LAST_WINDOW_NS: u64 = 3_000_000_000
 const EINTR: i32 = 4
+// waitid: one process, only if it has already exited.
+const P_PID: i32 = 1
+const WNOHANG: i32 = 1
+const WEXITED: i32 = 4
 /// Marks every process started by one launch, so its windows can be recognised.
 const MARKER: str = "X11_BRIDGE_LAUNCH_ID"
 
@@ -69,14 +73,15 @@ priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails
 }
 
 /// Start an application so that it opens X11 windows this launch can recognise.
-priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) needs { std.sys.Env, std.sys.Process } fails { stream.Stopped } {
+/// Returns the process left running, if any, which this one has to reap.
+priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process } fails { stream.Stopped } {
     let env = spawn.environment()
     spawn.set(mut env, MARKER, token)
     if owner.browser() is .Some(argv) {
-        spawn.detach(argv, env) catch {
+        let pid = spawn.detach(argv, env) catch {
             std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start Chromium" }
         }
-        return
+        return .Some(pid)
     }
     spawn.set(mut env, "GDK_BACKEND", "x11")
     spawn.set(mut env, "QT_QPA_PLATFORM", "xcb")
@@ -89,16 +94,26 @@ priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) needs {
             // of the application. A private bus keeps it in this launch.
             let argv: Vec<str> = ["dbus-run-session", "--"]
             for arg in command { argv.push(arg.clone()) }
-            spawn.detach(argv, env) catch {
+            let pid = spawn.detach(argv, env) catch {
                 std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start dbus-run-session" }
             }
-            return
+            return .Some(pid)
         }
     }
     let started = spawn.run(["gio", "launch", app.path.clone()], env) catch {
         std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
     }
     if !started { fail stream.Stopped { reason: "GIO could not launch the desktop entry." } }
+    .None
+}
+
+/// Collect a launched process that has exited, so that it does not stay a zombie.
+priv fn reap(pid: u32) needs { std.sys.ProcSys } {
+    let info = std.sys.WaitSigInfo.zero()
+    // Once it is collected, later calls find no such child.
+    let _ = std.sys.ProcSys.waitid(P_PID, pid, mut info, WEXITED | WNOHANG) catch {
+        std.os.Errno { .. } => return
+    }
 }
 
 /// The process inherited this launch's marker.
@@ -217,7 +232,7 @@ priv fn consumer_left() -> bool needs { std.os.Libc } {
 
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
-priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, launched: Option<u32>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let owners = Vec.new<u32>()
     for window in initial {
         if x11.owner_pid(mut d, res, window)? is .Some(pid) { owners.push(pid) }
@@ -237,6 +252,7 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
     let appeared = known.len() > 0
     let empty_since = std.sys.Clock.now()
     loop {
+        if launched is .Some(pid) { reap(pid) }
         let current = Vec.new<u32>()
         for window in x11.top_level_windows(mut d)? {
             let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
@@ -270,8 +286,9 @@ priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) 
     let app = find_app(id)?
     let owner = persistent.of(app)?
     let existing = if reuse { existing_windows(mut d, res, app, owner)? } else { Vec.new<u32>() }
+    let launched: Option<u32> = .None
     if existing.is_empty() {
-        start_app(app, owner, token)?
+        launched = start_app(app, owner, token)?
     } else if owner.special() {
         // Every window of the profile or image belongs to the application, so
         // the watch announces them all.
@@ -279,7 +296,7 @@ priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) 
     } else {
         announce(existing[existing.len() - 1])?
     }
-    watch(mut d, res, token, existing, .Some(owner))?
+    watch(mut d, res, token, existing, .Some(owner), launched)?
 }
 
 /// Stream a window after checking that it belongs to this launch, or to the
@@ -349,7 +366,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } 
         x11.Unavailable { .. } => fail stream.Stopped { reason: "XRes 1.2 is required to identify the launched process" }
     }
     if action == "watch" {
-        watch(mut d, res, token, [], .None)?
+        watch(mut d, res, token, [], .None, .None)?
     } else if window != 0 {
         attach(mut d, res, token, window, if extra == 2 { .Some(args[3].clone()) } else { .None })?
     } else {
