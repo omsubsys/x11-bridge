@@ -470,10 +470,12 @@ def reported(stream, what):
 class GrabCounter:
     """An X display that passes everything to the real one, noting the server
     grabs and the writes that name the agent's records. With `xwayland`, it says
-    it has the extension XWayland names itself with."""
+    it has the extension XWayland names itself with. `before_grab` runs while a
+    grab is on its way to the server."""
 
-    def __init__(self, env, number=98, xwayland=False):
+    def __init__(self, env, number=98, xwayland=False, before_grab=None):
         self.xwayland = xwayland
+        self.before_grab = before_grab
         self.grabs = self.writes = 0
         listed = subprocess.check_output(["xauth", "-f", env["XAUTHORITY"], "list"], text=True, timeout=5)
         subprocess.run(["xauth", "-f", env["XAUTHORITY"], "add", f":{number}", ".", listed.split()[2]],
@@ -511,7 +513,10 @@ class GrabCounter:
                 size = struct.unpack_from("<H", pending, 2)[0] * 4
                 if size == 0 or len(pending) < size:
                     break
-                self.grabs += pending[0] == 36
+                if pending[0] == 36:
+                    self.grabs += 1
+                    if self.before_grab:
+                        self.before_grab()
                 pending = pending[size:]
             if self.xwayland:
                 # Ask about an extension the server does have, at the same length.
@@ -1082,6 +1087,32 @@ def modifiers(env):
         "x.XkbGetState(d,0x100,s); print(s[6], s[9])")).split()))
 
 
+def records(env):
+    """The agent's records on the root window."""
+    return server_query(env, (
+        "x.XListProperties.restype=c.POINTER(c.c_ulong); x.XGetAtomName.restype=c.c_char_p; "
+        "x.XGetAtomName.argtypes=[c.c_void_p,c.c_ulong]; n=c.c_int(); "
+        "a=x.XListProperties(d,c.c_ulong(x.XDefaultRootWindow(d)),c.byref(n)); "
+        "s=[x.XGetAtomName(d,a[i]).decode() for i in range(n.value)]; "
+        "print(*[i for i in s if i.startswith('_X11_BRIDGE_')])")).split()
+
+
+# Another agent that is alive and has just made these records its own.
+RECORD_OWNER = """
+import ctypes as c, sys, time
+x = c.CDLL('libX11.so.6')
+x.XOpenDisplay.restype = c.c_void_p
+x.XInternAtom.restype = x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+window = c.c_ulong(x.XCreateSimpleWindow(d, c.c_ulong(x.XDefaultRootWindow(d)), 0, 0, 1, 1, 0, 0, 0))
+for name in sys.argv[1:]:
+    x.XSetSelectionOwner(d, c.c_ulong(x.XInternAtom(d, name.encode(), 0)), window, c.c_ulong(0))
+x.XSync(d, 0)
+print('owned', flush=True)
+time.sleep(60)
+"""
+
+
 def repeating_keys(env):
     """Which keys the server repeats while they are held."""
     return server_query(env, (
@@ -1320,29 +1351,101 @@ def check_modifiers(env, work):
         print("the next agent restores the repeat a killed agent turned off")
         assert stream.close() == 0
 
+        def keycode_of(keysym):
+            return int(server_query(env, "x.XKeysymToKeycode.restype=c.c_ubyte; "
+                                         f"print(x.XKeysymToKeycode(d,c.c_ulong({keysym})))"))
+
         def killed_holding():
-            """An agent killed while it holds Shift and button 3."""
+            """An agent killed while it holds 'a', Shift and button 3."""
             stream = connect()
             send(stream, "MotionNotify", motion(30, 40))
+            # 'a' goes first: pressed under Shift it would be kept from repeating.
+            send(stream, "KeyPress", key(0x61, 1))
             send(stream, "KeyPress", key(shift, 1))
-            code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+            codes = [keycode_of(0x61), keycode_of(shift)]
             send(stream, "ButtonPress", button(3, 1))
+            held = lambda: [key_down(env, code) for code in codes] + [button_down(env, 3)]
             # A live agent's input is left alone.
             other = connect()
             assert other.close() == 0
-            assert key_down(env, code) and button_down(env, 3), "a live agent's input was released"
+            assert all(held()), "a live agent's input was released"
             stream.process.kill()
             stream.process.wait(timeout=5)
             stream.close()
-            assert key_down(env, code) and button_down(env, 3), "nothing was left held"
-            return code
+            assert all(held()), "nothing was left held"
+            return held
 
-        code = killed_holding()
+        held = killed_holding()
+        presses = lambda: len(target.records("KeyPress"))
+        count = presses()
+        settle(lambda: presses() > count + 5, "the server did not repeat the key left down")
         stream = connect()
-        settle(lambda: not key_down(env, code) and not button_down(env, 3),
-               "a killed agent's Shift or button stayed down")
+        settle(lambda: not any(held()), "a killed agent's key or button stayed down")
+        time.sleep(0.3)
+        count = presses()
+        time.sleep(1.2)
+        assert presses() == count, "the repeat went on"
+        assert records(env) == [], records(env)
         assert stream.close() == 0
         print("the next agent releases what a killed agent held")
+
+        # A record taken over before the grab arrives is left alone.
+        held = killed_holding()
+        left = records(env)
+        assert len(left) == 3, left
+        owners = []
+
+        def take_over():
+            owners.append(subprocess.Popen([sys.executable, "-I", "-c", RECORD_OWNER, *left], env=env,
+                                           stdout=subprocess.PIPE, text=True))
+            assert owners[-1].stdout.readline().strip() == "owned"
+
+        counter = GrabCounter(env, before_grab=take_over)
+        try:
+            stream = Stream(env, target.xid, command=[
+                BLOOD_AGENT, "--display", counter.display, "--window", str(target.xid), "--allow-input"],
+                allow_input=True)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            assert stream.close() == 0
+            assert owners, "recovery did not grab"
+            assert all(held()) and records(env) == left, "input another agent had taken over was released"
+        finally:
+            counter.close()
+            for owner in owners:
+                owner.kill()
+                owner.wait(timeout=5)
+        stream = connect()
+        settle(lambda: not any(held()), "input stayed down")
+        assert stream.close() == 0
+        print("what is owned again by the time of the grab is left alone")
+
+        # A record that outlived its key would lift that key for whoever holds
+        # it next.
+        stream = connect()
+        send(stream, "MotionNotify", motion(30, 40))
+        names = [f"_X11_BRIDGE_KEY_{keycode_of(0x61)}", f"_X11_BRIDGE_KEY_{keycode_of(shift)}",
+                 "_X11_BRIDGE_BUTTON_3"]
+
+        def hold():
+            send(stream, "KeyPress", key(0x61, 1))
+            send(stream, "KeyPress", key(shift, 1))
+            send(stream, "ButtonPress", button(3, 1))
+            assert sorted(records(env)) == sorted(names), records(env)
+
+        hold()
+        for kind, payload, gone in (("KeyRelease", key(0x61, 0), names[0]),
+                                    ("ButtonRelease", button(3, 0), names[2]),
+                                    ("KeyRelease", key(shift, 0), names[1])):
+            send(stream, kind, payload)
+            settle(lambda: gone not in records(env), f"{gone} outlived the release")
+        hold()
+        stream.send(PAUSE)
+        settle(lambda: records(env) == [], "a record outlived the release of all input")
+        stream.send(RESUME)
+        stream.frame()
+        assert stream.close() == 0
+        print("no record outlives what it stands for")
 
         def started_through(counter):
             try:
@@ -1359,6 +1462,9 @@ def check_modifiers(env, work):
         grabs, writes = started_through(GrabCounter(env))
         assert grabs == 0, f"startup grabbed the server with nothing to undo ({grabs})"
         assert 0 < writes <= 8, f"records were asked for in {writes} writes"
+        # Every name exists from the start, so none shows what was typed.
+        assert server_query(env, "x.XInternAtom.restype=c.c_ulong; "
+                                 "print(x.XInternAtom(d,b'_X11_BRIDGE_KEY_200',1) != 0)") == "True"
         killed_holding()
         grabs, _ = started_through(GrabCounter(env))
         assert grabs == 1, f"recovery took {grabs} grabs"
@@ -1378,11 +1484,23 @@ def check_modifiers(env, work):
         send(stream, "KeyPress", key(0xff7f, 1))
         send(stream, "KeyPress", key(0xff14, 1))
         assert send(stream, "KeyPress", key(0x62, 1)) == 0, "a lock key became a modifier"
+        assert len(records(env)) == 3, f"a held lock key went unrecorded: {records(env)}"
         for keysym in (0x62, 0xff14, 0xff7f):
             send(stream, "KeyRelease", key(keysym, 0))
         load(emulated)
         xdotool("windowfocus", "--sync", str(target.xid))
         print("Num Lock and Scroll Lock keys add no modifier")
+
+        # A Shift already in effect when ours goes down says nothing about XTEST.
+        assert stream.close() == 0
+        stream = connect()
+        lock_modifiers(env, 1, 1)
+        send(stream, "KeyPress", key(shift, 1))
+        lock_modifiers(env, 1, 0)
+        assert send(stream, "KeyPress", key(0x61, 1)) == 1, "a Shift in effect was taken for XTEST's"
+        send(stream, "KeyRelease", key(0x61, 0))
+        send(stream, "KeyRelease", key(shift, 0))
+        print("a modifier already in effect is not judged")
 
         # Locks that are not ours stay: Caps Lock, Num Lock and Shift.
         for bit in (2, 0x10, 1):
@@ -1429,6 +1547,9 @@ def check_modifiers(env, work):
             stream.process.stderr.close()
             found = modifiers(env)
             assert found == (0, 0), f"attempt {attempt}: SIGKILL left {found}"
+            code = keycode_of(0x61)
+            if key_down(env, code):
+                assert f"_X11_BRIDGE_KEY_{code}" in records(env), f"attempt {attempt}: down and unrecorded"
             xdotool("keyup", str(keycode[shift]), "keyup", "a")
         print("SIGKILL leaves no modifier locked")
     finally:

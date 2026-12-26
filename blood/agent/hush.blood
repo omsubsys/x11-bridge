@@ -1,9 +1,11 @@
 namespace x11
 
 // What an agent leaves on the server while it runs is recorded there, so a later
-// agent can undo it after this one is killed: modifiers and buttons held down,
-// and keys whose repeat is off. Each has a root property as the record and a
-// selection of the same name, which the server drops with the client that owns it.
+// agent can undo it after this one is killed: keys and buttons held down, and
+// keys whose repeat is off. Each has a root property as the record and a
+// selection of the same name, which the server drops with the client that owns
+// it. A record goes when what it stands for is undone, and every name is created
+// at startup, so neither tells anyone what was typed.
 
 const CARDINAL: u32 = 6
 
@@ -11,88 +13,81 @@ const CARDINAL: u32 = 6
 @derive(Copy)
 pub enum Record {
     Button
-    Modifier
+    Key
     Hushed
 }
 
 priv fn record_name(kind: Record, number: u64) -> str {
     match kind {
         .Button => "_X11_BRIDGE_BUTTON_$number"
-        .Modifier => "_X11_BRIDGE_KEY_$number"
+        .Key => "_X11_BRIDGE_KEY_$number"
         .Hushed => "_X11_BRIDGE_HUSHED_$number"
     }
 }
 
-/// Record something as `owner`'s doing, before it is done.
-pub fn record(mut d: Display, owner: u32, kind: Record, number: u8) needs { std.os.Libc } fails { Unavailable } {
-    let atom = intern_atom(mut d, record_name(kind, number.to_u64()))?
-    let together = request(22, 0, [owner, atom, 0])
+/// The atom of every record: five buttons, then each keycode held, then hushed.
+pub struct Names {
+    priv first: u64
+    priv keys: u64
+    priv atoms: Vec<u32>
+}
+
+/// The names of a transport that never holds anything.
+pub fn no_names() -> Names {
+    Names { first: 0, keys: 0, atoms: Vec.new<u32>() }
+}
+
+pub fn Names.atom(n: Names, kind: Record, number: u8) -> u32 {
+    match kind {
+        .Button => n.atoms[number.to_u64() - 1]
+        .Key => n.atoms[5 + number.to_u64() - n.first]
+        .Hushed => n.atoms[5 + n.keys + number.to_u64() - n.first]
+    }
+}
+
+/// Record something as `owner`'s doing, in the write that does it. The owner
+/// comes last and goes first, so a record never looks abandoned while the agent
+/// that made it, or one dropping the same record, is still at work.
+pub fn Batch.record(mut b: Batch, root: u32, owner: u32, atom: u32) {
     // A one-byte property.
-    let property = request(18, 0, [d.root, atom, CARDINAL, 8, 1, 1])
-    together.push_bytes(property.view_of())
-    if checked_together(mut d, mut together, 2)? != 0 {
-        fail Unavailable {}
-    }
+    b.add(request(18, 0, [root, atom, CARDINAL, 8, 1, 1]))
+    b.add(request(22, 0, [owner, atom, 0]))
 }
 
-/// Drop a record, after what it stands for has been undone.
-pub fn forget(mut d: Display, kind: Record, number: u8) needs { std.os.Libc } fails { Unavailable } {
-    let atom = intern_atom(mut d, record_name(kind, number.to_u64()))?
-    let together = request(19, 0, [d.root, atom])
-    let disown = request(22, 0, [0, atom, 0])
-    together.push_bytes(disown.view_of())
-    if checked_together(mut d, mut together, 2)? != 0 {
-        fail Unavailable {}
-    }
+/// Drop a record, in the write that undoes what it stands for.
+pub fn Batch.forget(mut b: Batch, root: u32, atom: u32) {
+    b.add(request(22, 0, [0, atom, 0]))
+    b.add(request(19, 0, [root, atom]))
 }
 
-/// Turn the server's repeat of one key off, and record it as `owner`'s doing.
-/// One write carries it all, so a kill cannot leave the key off unrecorded.
-pub fn hush_key(mut d: Display, owner: u32, keycode: u8) needs { std.os.Libc } fails { Unavailable } {
-    let atom = intern_atom(mut d, record_name(.Hushed, keycode.to_u64()))?
-    let together = request(22, 0, [owner, atom, 0])
-    // A one-byte property, then ChangeKeyboardControl with auto-repeat off.
-    let property = request(18, 0, [d.root, atom, CARDINAL, 8, 1, 1])
-    together.push_bytes(property.view_of())
-    let off = request(102, 0, [0xc0, keycode.to_u32(), 0])
-    together.push_bytes(off.view_of())
-    if checked_together(mut d, mut together, 3)? != 0 {
-        fail Unavailable {}
-    }
+/// ChangeKeyboardControl with the key and auto-repeat mode.
+pub fn Batch.repeat(mut b: Batch, keycode: u8, on: bool) {
+    b.add(request(102, 0, [0xc0, keycode.to_u32(), if on { 1u32 } else { 0u32 }]))
 }
 
-/// Turn the repeat of a hushed key back on and drop its record.
-pub fn unhush_key(mut d: Display, keycode: u8) needs { std.os.Libc } fails { Unavailable } {
-    let atom = intern_atom(mut d, record_name(.Hushed, keycode.to_u64()))?
-    let together = request(102, 0, [0xc0, keycode.to_u32(), 1])
-    let property = request(19, 0, [d.root, atom])
-    together.push_bytes(property.view_of())
-    let disown = request(22, 0, [0, atom, 0])
-    together.push_bytes(disown.view_of())
-    if checked_together(mut d, mut together, 3)? != 0 {
-        fail Unavailable {}
-    }
-}
-
-/// The atom of each name that has one, else 0, all asked for in one write.
-priv fn existing_atoms(mut d: Display, names: Vec<str>) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
-    let together = std.bytes.Bytes.new()
+/// The atom of each name, all asked for in one write.
+priv fn intern_atoms(mut d: Display, names: Vec<str>) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
+    let queries = batch()
     for name in names {
-        let query = intern_atom_request(name.clone(), true)
-        together.push_bytes(query.view_of())
-        let _ = bump_sequence(mut d)
+        queries.add(intern_atom_request(name.clone(), false))
     }
-    write_all_raw(d.fd, together.view_of())?
+    let replies = queries.send(mut d)?
+    if replies.len() != names.len() { fail Unavailable {} }
     let atoms = Vec.new<u32>()
-    while atoms.len() < names.len() {
-        let .Some(reply) = next_packet(mut d, -1)? else { fail Unavailable {} }
-        let kind = reply.byte(0)
-        if kind == 0u8 { fail Unavailable {} }
-        if kind == 1u8 {
-            atoms.push(std.bytes.load_u32_le(reply.view_of(), 8))
-        } else {
-            d.events.push(reply)
-        }
+    for reply in replies.view_of() {
+        atoms.push(std.bytes.load_u32_le(reply.view_of(), 8))
+    }
+    atoms
+}
+
+/// The atoms of the root window's properties.
+priv fn root_properties(mut d: Display) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(21, 0, [d.root]))? else { fail Unavailable {} }
+    let count = std.bytes.load_u16_le(reply.view_of(), 8).to_u64()
+    if reply.len() < 32 + count * 4 { fail Unavailable {} }
+    let atoms = Vec.new<u32>()
+    for n in 0..count {
+        atoms.push(std.bytes.load_u32_le(reply.view_of(), 32 + n * 4))
     }
     atoms
 }
@@ -112,47 +107,49 @@ priv struct Left {
 }
 
 /// Release what a killed agent left held, then restore the repeat it turned off.
-/// The server is grabbed only when there is something to undo.
-pub fn recover_input(mut d: Display, xtest: u8) needs { std.os.Libc } fails { Unavailable } {
+/// The server is grabbed only when there is something to undo. Returns the names
+/// for this transport's own records.
+pub fn recover_input(mut d: Display, xtest: u8) -> Names needs { std.os.Libc } fails { Unavailable } {
     let records = Vec.new<Left>()
-    let names = Vec.new<str>()
+    let wanted = Vec.new<str>()
     // Releases come first, so that a repeat is not restored under a held key.
     for button in 1u8..6u8 {
         records.push(Left { kind: .Button, number: button, atom: 0 })
-        names.push(record_name(.Button, button.to_u64()))
+        wanted.push(record_name(.Button, button.to_u64()))
     }
-    for kind in [Record.Modifier, Record.Hushed] {
-        for keycode in d.min_keycode.to_u64()..d.max_keycode.to_u64() + 1 {
+    let first = d.min_keycode.to_u64()
+    let keys = d.max_keycode.to_u64() + 1 - first
+    for kind in [Record.Key, Record.Hushed] {
+        for keycode in first..first + keys {
             records.push(Left { kind: kind, number: keycode.to_u8(), atom: 0 })
-            names.push(record_name(kind, keycode))
+            wanted.push(record_name(kind, keycode))
         }
     }
-    // An atom that does not exist was never used to record anything.
-    let atoms = existing_atoms(mut d, names)?
+    let atoms = intern_atoms(mut d, wanted)?
+    let present = root_properties(mut d)?
     let left = Vec.new<Left>()
     for n in 0..records.len() {
-        if atoms[n] != 0 && abandoned(mut d, atoms[n])? {
+        if present.contains(atoms[n]) && abandoned(mut d, atoms[n])? {
             left.push(Left { kind: records[n].kind, number: records[n].number, atom: atoms[n] })
         }
     }
-    if left.is_empty() { return }
+    let names = Names { first: first, keys: keys, atoms: atoms }
+    if left.is_empty() { return names }
     // Under the grab, no live agent is between recording and owning. A failure
     // ends the connection, which drops the grab.
     grab_server(mut d)?
     for found in left.view_of() {
         if !abandoned(mut d, found.atom)? { continue }
+        let undo = batch()
         match found.kind {
             // XTEST ButtonRelease and KeyRelease.
-            .Button => {
-                fake_input(mut d, xtest, 5, found.number, 0, 0)?
-                forget(mut d, found.kind, found.number)?
-            }
-            .Modifier => {
-                fake_input(mut d, xtest, 3, found.number, 0, 0)?
-                forget(mut d, found.kind, found.number)?
-            }
-            .Hushed => unhush_key(mut d, found.number)?
+            .Button => undo.input(d.root, xtest, 5, found.number, 0, 0)
+            .Key => undo.input(d.root, xtest, 3, found.number, 0, 0)
+            .Hushed => undo.repeat(found.number, true)
         }
+        undo.forget(d.root, found.atom)
+        let _ = undo.send(mut d)?
     }
     ungrab_server(mut d)?
+    names
 }
