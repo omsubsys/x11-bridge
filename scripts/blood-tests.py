@@ -1377,7 +1377,11 @@ hl = {
   get_windows = function() return state.windows end,
   dispatch = function(call) return call() end,
   dsp = {
-    focus = action("focus", function(xid) run("xdotool windowfocus --sync %d", xid) end),
+    focus = action("focus", function(xid)
+      -- "late": the focus change lands after the reply.
+      if mode == "late" then run("(sleep 0.1; xdotool windowfocus %d) >/dev/null 2>&1 &", xid)
+      else run("xdotool windowfocus --sync %d", xid) end
+    end),
     window = {
       float = action("float"),
       resize = action("resize", resize),
@@ -1578,6 +1582,190 @@ def check_hyprland(env, work):
     cover.stop()
     target.stop()
     print("Hyprland resizes, raises and fits windows, with a fallback")
+
+
+# Openbox without mouse bindings. Like Hyprland, it then leaves the focus alone
+# when a window is clicked through XTEST.
+NO_CLICK_FOCUS = """<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc"><mouse></mouse></openbox_config>
+"""
+
+
+def check_click_focus(env, work, wm):
+    """Under Hyprland a click gives an unfocused desktop window the keyboard."""
+    wm.terminate()
+    wm.wait(timeout=5)
+    state = Path(work, "click-focus")
+    state.mkdir()
+    Path(state, "hyprctl").write_text(HYPRCTL)
+    Path(state, "hyprctl").chmod(0o755)
+    Path(state, "rc.xml").write_text(NO_CLICK_FOCUS)
+    env = dict(env, PATH=f"{state}:{env['PATH']}", HYPR_TEST_DIR=str(state))
+    hyprland = dict(env, HYPRLAND_INSTANCE_SIGNATURE="test")
+    log = Path(state, "log")
+    token = "cd" * 16
+
+    def mode(name):
+        Path(state, "mode").write_text(name)
+        log.write_text("")
+
+    def calls():
+        return log.read_text().splitlines().count("call")
+
+    wm = spawn_logged(env, ["openbox", "--config-file", str(Path(state, "rc.xml"))],
+                      os.path.join(work, "openbox-click.log"))
+    target = other = None
+    try:
+        settle(lambda: b"window id #" in subprocess.run(
+            ["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env=env, capture_output=True,
+            timeout=3).stdout, "Openbox did not restart")
+        target = Events(dict(env, X11_BRIDGE_LAUNCH_ID=token), work, "blood-click", "200x150+300+200")
+        other = Events(env, work, "blood-elsewhere", "200x150+700+50")
+        settle(lambda: {target.xid, other.xid} <= set(client_list(env)), "windows are not managed")
+        time.sleep(0.5)
+        info = subprocess.check_output(["xwininfo", "-id", str(target.xid)], env=env, text=True, timeout=5)
+        x, y, width, height = (int(re.search(rf"{name}:\s+(-?\d+)", info).group(1)) for name in
+                               ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"))
+        Path(state, "state.lua").write_text(
+            "local monitor = {name = 'one', x = 0, y = 0, width = 4000, height = 4000, scale = 1, transform = 0}\n"
+            "return {monitors = {monitor}, forced = false, scale = 1, windows = {"
+            f"{{xid = {target.xid}, pid = {target.process.pid}, title = 'blood-click', xwayland = true,"
+            f" mapped = true, floating = true, fullscreen = 0, at = {{x = {x}, y = {y}}},"
+            f" size = {{x = {width}, y = {height}}}, monitor = monitor}}}}}}")
+        raised = [f"focus {target.xid}", f"raise {target.xid}"]
+
+        def attach(command=None):
+            mode("ok")
+            stream = Stream(hyprland, target.xid, allow_input=True, command=command)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            return stream
+
+        def desktop():
+            return attach([BLOOD_AGENT, "--desktop", "attach", token, str(target.xid)])
+
+        barriers = iter(range(1000))
+
+        def processed(stream):
+            text = f"click barrier {next(barriers)}"
+            stream.send(CLIPBOARD, payload=text.encode())
+            settle(lambda: subprocess.run(
+                ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+                env=env, capture_output=True, timeout=5).stdout == text.encode(),
+                "the agent stopped processing messages")
+
+        def unfocus():
+            """No X11 focus, as when a Wayland window has the keyboard."""
+            # Openbox would take the focus straight back.
+            wm.send_signal(signal.SIGSTOP)
+            set_focus(env, 0)
+
+        def typed(letter):
+            return sum(f"keysym 0x{ord(letter):x}, {letter}" in r for r in target.records("KeyRelease"))
+
+        def tap(stream, letter):
+            stream.send(INPUT, payload=key(ord(letter), 1))
+            stream.send(INPUT, payload=key(ord(letter), 0))
+
+        def actions():
+            return [line for line in log.read_text().splitlines() if line != "call"]
+
+        stream = desktop()
+        unfocus()
+        mode("ok")
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        processed(stream)
+        time.sleep(0.2)
+        processed(stream)
+        assert button_down(env, 1), "focusing lost the held button"
+        stream.send(INPUT, payload=button(1, 0))
+        tap(stream, "a")
+        settle(lambda: typed("a"), "a key did not arrive after a click on an unfocused window")
+        assert get_focus(env) == target.xid
+        assert calls() == 1 and actions() == raised, log.read_text()
+        print("a click focuses an unfocused window and typing follows")
+
+        mode("ok")
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        processed(stream)
+        assert calls() == 0, "hyprctl was called for a focused window"
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, other.xid)
+        mode("ok")
+        stream.send(INPUT, payload=button(3, 1))
+        stream.send(INPUT, payload=button(3, 0))
+        tap(stream, "b")
+        settle(lambda: typed("b"), "a right click did not focus the window")
+        assert calls() == 1, log.read_text()
+        print("only an unfocused window is focused, once a press")
+
+        unfocus()
+        mode("ok")
+        stream.send(INPUT, payload=motion(60, 70))
+        for number in (4, 5):
+            stream.send(INPUT, payload=button(number, 1))
+            stream.send(INPUT, payload=button(number, 0))
+        stream.send(INPUT, payload=button(1, 0))
+        tap(stream, "c")
+        processed(stream)
+        assert calls() == 0 and get_focus(env) == 0 and not typed("c"), log.read_text()
+        print("motion, scrolling, releases and keys do not focus")
+
+        mode("late")
+        data = b"".join(packet(INPUT, stream.generation, 1, payload) for payload in
+                        (button(1, 1), button(1, 0), key(ord("d"), 1), key(ord("d"), 0)))
+        stream.process.stdin.write(data)
+        stream.process.stdin.flush()
+        settle(lambda: typed("d"), "a key sent with the click was lost")
+        print("a key right behind the click waits for the focus")
+
+        for failure in ("fail", "refuse"):
+            unfocus()
+            mode(failure)
+            presses = len(target.records("ButtonPress"))
+            stream.send(INPUT, payload=button(1, 1))
+            processed(stream)
+            # A second button while one is held asks for nothing.
+            stream.send(INPUT, payload=button(3, 1))
+            processed(stream)
+            assert button_down(env, 1) and button_down(env, 3), f"{failure}: the click was lost"
+            stream.send(INPUT, payload=button(3, 0))
+            stream.send(INPUT, payload=button(1, 0))
+            tap(stream, "e")
+            processed(stream)
+            settle(lambda: len(target.records("ButtonPress")) == presses + 2, f"{failure}: no click")
+            assert calls() == 1 and actions() == [], log.read_text()
+            assert get_focus(env) == 0 and not typed("e")
+        mode("hang")
+        for _ in range(2):
+            stream.send(INPUT, payload=button(1, 1))
+            processed(stream)
+            assert button_down(env, 1), "a stuck hyprctl lost the click"
+            stream.send(INPUT, payload=button(1, 0))
+        processed(stream)
+        assert calls() == 1, "a stuck hyprctl was called again"
+        assert stream.close() == 0
+        print("a failed or paused hyprctl leaves the click as it was")
+
+        wm.send_signal(signal.SIGCONT)
+        set_focus(env, target.xid)
+        stream = attach()
+        unfocus()
+        stream.send(INPUT, payload=motion(50, 60))
+        stream.send(INPUT, payload=button(1, 1))
+        processed(stream)
+        assert calls() == 0 and not button_down(env, 1), "--window mode changed"
+        assert stream.close() == 0
+        print("--window mode does not focus on click")
+    finally:
+        wm.send_signal(signal.SIGCONT)
+        for window in (target, other):
+            if window:
+                window.stop()
+        wm.terminate()
+        wm.wait(timeout=5)
 
 
 # Stands in for Chromium: drops its environment and locks its data directory.
@@ -1803,6 +1991,7 @@ def main():
         check_desktop(env, spawn, work)
         check_hyprland(env, work)
         check_app_owners(env, work)
+        check_click_focus(env, work, wm)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)
