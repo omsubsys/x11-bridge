@@ -50,6 +50,10 @@ pub struct Injector {
     priv xtest: u8
     /// XKB's major opcode, or 0.
     priv xkb: u8
+    /// An XTEST modifier key has been seen to set its modifier, as on Xorg.
+    priv xtest_sets: bool
+    /// Owns the record of each key whose repeat is off.
+    priv owner: u32
     priv keys: Vec<Held>
     priv buttons: Vec<u8>
     /// The last motion pointed off screen, so the pointer is not where the
@@ -65,13 +69,18 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, owner: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
     let xtest = x11.start_xtest(mut d)?
     let xkb = x11.start_xkb(mut d)
-    Injector { window: window, xtest: xtest, xkb: xkb, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
+    // An agent that was killed may have left the repeat of a key off.
+    let owner = x11.create_hidden_window(mut d)?
+    x11.grab_server(mut d)?
+    x11.restore_hushed(mut d)?
+    x11.ungrab_server(mut d)?
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, owner: owner, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -90,7 +99,7 @@ pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc
 pub fn Injector.release_keys(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
     for held in i.keys.view_of() {
         x11.fake_input(mut d, i.xtest, KEY_RELEASE, held.keycode, 0, 0)?
-        if held.hushed { x11.set_repeat(mut d, held.keycode, true)? }
+        if held.hushed { x11.unhush_key(mut d, held.keycode)? }
     }
     i.keys.clear()
 }
@@ -307,7 +316,9 @@ priv fn Injector.missing_modifiers(i: Injector, mut d: x11.Display, kind: u8, de
         // A key's own press does not yet carry its modifier.
         if kind != KEY_PRESS || held.keycode != detail { wanted |= held.modifiers }
     }
-    if wanted == 0 { return 0 }
+    // Where XTEST sets modifiers, one that is not in effect is the keymap's
+    // choice, as with a layout toggle on Alt+Shift.
+    if wanted == 0 || i.xtest_sets { return 0 }
     wanted & (x11.effective_modifiers(mut d, i.xkb)? ^ 0xffu8)
 }
 
@@ -333,7 +344,7 @@ priv fn Injector.modifiers_for(i: Injector, mut d: x11.Display, keys: x11.Keymap
 priv fn Injector.hush(mut i: Injector, mut d: x11.Display, n: u64) needs { std.os.Libc } fails { x11.Unavailable } {
     let held = i.keys[n]
     if held.hushed || !x11.repeats(mut d, held.keycode)? { return }
-    x11.set_repeat(mut d, held.keycode, false)?
+    x11.hush_key(mut d, i.owner, held.keycode)?
     i.keys[n].hushed = true
 }
 
@@ -363,13 +374,14 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
         let keycode = i.keys[n].keycode
         if !pressed {
             i.send(mut d, KEY_RELEASE, keycode, 0, 0)?
-            if i.keys[n].hushed { x11.set_repeat(mut d, keycode, true)? }
+            if i.keys[n].hushed { x11.unhush_key(mut d, keycode)? }
             let _ = i.keys.remove(n) ?? Held { keysym: keysym, keycode: keycode, modifiers: 0, hushed: false }
             return
         }
         // A press of a held key is the consumer repeating it. Where the server's
         // own repeat would lose the modifiers, type it again instead.
-        if i.keys[n].modifiers == 0 && i.missing_modifiers(mut d, KEY_PRESS, keycode)? != 0 {
+        // A hushed key has no other repeat, even once no modifier is missing.
+        if i.keys[n].modifiers == 0 && (i.keys[n].hushed || i.missing_modifiers(mut d, KEY_PRESS, keycode)? != 0) {
             i.hush(mut d, n)?
             i.send(mut d, KEY_RELEASE, keycode, 0, 0)?
         }
@@ -381,9 +393,9 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     }
     let map = x11.keyboard_mapping(mut d)?
     let .Some(keycode) = level_zero(map, d.min_keycode, keysym) else { fail x11.Unavailable {} }
-    // Physical input is rejected rather than adopted.
+    // A key held elsewhere, perhaps left down by a killed agent, is not adopted.
     if x11.key_is_down(mut d, keycode)? {
-        fail x11.Unavailable {}
+        return
     }
     let modifiers = i.modifiers_for(mut d, map, keysym, keycode)?
     i.keys.push(Held { keysym: keysym, keycode: keycode, modifiers: modifiers, hushed: false })
@@ -392,7 +404,14 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     if modifiers == 0 && i.missing_modifiers(mut d, KEY_PRESS, keycode)? != 0 {
         i.hush(mut d, i.keys.len() - 1)?
     }
+    // The first modifier key to take effect shows that XTEST sets modifiers.
+    let watch = modifiers != 0 && !i.xtest_sets
+    let before = if watch { x11.effective_modifiers(mut d, i.xkb)? } else { 0u8 }
     i.send(mut d, KEY_PRESS, keycode, 0, 0)?
+    if watch {
+        let after = x11.effective_modifiers(mut d, i.xkb)?
+        i.xtest_sets = (after & (before ^ 0xffu8) & modifiers) != 0
+    }
 }
 
 priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, button: u8, pressed: bool) needs { std.os.Libc } fails { x11.Unavailable } {
@@ -434,8 +453,9 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
         depth += 1
     }
     if found.is_none() {
+        // Held elsewhere, so not adopted.
         if (pointer.mask & (1u16 << (7u16 + button.to_u16()))) != 0 {
-            fail x11.Unavailable {}
+            return
         }
         i.buttons.push(button)
     }

@@ -524,10 +524,12 @@ def check_release_paths(env, spawn, work):
         xdotool("keydown", "Shift_L")
         try:
             stream = connect(target)
+            # The press is ignored, and the stream carries on.
             stream.send(INPUT, payload=key(0xffe1, 1))
-            assert stream.process.wait(timeout=10) != 0, "adopted a key held elsewhere"
+            stream.send(INPUT, payload=key(0xffe1, 0))
+            resized(stream, 218, 158)
             assert key_down(env, code), "released a key held elsewhere"
-            stream.close()
+            assert stream.close() == 0, "a key held elsewhere ended the stream"
         finally:
             xdotool("keyup", "Shift_L")
         stream = connect(target)
@@ -536,9 +538,10 @@ def check_release_paths(env, spawn, work):
         xdotool("mousedown", "3")
         try:
             stream.send(INPUT, payload=button(3, 1))
-            assert stream.process.wait(timeout=10) != 0, "adopted a button held elsewhere"
+            stream.send(INPUT, payload=button(3, 0))
+            resized(stream, 230, 170)
             assert button_down(env, 3), "released a button held elsewhere"
-            stream.close()
+            assert stream.close() == 0, "a button held elsewhere ended the stream"
         finally:
             xdotool("mouseup", "3")
         print("keys and buttons held elsewhere are left alone")
@@ -1103,8 +1106,26 @@ def check_modifiers(env, work):
         subprocess.run(["xkbcomp", str(path), env["DISPLAY"]], env=env, check=True, timeout=10,
                        stderr=subprocess.DEVNULL)
 
-    load(emulated)
     try:
+        # Under a group toggle, Shift with Alt held sets no modifier on Xorg.
+        subprocess.run(["setxkbmap", "-layout", "us,ru", "-option", "grp:alt_shift_toggle"],
+                       env=env, check=True, timeout=10)
+        watcher = subprocess.Popen([sys.executable, "-I", "-c", LOCK_WATCHER], env=env,
+                                   stdout=subprocess.PIPE, text=True)
+        assert watcher.stdout.readline().strip() == "ready"
+        stream = connect()
+        send(stream, "KeyPress", key(alt, 1))
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        assert stream.close() == 0
+        time.sleep(0.2)
+        watcher.terminate()
+        locks = set(watcher.stdout.read().split())
+        watcher.wait(timeout=5)
+        assert locks <= {"0"}, f"the agent locked modifiers under a group toggle: {locks}"
+        print("a layout toggle gets no added modifier")
+
+        load(emulated)
         xdotool("windowfocus", "--sync", str(target.xid))
         count = len(target.records("KeyPress"))
         xdotool("key", "shift+a")
@@ -1143,6 +1164,76 @@ def check_modifiers(env, work):
         stream.send(RESUME)
         stream.frame()
         print("a shifted key repeats only as the consumer repeats it")
+
+        # The repeats go on after Shift is let go.
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        stream.send(INPUT, payload=key(shift, 0))
+        plain = lambda: sum("keysym 0x61, a" in r for r in target.records("KeyPress"))
+        for _ in range(3):
+            count = plain()
+            stream.send(INPUT, payload=key(0x61, 1))
+            settle(lambda: plain() > count, "a repeat was lost after Shift was released")
+        send(stream, "KeyRelease", key(0x61, 0))
+        assert repeating_keys(env) == before, "repeat was not restored"
+        print("a key held past Shift still repeats")
+
+        # A key the user stopped from repeating stays that way.
+        def set_repeats(keycode, on):
+            server_query(env, (
+                f"v=(c.c_int*8)(0,0,0,0,0,0,{keycode},{int(on)}); "
+                "x.XChangeKeyboardControl.argtypes=[c.c_void_p,c.c_ulong,c.c_void_p]; "
+                "x.XSync.argtypes=[c.c_void_p,c.c_int]; "
+                "x.XChangeKeyboardControl(d,0xc0,v); x.XSync(d,0)"))
+
+        letter = int(server_query(env, "x.XKeysymToKeycode.restype=c.c_ubyte; "
+                                       "print(x.XKeysymToKeycode(d,c.c_ulong(0x61)))"))
+        set_repeats(letter, False)
+        off = repeating_keys(env)
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        send(stream, "KeyRelease", key(0x61, 0))
+        send(stream, "KeyRelease", key(shift, 0))
+        assert repeating_keys(env) == off, "the user's repeat setting was changed"
+        set_repeats(letter, True)
+        print("a key that does not repeat is left that way")
+
+        # A killed agent's key repeats again once another agent starts, but
+        # not while the agent that turned it off is alive.
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        held_off = repeating_keys(env)
+        assert held_off != before
+        other = connect()
+        assert repeating_keys(env) == held_off, "another agent's key was restored"
+        assert other.close() == 0
+        stream.process.kill()
+        stream.process.wait(timeout=5)
+        stream.close()
+        code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+        xdotool("keyup", str(code), "keyup", "Shift_L")
+        assert repeating_keys(env) == held_off
+        stream = connect()
+        send(stream, "MotionNotify", motion(30, 40))
+        assert repeating_keys(env) == before, "a killed agent's key still does not repeat"
+        print("the next agent restores the repeat a killed agent turned off")
+
+        # Num Lock and Scroll Lock keys are never turned into locked modifiers.
+        inert = re.sub(r"LockMods\([^)]*\)", "NoAction()", emulated.read_text())
+        mapped = inert.replace("modifier_map Shift {", "modifier_map Mod3 { <SCLK> };\n    modifier_map Shift {", 1)
+        assert mapped != inert, "this keymap lists modifiers differently"
+        locking = Path(work, "lock-keys.xkb")
+        locking.write_text(mapped)
+        load(locking)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        send(stream, "KeyPress", key(0xff7f, 1))
+        send(stream, "KeyPress", key(0xff14, 1))
+        assert send(stream, "KeyPress", key(0x62, 1)) == 0, "a lock key became a modifier"
+        for keysym in (0x62, 0xff14, 0xff7f):
+            send(stream, "KeyRelease", key(keysym, 0))
+        load(emulated)
+        xdotool("windowfocus", "--sync", str(target.xid))
+        print("Num Lock and Scroll Lock keys add no modifier")
 
         # Locks that are not ours stay: Caps Lock, Num Lock and Shift.
         for bit in (2, 0x10, 1):
