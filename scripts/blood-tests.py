@@ -1336,6 +1336,8 @@ def check_input_burst(env, spawn, work):
     assert stream.process.wait(timeout=30) == 0
     settle(lambda: target.saw("KeyRelease", "keysym 0x7a, z"), "the last key was lost")
     assert len(target.records("KeyPress")) == taps + 1, len(target.records("KeyPress"))
+    presses = [r for r in target.records("KeyPress") if "keysym 0x7a, z" in r]
+    assert target.records("KeyPress")[-1] == presses[0], "input arrived out of order"
 
     # Nor does a consumer that stops reading too. The resize makes the agent
     # write a frame, and so find out, with nearly all of the input still queued.
@@ -1355,10 +1357,6 @@ def check_input_burst(env, spawn, work):
     wanted = 2 * taps + 1
     settle(lambda: len(target.records("KeyPress")) >= wanted, "queued input was lost")
     assert len(target.records("KeyPress")) == wanted
-    presses = [r for r in target.records("KeyPress") if "keysym 0x7a, z" in r]
-    assert target.records("KeyPress")[-1] == presses[0], "input arrived out of order"
-    stream.process.stdout.close()
-    stream.process.stderr.close()
     target.stop()
     print("a burst of input leaves frames flowing and arrives whole and in order")
 
