@@ -19,5 +19,22 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - run: sh scripts/test-blood-e2e.sh
+
+  hyprland:
+    name: Hyprland guest (XWayland ${{ matrix.xwayland || 'current' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # 24.1 takes modifiers from XTEST keys; later versions do not.
+        xwayland: ['', '24.1.15-1']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # A virtual display and virtual input devices for the compositor.
+      - run: sudo modprobe -a vkms uinput
+      - run: sh scripts/test-hyprland.sh
+        env:
+          XWAYLAND: ${{ matrix.xwayland }}

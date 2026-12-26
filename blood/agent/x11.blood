@@ -10,10 +10,24 @@ const MAX_PACKET_BYTES: u64 = 67_108_864
 const MAX_SETUP_BYTES: u64 = 4_194_304
 const MAX_WINDOWS: u64 = 4096
 const TITLE_WORDS: u32 = 1024
+/// How long the server may send nothing while a reply is owed. A frozen server
+/// must not keep the agent from ending.
+/// How long the server may take nothing and say nothing once the agent has been
+/// told to stop. While the agent runs there is no limit: another client may
+/// hold the server for as long as it likes.
+const STOP_MS: i32 = 3000
+/// How long a one-shot command waits through the server's silence. It holds
+/// nothing and its consumer may have closed its input from the start, as SSH
+/// does, so neither counts as an order to stop. Signals end it at once.
+const ONCE_MS: i32 = 15000
+const POLLRDHUP: i16 = 0x2000
+const POLLHUP: i16 = 0x10
+const POLLERR: i16 = 0x8
 const AUTH_NAME: str = "MIT-MAGIC-COOKIE-1"
 const FAMILY_LOCAL: u16 = 256
 const FAMILY_WILD: u16 = 65535
 const POLLIN: i16 = 1
+const POLLOUT: i16 = 4
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const O_NONBLOCK: i32 = 2048
@@ -90,6 +104,16 @@ pub struct Display {
     priv events: Vec<std.bytes.Bytes>
     priv inbuf: std.bytes.Bytes
     priv last_error: u8
+    /// Waits also watch for the order to stop.
+    priv watching: bool
+    /// Readable when a termination signal is pending, or -1.
+    priv signals: i32
+    /// The agent has been told to stop.
+    priv stopping: bool
+    /// The server stayed silent past the limit.
+    priv stuck: bool
+    /// A one-shot command: every wait is limited by `ONCE_MS`.
+    priv once: bool
 }
 
 pub fn Display.closed() -> Display {
@@ -112,7 +136,24 @@ pub fn Display.closed() -> Display {
         events: Vec.new<std.bytes.Bytes>()
         inbuf: std.bytes.Bytes.new()
         last_error: 0
+        watching: false
+        signals: -1
+        stopping: false
+        stuck: false
+        once: false
     }
+}
+
+/// From now on, a termination signal or a consumer that goes away limits every
+/// wait for the server. `signals` becomes readable on a signal, or is -1.
+pub fn watch_for_stop(mut d: Display, signals: i32) {
+    d.watching = true
+    d.signals = signals
+}
+
+/// The agent is ending: waits for the server are limited from now on.
+pub fn stop(mut d: Display) {
+    d.stopping = true
 }
 
 pub fn Display.is_open(d: Display) -> bool {
@@ -180,14 +221,16 @@ pub fn close(mut d: Display) needs { std.os.Libc } {
     d.inbuf.clear()
 }
 
-pub fn open(display: str) -> Option<Display> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    let d = open_inner(display) catch {
+/// Connect. `once` marks a command that answers and ends, rather than one that
+/// streams or watches for as long as its consumer stays.
+pub fn open(display: str, once: bool) -> Option<Display> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let d = open_inner(display, once) catch {
         Unavailable { .. } => return .None
     }
     .Some(d)
 }
 
-priv fn open_inner(display: str) -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Unavailable } {
+priv fn open_inner(display: str, once: bool) -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Unavailable } {
     let .Some(addr) = parse_display(display) else { fail Unavailable {} }
     let path: str = "/tmp/.X11-unix/X"
     std.text.push_u64(mut path, addr.number)
@@ -205,8 +248,9 @@ priv fn open_inner(display: str) -> Display needs { std.sys.Env, std.sys.Fs, std
     }
     let cookie = read_cookie(addr.number)
     send_handshake(fd, cookie)?
-    let setup = read_setup(fd)?
+    let setup = read_setup(fd, once)?
     let d = parse_setup(setup, addr.screen, fd)?
+    d.once = once
     d
 }
 
@@ -334,9 +378,48 @@ priv fn padded4(length: u64) -> u64 {
     }
 }
 
-priv fn write_all_raw(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Unavailable } {
-    std.os.write_raw_all(fd, bytes) catch {
-        std.os.Errno { .. } => fail Unavailable {}
+/// Write everything. The socket does not block.
+priv fn write_all_raw(mut d: Display, bytes: [u8]) needs { std.os.Libc } fails { Unavailable } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let written = std.os.Libc.write(d.fd, bytes[at..bytes.len()]) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                if code != EAGAIN { fail Unavailable {} }
+                wait_for(mut d, POLLOUT)?
+                continue
+            }
+        }
+        at += written.to_u64()
+    }
+}
+
+/// Wait until the server's socket is ready for `events`. Every wait for the
+/// server comes through here: see `STOP_MS`.
+priv fn wait_for(mut d: Display, events: i16) needs { std.os.Libc } fails { Unavailable } {
+    loop {
+        // One silence is enough: whatever is still to be asked would only wait too.
+        if d.stuck { fail Unavailable {} }
+        let fds = std.os.poll_batch(d.fd, events)
+        let count: u64 = 1
+        if d.watching && !d.stopping && !d.once {
+            fds.items[1] = std.os.PollFd { fd: d.signals, events: POLLIN, revents: 0 }
+            // Hang-ups only: waiting input is no reason to stop.
+            fds.items[2] = std.os.PollFd { fd: 0, events: POLLRDHUP, revents: 0 }
+            fds.items[3] = std.os.PollFd { fd: 1, events: 0, revents: 0 }
+            count = 4
+        }
+        let limit: i32 = if d.once { ONCE_MS } else if d.stopping { STOP_MS } else { -1 }
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), limit) catch {
+            std.os.Errno { code } => if code == EINTR { continue } else { fail Unavailable {} }
+        }
+        if ready < 0 { fail Unavailable {} }
+        if ready == 0 {
+            d.stuck = true
+            fail Unavailable {}
+        }
+        if fds.items[0].revents != 0 { return }
+        d.stopping = true
     }
 }
 
@@ -350,7 +433,8 @@ priv fn read_available(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 needs { s
         if ready < 0 {
             fail Unavailable {}
         }
-        if ready == 0 || (fds.items[0].revents & POLLIN) == 0 {
+        // A hang-up or an error is for the read to report.
+        if ready == 0 || (fds.items[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0 {
             return 0
         }
         let rc = std.os.Libc.read(fd, mut buf) catch {
@@ -366,16 +450,40 @@ priv fn read_available(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 needs { s
     }
 }
 
-priv fn read_exact_blocking(fd: i32, mut buf: std.bytes.Bytes, from: u64, count: u64) needs { std.os.Libc } fails { Unavailable } {
+/// Wait for more of the server's setup. A stream has no limit until its consumer
+/// hangs up, and a one-shot command `ONCE_MS`; signals still end the process
+/// here, as nothing is held yet.
+priv fn await_setup(fd: i32, once: bool) needs { std.os.Libc } fails { Unavailable } {
+    let left = false
+    loop {
+        let fds = std.os.poll_batch(fd, POLLIN)
+        let count: u64 = 1
+        if !left && !once {
+            fds.items[1] = std.os.PollFd { fd: 0, events: POLLRDHUP, revents: 0 }
+            count = 2
+        }
+        let limit: i32 = if once { ONCE_MS } else if left { STOP_MS } else { -1 }
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), limit) catch {
+            std.os.Errno { code } => if code == EINTR { continue } else { fail Unavailable {} }
+        }
+        if ready <= 0 { fail Unavailable {} }
+        if fds.items[0].revents != 0 { return }
+        left = true
+    }
+}
+
+priv fn read_exact_blocking(fd: i32, mut buf: std.bytes.Bytes, from: u64, count: u64, once: bool) needs { std.os.Libc } fails { Unavailable } {
     let scratch = std.bytes.Bytes.zeroed(65536)
     let at: u64 = 0
     while at < count {
         let want = std.num.min(count - at, 65536)
         let dst = scratch.slice_mut(0, want)
-        let n = read_available(fd, mut dst, -1)?
-        if n <= 0i64 {
+        await_setup(fd, once)?
+        let n = read_available(fd, mut dst, 0)?
+        if n < 0i64 {
             fail Unavailable {}
         }
+        if n == 0i64 { continue }
         let chunk = scratch.view_range(0, n.to_u64())
         buf.copy_from_slice(from + at, chunk, 0, n.to_u64())
         at += n.to_u64()
@@ -401,12 +509,14 @@ priv fn send_handshake(fd: i32, cookie: Option<Vec<u8>>) needs { std.os.Libc } f
         request.push_u16_le(0)
         request.push_u16_le(0)
     }
-    write_all_raw(fd, request.view_of())?
+    std.os.write_raw_all(fd, request.view_of()) catch {
+        std.os.Errno { .. } => fail Unavailable {}
+    }
 }
 
-priv fn read_setup(fd: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
+priv fn read_setup(fd: i32, once: bool) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
     let setup = std.bytes.Bytes.zeroed(8)
-    read_exact_blocking(fd, mut setup, 0, 8)?
+    read_exact_blocking(fd, mut setup, 0, 8, once)?
     if setup.byte(0) != 1u8 {
         fail Unavailable {}
     }
@@ -417,7 +527,7 @@ priv fn read_setup(fd: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { Una
     }
     if extra > 0 {
         setup.resize(8 + extra, 0)
-        read_exact_blocking(fd, mut setup, 8, extra)?
+        read_exact_blocking(fd, mut setup, 8, extra, once)?
     }
     setup
 }
@@ -520,6 +630,11 @@ priv fn parse_setup(setup: std.bytes.Bytes, screen_number: u64, fd: i32) -> Disp
         events: Vec.new<std.bytes.Bytes>()
         inbuf: std.bytes.Bytes.new()
         last_error: 0
+        watching: true
+        signals: -1
+        stopping: false
+        stuck: false
+        once: false
     }
 }
 
@@ -565,13 +680,13 @@ priv fn send_request(mut d: Display, packet: std.bytes.Bytes) -> u16 needs { std
         fail Unavailable {}
     }
     let sequence = bump_sequence(mut d)
-    write_all_raw(d.fd, packet.view_of())?
+    write_all_raw(mut d, packet.view_of())?
     sequence
 }
 
-/// Parse one complete packet from the buffered stream. None means no complete
-/// packet is available; a partial packet at EOF fails.
-priv fn next_packet(mut d: Display, timeout_ms: i32) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
+/// Parse one complete packet from the buffered stream, waiting for it if `block`.
+/// None means no complete packet is available; a partial packet at EOF fails.
+priv fn next_packet(mut d: Display, block: bool) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
     let scratch = std.bytes.Bytes.zeroed(65536)
     loop {
         if d.inbuf.len() >= 32 {
@@ -592,9 +707,11 @@ priv fn next_packet(mut d: Display, timeout_ms: i32) -> Option<std.bytes.Bytes> 
             }
         }
         let dst = scratch.slice_mut(0, 65536)
-        let n = read_available(d.fd, mut dst, timeout_ms)?
+        let n = read_available(d.fd, mut dst, 0)?
         if n == 0i64 {
-            return .None
+            if !block { return .None }
+            wait_for(mut d, POLLIN)?
+            continue
         }
         if n < 0i64 {
             // The server closed the connection.
@@ -609,9 +726,7 @@ priv fn next_packet(mut d: Display, timeout_ms: i32) -> Option<std.bytes.Bytes> 
 priv fn call(mut d: Display, packet: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
     let sequence = send_request(mut d, packet)?
     loop {
-        let .Some(reply_packet) = next_packet(mut d, -1)? else {
-            fail Unavailable {}
-        }
+        let .Some(reply_packet) = next_packet(mut d, true)? else { fail Unavailable {} }
         let kind = reply_packet.byte(0)
         let response_sequence = std.bytes.load_u16_le(reply_packet.view_of(), 2)
         if kind == 0u8 {
@@ -635,7 +750,7 @@ priv fn call(mut d: Display, packet: std.bytes.Bytes) -> Option<std.bytes.Bytes>
 pub fn poll_events(mut d: Display) -> u64 needs { std.os.Libc } fails { Unavailable } {
     let count: u64 = 0
     loop {
-        match next_packet(mut d, 0)? {
+        match next_packet(mut d, false)? {
             .Some(p) => {
                 d.events.push(p)
                 count += 1
@@ -1029,4 +1144,52 @@ test "setup parsing extracts screens, visuals and formats" {
     assert d.visual(0x99).is_none()
     assert d.generate_id() == 0x00200000
     assert d.generate_id() == 0x00200001
+}
+// A socket pair stands for a server that never answers and never reads.
+
+priv fn silent_server() -> (Display, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let (near, far) = std.os.unix_pair_nonblocking()?
+    let d = Display {
+        fd: std.os.into_raw(near), root: 0, root_visual: 0, screen_width: 0, screen_height: 0,
+        image_byte_order: 0, formats: Vec.new<Format>(), visuals: Vec.new<Visual>(), min_keycode: 0,
+        max_keycode: 0, max_request_bytes: 4194304, id_base: 0, id_mask: 0, next_id: 0, sequence: 0,
+        events: Vec.new<std.bytes.Bytes>(), inbuf: std.bytes.Bytes.new(), last_error: 0,
+        watching: false, signals: -1, stopping: false, stuck: false, once: false
+    }
+    (d, std.os.into_raw(far))
+}
+
+test "a silent server is waited for only once while stopping" {
+    provide { std.os.Libc, std.sys.Host } {
+        let (d, far) = silent_server()?
+        stop(mut d)
+        let asked = false
+        let _ = call(mut d, get_input_focus_request()) catch {
+            Unavailable { .. } => { asked = true; .None }
+        }
+        assert asked && d.stuck
+        let t = std.time.Timer.start()
+        let again = false
+        let _ = call(mut d, get_input_focus_request()) catch {
+            Unavailable { .. } => { again = true; .None }
+        }
+        assert again && t.elapsed_ms() < 1000
+        close(mut d)
+        close_raw(far)
+    }
+}
+
+test "a write the server does not take ends while stopping" {
+    provide { std.os.Libc, std.sys.Host } {
+        let (d, far) = silent_server()?
+        stop(mut d)
+        let requests = std.bytes.Bytes.zeroed(4194304)
+        let gave_up = false
+        write_all_raw(mut d, requests.view_of()) catch {
+            Unavailable { .. } => { gave_up = true }
+        }
+        assert gave_up && d.stuck
+        close(mut d)
+        close_raw(far)
+    }
 }

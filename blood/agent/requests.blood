@@ -88,10 +88,10 @@ pub fn Batch.send(mut b: Batch, mut d: Display) -> Vec<std.bytes.Bytes> needs { 
     // The last number is the fence's.
     for _ in 0..b.count { let _ = bump_sequence(mut d) }
     let last = bump_sequence(mut d)
-    write_all_raw(d.fd, b.bytes.view_of())?
+    write_all_raw(mut d, b.bytes.view_of())?
     let failed = false
     loop {
-        let .Some(reply) = next_packet(mut d, -1)? else { fail Unavailable {} }
+        let .Some(reply) = next_packet(mut d, true)? else { fail Unavailable {} }
         let kind = reply.byte(0)
         let sequence = std.bytes.load_u16_le(reply.view_of(), 2)
         if kind == 0u8 {

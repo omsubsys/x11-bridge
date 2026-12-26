@@ -86,7 +86,9 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     // An agent that was killed may have left input held or a key not repeating.
     let owner = x11.create_hidden_window(mut d)?
     let names = x11.recover_input(mut d, xtest, owner)?
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: x11.is_xwayland(mut d), owner: owner, names: names, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+    let xwayland = x11.is_xwayland(mut d)
+    if xwayland { x11.spend_first_key(mut d, xtest)? }
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
