@@ -34,10 +34,17 @@ buttons 1 through 5. A key or button already held elsewhere is not adopted:
 its press is ignored. Held input is released on pause, unmap, focus loss, protocol
 failure and transport EOF. Physical input, grabs by other applications, keyboard
 layouts and compositor policies still affect delivery. Abrupt process
-termination or X server failure cannot guarantee input cleanup. A killed agent's
-modifiers, buttons and repeat settings are recorded on the server, and the next
-agent to allow input releases and restores them; its other keys stay down until
-something releases them.
+termination or X server failure cannot guarantee input cleanup. What a killed agent
+held is recorded on the server: the next agent to allow input releases its keys
+and buttons and restores the repeat it turned off. Until one starts they stay
+down, and a held key goes on repeating. That release also lifts the key if a
+person at the desktop is holding it then, until they press it again. A record is a
+root property that names a keycode only while that key is held, and is deleted
+on release. A client that connects afterwards finds no trace of the order or
+choice of keys in the records: they have no selections of their own, whose
+change times the server would keep, and all their names are created at once.
+Keycodes are never logged. A server that ran an agent older than this keeps what
+that one left, until the X server restarts.
 
 A keyboard grab by another client leaves the focus where it was, so injected
 keys go to the grabbing client: a screen locker, a launcher such as rofi, or a
