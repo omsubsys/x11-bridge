@@ -6,7 +6,7 @@ const BUTTON_PRESS: u8 = 4
 const BUTTON_RELEASE: u8 = 5
 const MOTION: u8 = 6
 const MAP_STATE_VIEWABLE: u8 = 2
-// Window managers reparent at most a few levels deep.
+// Window trees, with a manager's frame or a toolkit's children, are shallow.
 const MAX_DEPTH: u64 = 64
 
 @derive(Copy)
@@ -76,9 +76,24 @@ pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc
 /// click does not need focus, so there only held keys count.
 pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
     let needed = if i.desktop { i.keys.len() > 0 } else { i.holding() }
-    if needed && x11.get_input_focus(mut d)? != i.window {
+    if needed && !i.has_focus(mut d)? {
         i.release(mut d)?
     }
+}
+
+/// Keyboard focus is on the window or inside it: toolkits such as GTK focus a
+/// child of their window. A window that vanishes during the walk does not count.
+priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let at = x11.get_input_focus(mut d)?
+    let depth: u64 = 0
+    while at != i.window {
+        // 0 is None and 1 is PointerRoot.
+        if at <= 1 || at == d.root || depth >= MAX_DEPTH { return false }
+        let .Some(parent) = x11.parent_window(mut d, at)? else { return false }
+        at = parent
+        depth += 1
+    }
+    true
 }
 
 /// Validate and inject under one server grab, so no other X client can change
@@ -114,7 +129,7 @@ priv fn Injector.uncover(mut i: Injector, mut d: x11.Display) needs { std.sys.En
 }
 
 priv fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
-    let focused = x11.get_input_focus(mut d)? == i.window
+    let focused = i.has_focus(mut d)?
     if !focused && (!i.desktop || input is .Key { .. }) {
         i.release(mut d)?
         return

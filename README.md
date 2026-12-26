@@ -51,7 +51,8 @@ the agent takes the desktop variables from the user's systemd manager. `TOKEN` i
 
 Printing continues until every window has closed or standard input closes.
 Launching needs `gio`, and `dbus-run-session` for D-Bus activated entries. The X
-server needs XRes 1.2. A click may land on an unfocused window; keys need focus.
+server needs XRes 1.2. A click may land on an unfocused
+window; keys need focus, on the window or one of its children.
 
 Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
 window before a click, and to move one that hangs off its monitor back onto it.

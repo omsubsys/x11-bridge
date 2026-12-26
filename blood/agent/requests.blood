@@ -69,6 +69,15 @@ pub fn ungrab_server(mut d: Display) needs { std.os.Libc } fails { Unavailable }
     }
 }
 
+/// The parent of a window: 0 for the root, `.None` when the window is gone.
+pub fn parent_window(mut d: Display, window: u32) -> Option<u32> needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, query_tree_request(window))? else { return .None }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    .Some(std.bytes.load_u32_le(reply.view_of(), 12))
+}
+
 pub fn query_pointer(mut d: Display, window: u32) -> Pointer needs { std.os.Libc } fails { Unavailable } {
     let .Some(reply) = call(mut d, request(38, 0, [window]))? else { fail Unavailable {} }
     let view = reply.view_of()

@@ -25,13 +25,13 @@ copies is sent to the consumer. Images, rich text and INCR transfers are not
 supported.
 
 XTEST is global input. Keyboard input and raw `--window` streams require the
-selected window to hold keyboard focus. Desktop-entry viewers can click an
-unfocused X11 window. The agent checks the X11 stacking order at the requested
-point before moving the pointer and checks the actual target before pressing a
-button. These checks and injection run under one X server grab. It accepts
-level-zero keysyms with explicit modifiers and core buttons 1 through 5. Existing
-physical key/button presses are rejected rather than adopted. Held input is
-released on pause, unmap, focus loss, protocol failure and transport EOF.
-Physical input, grabs by other applications, keyboard layouts and compositor
-policies still affect delivery. Descendant keyboard focus is currently rejected.
-Abrupt process termination or X server failure cannot guarantee input cleanup.
+selected window or one of its descendants to hold keyboard focus. Desktop-entry
+viewers can click an unfocused X11 window. The agent checks the X11 stacking
+order at the requested point before moving the pointer and checks the actual
+target before pressing a button. These checks and injection run under one X
+server grab. It accepts level-zero keysyms with explicit modifiers and core
+buttons 1 through 5. Existing physical key/button presses are rejected rather
+than adopted. Held input is released on pause, unmap, focus loss, protocol
+failure and transport EOF. Physical input, grabs by other applications, keyboard
+layouts and compositor policies still affect delivery. Abrupt process
+termination or X server failure cannot guarantee input cleanup.

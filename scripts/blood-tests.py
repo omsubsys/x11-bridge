@@ -49,6 +49,45 @@ x11.XCloseDisplay(display)
 """
 
 
+# One client with two top-level windows. The first nests two unnamed children,
+# as a toolkit does when it focuses a child of its window.
+FAMILY = """
+import ctypes as c, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+def window(parent, left, top, width, height):
+    w = c.c_ulong(x.XCreateSimpleWindow(d, parent, left, top, width, height, 0, c.c_ulong(0), c.c_ulong(0)))
+    x.XMapWindow(d, w)
+    return w
+root = c.c_ulong(x.XDefaultRootWindow(d))
+ids = []
+for name, left in ((b"blood-family", 50), (b"blood-sibling", 400)):
+    top = window(root, left, 50, 200, 150)
+    x.XStoreName(d, top, name)
+    x.XMoveWindow(d, top, left, 50)
+    child = window(top, 10, 10, 80, 80)
+    ids += [top, child, window(child, 0, 0, 20, 20)]
+x.XSync(d, 0)
+print(*[w.value for w in ids], flush=True)
+time.sleep(120)
+"""
+
+# Keep destroying the focused child while the agent walks up from it.
+CHURN = """
+x.XCreateSimpleWindow.restype = c.c_ulong
+for _ in range(300):
+    w = c.c_ulong(x.XCreateSimpleWindow(d, c.c_ulong({parent}), 0, 0, 5, 5, 0, c.c_ulong(0), c.c_ulong(0)))
+    x.XMapWindow(d, w)
+    x.XSetInputFocus(d, w, 2, c.c_ulong(0))
+    x.XSync(d, 0)
+    time.sleep(0.003)
+    x.XDestroyWindow(d, w)
+    x.XSync(d, 0)
+"""
+
+
 def parse_packets(data):
     """Independent SEAM v1 decoder: check output independently of the agent."""
     packets = []
@@ -540,6 +579,153 @@ def check_release_paths(env, spawn, work):
         print("unmap and destroy release held input")
     finally:
         target.stop()
+
+
+def set_focus(env, window):
+    """Focus any window, or None (0) or PointerRoot (1)."""
+    server_query(env, (
+        f"x.XSetInputFocus(d,c.c_ulong({window}),2,c.c_ulong(0)); x.XSync(d,0)"))
+
+
+def get_focus(env):
+    return int(server_query(env, (
+        "w=c.c_ulong(); r=c.c_int(); x.XGetInputFocus(d,c.byref(w),c.byref(r)); print(w.value)")))
+
+
+def check_child_focus(env, work, wm):
+    """A focused descendant counts as the streamed window; nothing else does."""
+    family = subprocess.Popen(
+        [sys.executable, "-I", "-c", FAMILY], env=env, stdout=subprocess.PIPE, text=True)
+    watchers = []
+    try:
+        windows = list(map(int, family.stdout.readline().split()))
+        top, child, inner, sibling, sibling_child, _ = windows
+        wait_for_title(env, "blood-family")
+        wait_for_title(env, "blood-sibling")
+        # A key stops at the focus window, so each window needs its own observer.
+        logs = [os.path.join(work, f"family-{window}.log") for window in windows]
+        for window, path in zip(windows, logs):
+            watchers.append(spawn_logged(env, ["stdbuf", "-oL", "xev", "-id", str(window)], path))
+        time.sleep(0.5)
+
+        def records(kind):
+            return [record for path in logs
+                    for record in xev_records(Path(path).read_text(errors="replace"), kind)]
+
+        def saw(kind, text):
+            return any(text in r for r in records(kind))
+
+        subprocess.run(["xdotool", "windowactivate", "--sync", str(top)],
+                       env=env, check=True, timeout=5)
+        set_focus(env, inner)
+        stream = Stream(env, top, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        barriers = iter(range(1000))
+
+        def processed():
+            """Clipboard text is handled in order and needs no window manager."""
+            text = f"barrier {next(barriers)}"
+            stream.send(CLIPBOARD, payload=text.encode())
+            settle(lambda: subprocess.run(
+                ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+                env=env, capture_output=True, timeout=5).stdout == text.encode(),
+                "the agent stopped processing messages")
+
+        stream.send(INPUT, payload=motion(60, 70))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        processed()
+        settle(lambda: records("ButtonRelease"), "click did not arrive with a child focused")
+        time.sleep(0.3)
+        set_focus(env, inner)
+        stream.send(INPUT, payload=key(0x61, 1))
+        stream.send(INPUT, payload=key(0x61, 0))
+        settle(lambda: saw("KeyRelease", "keysym 0x61, a"), "key did not reach the focused child")
+        assert get_focus(env) == inner
+        print("click and key reach a focused child window")
+
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        stream.send(INPUT, payload=button(1, 1))
+        processed()
+        settle(lambda: saw("KeyPress", "Shift_L"), "shift did not reach the focused child")
+        shift = int([r for r in records("KeyPress") if "Shift_L" in r][-1].split("keycode ")[1].split()[0])
+        for window in (child, top, inner):
+            set_focus(env, window)
+            processed()
+            assert key_down(env, shift) and button_down(env, 1), "moving focus within released input"
+        # Waiting resizes are collapsed; the keys between them still arrive.
+        burst = [(RESIZE, struct.pack("<II", 210, 160)), (RESIZE, struct.pack("<II", 220, 170)),
+                 (INPUT, key(0x62, 1)), (INPUT, key(0x62, 0)), (RESIZE, struct.pack("<II", 230, 180))]
+        stream.process.stdin.write(b"".join(
+            packet(kind, stream.generation, 1, payload) for kind, payload in burst))
+        stream.process.stdin.flush()
+        stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (230, 180))
+        settle(lambda: saw("KeyRelease", "keysym 0x42, B"), "a shifted key between resizes was lost")
+        assert get_focus(env) == inner
+        assert key_down(env, shift) and button_down(env, 1), "resizing released input"
+        print("resizes leave held input alone")
+
+        subprocess.run([sys.executable, "-I", "-c", (
+            "import ctypes as c; x=c.CDLL('libX11.so.6'); x.XOpenDisplay.restype=c.c_void_p; "
+            "d=c.c_void_p(x.XOpenDisplay(None)); "
+            f"x.XDestroyWindow(d,c.c_ulong({inner})); x.XSync(d,0)")], env=env, check=True, timeout=5)
+        processed()
+        assert key_down(env, shift), "losing the focused child released input"
+        stream.send(INPUT, payload=key(0xffe1, 0))
+        stream.send(INPUT, payload=button(1, 0))
+        processed()
+        print("held input survives focus moving inside the window")
+
+        # Another window of the same client, its child, None and PointerRoot.
+        for elsewhere in (sibling_child, sibling, 0, 1):
+            set_focus(env, child)
+            stream.send(INPUT, payload=key(0xffe1, 1))
+            stream.send(INPUT, payload=button(1, 1))
+            processed()
+            assert key_down(env, shift) and button_down(env, 1), "input is not held"
+            if elsewhere in (0, 1):
+                # Openbox would take the focus straight back.
+                wm.send_signal(signal.SIGSTOP)
+            set_focus(env, elsewhere)
+            settle(lambda: not key_down(env, shift) and not button_down(env, 1),
+                   f"focus on {elsewhere} did not release held input")
+            presses = len(records("ButtonPress"))
+            stream.send(INPUT, payload=key(0x63, 1))
+            stream.send(INPUT, payload=button(1, 1))
+            processed()
+            assert get_focus(env) == elsewhere, "the fixture lost focus by itself"
+            assert not button_down(env, 1), f"clicked with focus on {elsewhere}"
+            stream.send(INPUT, payload=key(0x64, 1))
+            processed()
+            # With no focus window, only the server can show a key that got through.
+            assert server_query(env, "k=(c.c_ubyte*32)(); x.XQueryKeymap(d,k); print(any(k))") == "False", \
+                f"key pressed with focus on {elsewhere}"
+            time.sleep(0.2)
+            assert not any(re.search(r"keysym 0x6[34],", r) for r in records("KeyPress")), \
+                f"key sent with focus on {elsewhere}"
+            assert len(records("ButtonPress")) == presses
+            wm.send_signal(signal.SIGCONT)
+        print("focus on another window, None or PointerRoot is rejected")
+
+        set_focus(env, child)
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        processed()
+        server_query(env, "import time\n" + CHURN.format(parent=child))
+        set_focus(env, child)
+        stream.send(INPUT, payload=key(0xffe1, 0))
+        stream.send(INPUT, payload=key(0x65, 1))
+        stream.send(INPUT, payload=key(0x65, 0))
+        settle(lambda: saw("KeyRelease", "keysym 0x65, e"), "typing stopped after windows vanished")
+        assert not key_down(env, shift)
+        assert stream.close() == 0
+        print("destroyed focus windows do not end the transport")
+    finally:
+        wm.send_signal(signal.SIGCONT)
+        for process in (*watchers, family):
+            process.terminate()
+            process.wait(timeout=5)
+        family.stdout.close()
 
 
 def check_input(env, spawn, work):
@@ -1069,6 +1255,22 @@ def check_desktop(env, spawn, work):
     settle(lambda: not button_down(env, 1), "click was not released")
     print("clicks reach an unfocused desktop window, keys and hovering do not")
 
+    # Toolkits focus a child of their window; xev has one to stand in.
+    tree = subprocess.check_output(
+        ["xwininfo", "-children", "-id", str(xid)], env=env, text=True, timeout=5)
+    canvas = re.search(r"child.*\n\s+(0x[0-9a-f]+)", tree).group(1)
+    keys = os.path.join(work, "canvas-keys")
+    canvas_watcher = spawn_logged(env, ["stdbuf", "-oL", "xev", "-id", canvas], keys)
+    time.sleep(0.5)
+    set_focus(env, int(canvas, 16))
+    stream.send(INPUT, payload=key(0x72, 1))
+    stream.send(INPUT, payload=key(0x72, 0))
+    settle(lambda: "keysym 0x72, r" in Path(keys).read_text(errors="replace"),
+           "key did not reach a desktop window's focused child")
+    canvas_watcher.terminate()
+    canvas_watcher.wait(timeout=5)
+    print("keys reach a desktop window through its focused child")
+
     # Nothing is pressed through a window that covers the target.
     cover = Events(env, work, "blood-over", "700x600+0+0")
     subprocess.run(["xdotool", "windowraise", str(cover.xid)], env=env, check=True, timeout=5)
@@ -1595,6 +1797,7 @@ def main():
         check_stream_errors(env, spawn)
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
+        check_child_focus(env, work, wm)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
