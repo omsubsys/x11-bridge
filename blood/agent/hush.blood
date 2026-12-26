@@ -2,10 +2,16 @@ namespace x11
 
 // What an agent leaves on the server while it runs is recorded there, so a later
 // agent can undo it after this one is killed: keys and buttons held down, and
-// keys whose repeat is off. Each has a root property as the record and a
-// selection of the same name, which the server drops with the client that owns
-// it. A record goes when what it stands for is undone, and every name is created
-// at startup, so neither tells anyone what was typed.
+// keys whose repeat is off. A record is a root property holding the agent's
+// hidden window id, deleted when what it stands for is undone. Each agent owns
+// one selection named after that id, which the server drops with its client: a
+// record whose agent's selection has no owner is abandoned.
+//
+// Records have no selections of their own. The server keeps the time a selection
+// last changed hands, even with no owner, and a later client can find it out, so
+// one selection a key would show the order in which keys were typed. Every
+// record name is created at startup, so that neither which atoms exist nor their
+// order shows it either.
 
 const CARDINAL: u32 = 6
 
@@ -45,18 +51,15 @@ pub fn Names.atom(n: Names, kind: Record, number: u8) -> u32 {
     }
 }
 
-/// Record something as `owner`'s doing, in the write that does it. The owner
-/// comes last and goes first, so a record never looks abandoned while the agent
-/// that made it, or one dropping the same record, is still at work.
+/// Record something as done by the agent whose window is `owner`, in the write
+/// that does it.
 pub fn Batch.record(mut b: Batch, root: u32, owner: u32, atom: u32) {
-    // A one-byte property.
-    b.add(request(18, 0, [root, atom, CARDINAL, 8, 1, 1]))
-    b.add(request(22, 0, [owner, atom, 0]))
+    // One 32-bit property value.
+    b.add(request(18, 0, [root, atom, CARDINAL, 32, 1, owner]))
 }
 
 /// Drop a record, in the write that undoes what it stands for.
 pub fn Batch.forget(mut b: Batch, root: u32, atom: u32) {
-    b.add(request(22, 0, [0, atom, 0]))
     b.add(request(19, 0, [root, atom]))
 }
 
@@ -66,10 +69,10 @@ pub fn Batch.repeat(mut b: Batch, keycode: u8, on: bool) {
 }
 
 /// The atom of each name, all asked for in one write.
-priv fn intern_atoms(mut d: Display, names: Vec<str>) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
+priv fn intern_atoms(mut d: Display, names: Vec<str>, only_existing: bool) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
     let queries = batch()
     for name in names {
-        queries.add(intern_atom_request(name.clone(), false))
+        queries.add(intern_atom_request(name.clone(), only_existing))
     }
     let replies = queries.send(mut d)?
     if replies.len() != names.len() { fail Unavailable {} }
@@ -92,11 +95,18 @@ priv fn root_properties(mut d: Display) -> Vec<u32> needs { std.os.Libc } fails 
     atoms
 }
 
+priv fn agent_name(window: u32) -> str {
+    "_X11_BRIDGE_AGENT_$window"
+}
+
 /// The record is there and the agent that made it is gone.
 priv fn abandoned(mut d: Display, atom: u32) -> bool needs { std.os.Libc } fails { Unavailable } {
-    if selection_owner(mut d, atom)? != 0 { return false }
     let .Some(property) = get_property(mut d, d.root, atom, 0, 1, false)? else { fail Unavailable {} }
-    property.typ != 0
+    if property.typ == 0 || property.format != 32u8 || property.value.len() < 4 { return false }
+    let names = Vec.new<str>()
+    names.push(agent_name(std.bytes.load_u32_le(property.value.view_of(), 0)))
+    let agent = intern_atoms(mut d, names, true)?
+    agent[0] == 0 || selection_owner(mut d, agent[0])? == 0
 }
 
 @derive(Copy)
@@ -107,9 +117,11 @@ priv struct Left {
 }
 
 /// Release what a killed agent left held, then restore the repeat it turned off.
-/// The server is grabbed only when there is something to undo. Returns the names
-/// for this transport's own records.
-pub fn recover_input(mut d: Display, xtest: u8) -> Names needs { std.os.Libc } fails { Unavailable } {
+/// The server is grabbed only when there is something to undo. `owner` is this
+/// agent's window. Its selection is taken last: a new client often gets a dead
+/// one's ids, and records of that agent would pass for ours. Returns the names
+/// for this agent's own records.
+pub fn recover_input(mut d: Display, xtest: u8, owner: u32) -> Names needs { std.os.Libc } fails { Unavailable } {
     let records = Vec.new<Left>()
     let wanted = Vec.new<str>()
     // Releases come first, so that a repeat is not restored under a held key.
@@ -125,7 +137,7 @@ pub fn recover_input(mut d: Display, xtest: u8) -> Names needs { std.os.Libc } f
             wanted.push(record_name(kind, keycode))
         }
     }
-    let atoms = intern_atoms(mut d, wanted)?
+    let atoms = intern_atoms(mut d, wanted, false)?
     let present = root_properties(mut d)?
     let left = Vec.new<Left>()
     for n in 0..records.len() {
@@ -134,9 +146,19 @@ pub fn recover_input(mut d: Display, xtest: u8) -> Names needs { std.os.Libc } f
         }
     }
     let names = Names { first: first, keys: keys, atoms: atoms }
-    if left.is_empty() { return names }
-    // Under the grab, no live agent is between recording and owning. A failure
-    // ends the connection, which drops the grab.
+    if !left.is_empty() { undo_left(mut d, xtest, left)? }
+    let ours = Vec.new<str>()
+    ours.push(agent_name(owner))
+    let claim = intern_atoms(mut d, ours, false)?
+    let take = batch()
+    take.add(request(22, 0, [owner, claim[0], 0]))
+    let _ = take.send(mut d)?
+    names
+}
+
+/// Under a server grab, so that no record changes between the check and the
+/// undoing. A failure ends the connection, which drops the grab.
+priv fn undo_left(mut d: Display, xtest: u8, left: Vec<Left>) needs { std.os.Libc } fails { Unavailable } {
     grab_server(mut d)?
     for found in left.view_of() {
         if !abandoned(mut d, found.atom)? { continue }
@@ -151,5 +173,4 @@ pub fn recover_input(mut d: Display, xtest: u8) -> Names needs { std.os.Libc } f
         let _ = undo.send(mut d)?
     }
     ungrab_server(mut d)?
-    names
 }

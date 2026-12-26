@@ -38,9 +38,13 @@ termination or X server failure cannot guarantee input cleanup. What a killed ag
 held is recorded on the server: the next agent to allow input releases its keys
 and buttons and restores the repeat it turned off. Until one starts they stay
 down, and a held key goes on repeating. That release also lifts the key if a
-person at the desktop is holding it then, until they press it again. A record
-names a keycode only while that key is held, is deleted on release and is never
-logged; X clients can see held keys anyway.
+person at the desktop is holding it then, until they press it again. A record is a
+root property that names a keycode only while that key is held, and is deleted
+on release. A client that connects afterwards finds no trace of the order or
+choice of keys in the records: they have no selections of their own, whose
+change times the server would keep, and all their names are created at once.
+Keycodes are never logged. A server that ran an agent older than this keeps what
+that one left, until the X server restarts.
 
 A keyboard grab by another client leaves the focus where it was, so injected
 keys go to the grabbing client: a screen locker, a launcher such as rofi, or a

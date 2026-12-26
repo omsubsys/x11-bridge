@@ -473,12 +473,13 @@ class GrabCounter:
     """An X display that passes everything to the real one, noting the server
     grabs and the writes that name the agent's records. With `xwayland`, it says
     it has the extension XWayland names itself with. `before_grab` runs while a
-    grab is on its way to the server."""
+    grab is on its way to the server. The requests are kept in `requests`."""
 
     def __init__(self, env, number=98, xwayland=False, before_grab=None):
         self.xwayland = xwayland
         self.before_grab = before_grab
         self.grabs = self.writes = 0
+        self.requests = []
         listed = subprocess.check_output(["xauth", "-f", env["XAUTHORITY"], "list"], text=True, timeout=5)
         subprocess.run(["xauth", "-f", env["XAUTHORITY"], "add", f":{number}", ".", listed.split()[2]],
                        check=True, timeout=5)
@@ -515,6 +516,7 @@ class GrabCounter:
                 size = struct.unpack_from("<H", pending, 2)[0] * 4
                 if size == 0 or len(pending) < size:
                     break
+                self.requests.append(pending[:size])
                 if pending[0] == 36:
                     self.grabs += 1
                     if self.before_grab:
@@ -1107,11 +1109,46 @@ x.XOpenDisplay.restype = c.c_void_p
 x.XInternAtom.restype = x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
 d = c.c_void_p(x.XOpenDisplay(None))
 window = c.c_ulong(x.XCreateSimpleWindow(d, c.c_ulong(x.XDefaultRootWindow(d)), 0, 0, 1, 1, 0, 0, 0))
+atom = lambda name: c.c_ulong(x.XInternAtom(d, name.encode(), 0))
 for name in sys.argv[1:]:
-    x.XSetSelectionOwner(d, c.c_ulong(x.XInternAtom(d, name.encode(), 0)), window, c.c_ulong(0))
+    value = c.c_ulong(window.value)
+    x.XChangeProperty(d, c.c_ulong(x.XDefaultRootWindow(d)), atom(name), c.c_ulong(6), 32, 0, c.byref(value), 1)
+x.XSetSelectionOwner(d, atom(f'_X11_BRIDGE_AGENT_{window.value}'), window, c.c_ulong(0))
 x.XSync(d, 0)
 print('owned', flush=True)
 time.sleep(60)
+"""
+
+
+# Reads what a client that connects later could learn about the agents before it:
+# for every record name, whether its selection has ever changed hands (a claim
+# dated the first millisecond is refused if so), whether anyone owns it, and the
+# order in which the server created the names.
+TRACES = """
+import ctypes as c
+x = c.CDLL('libX11.so.6')
+x.XOpenDisplay.restype = c.c_void_p
+x.XInternAtom.restype = x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+x.XGetSelectionOwner.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+window = c.c_ulong(x.XCreateSimpleWindow(d, c.c_ulong(x.XDefaultRootWindow(d)), 0, 0, 1, 1, 0, 0, 0))
+low, high = c.c_int(), c.c_int()
+x.XDisplayKeycodes(d, c.byref(low), c.byref(high))
+codes = range(low.value, high.value + 1)
+names = [f'_X11_BRIDGE_BUTTON_{n}' for n in range(1, 6)]
+names += [f'_X11_BRIDGE_{kind}_{n}' for kind in ('KEY', 'HUSHED') for n in codes]
+atoms = [x.XInternAtom(d, name.encode(), 1) for name in names]
+assert all(atoms), 'a name was not created'
+assert atoms == sorted(atoms), 'the order of the names tells something'
+told = []
+for name, atom in zip(names, atoms):
+    if x.XGetSelectionOwner(d, c.c_ulong(atom)):
+        told.append(name)
+        continue
+    x.XSetSelectionOwner(d, c.c_ulong(atom), window, c.c_ulong(1))
+    if x.XGetSelectionOwner(d, c.c_ulong(atom)) != window.value:
+        told.append(name)
+print(*told)
 """
 
 
@@ -1377,7 +1414,16 @@ def check_modifiers(env, work):
             assert all(held()), "nothing was left held"
             return held
 
+        def agent_of(record):
+            return server_query(env, (
+                "x.XInternAtom.restype=x.XDefaultRootWindow.restype=c.c_ulong; t=c.c_ulong(); f=c.c_int(); "
+                "n=c.c_ulong(); a=c.c_ulong(); p=c.POINTER(c.c_ulong)(); "
+                "x.XGetWindowProperty(d,c.c_ulong(x.XDefaultRootWindow(d)),"
+                f"c.c_ulong(x.XInternAtom(d,b'{record}',1)),c.c_long(0),c.c_long(1),0,c.c_ulong(0),"
+                "c.byref(t),c.byref(f),c.byref(n),c.byref(a),c.byref(p)); print(p[0])"))
+
         held = killed_holding()
+        dead = agent_of(records(env)[0])
         presses = lambda: len(target.records("KeyPress"))
         count = presses()
         settle(lambda: presses() > count + 5, "the server did not repeat the key left down")
@@ -1388,6 +1434,10 @@ def check_modifiers(env, work):
         time.sleep(1.2)
         assert presses() == count, "the repeat went on"
         assert records(env) == [], records(env)
+        # The case that matters: the new agent has the dead one's window id.
+        assert server_query(env, (
+            "x.XInternAtom.restype=x.XGetSelectionOwner.restype=c.c_ulong; "
+            f"print(x.XGetSelectionOwner(d,c.c_ulong(x.XInternAtom(d,b'_X11_BRIDGE_AGENT_{dead}',1))))")) == dead
         assert stream.close() == 0
         print("the next agent releases what a killed agent held")
 
@@ -1448,6 +1498,66 @@ def check_modifiers(env, work):
         stream.frame()
         assert stream.close() == 0
         print("no record outlives what it stands for")
+
+        # What is typed leaves nothing for a client that connects afterwards.
+        # Under Shift on this keymap the letters are also hushed.
+        repeats = repeating_keys(env)
+        counter = GrabCounter(env)
+        try:
+            stream = Stream(env, target.xid, command=[
+                BLOOD_AGENT, "--display", counter.display, "--window", str(target.xid), "--allow-input"],
+                allow_input=True)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            xdotool("windowfocus", "--sync", str(target.xid))
+            send(stream, "MotionNotify", motion(30, 40))
+            started = len(counter.requests)
+
+            def tap(keysym):
+                send(stream, "KeyPress", key(keysym, 1))
+                send(stream, "KeyRelease", key(keysym, 0))
+
+            for letter in b"qzjxvkwf":
+                tap(letter)
+            send(stream, "KeyPress", key(shift, 1))
+            for letter in b"mpd":
+                tap(letter)
+            send(stream, "KeyPress", key(0x67, 1))
+            hushed = f"_X11_BRIDGE_HUSHED_{keycode_of(0x67)}"
+            assert hushed in records(env), records(env)
+            send(stream, "KeyRelease", key(0x67, 0))
+            settle(lambda: hushed not in records(env), "a hushed key's record outlived its release")
+            send(stream, "KeyPress", key(0x67, 1))
+            stream.send(PAUSE)
+            settle(lambda: records(env) == [], "a record outlived the release of all input")
+            os.set_blocking(stream.process.stderr.fileno(), False)
+            assert not stream.process.stderr.read(), "the agent logged while typing"
+            stream.send(RESUME)
+            stream.frame()
+            assert stream.close() == 0
+        finally:
+            counter.close()
+
+        def event(request):
+            """A key or button FakeInput, as its event code."""
+            return request[4] if len(request) == 36 and request[1] == 2 and request[4] in (2, 3, 4, 5) else 0
+
+        # A record is made before its press and dropped after its release, and
+        # no key takes a selection.
+        typed, unrecorded = counter.requests[started:], 0
+        assert not any(r[0] == 22 for r in typed), "typing changed a selection's owner"
+        for n, sent in enumerate(typed):
+            if event(sent) in (2, 4):
+                # Only a modifier lock and a read of the state come between.
+                before = [r[0] for r in typed[max(0, n - 4):n]]
+                unrecorded += 18 not in before
+            elif event(sent) in (3, 5):
+                assert 19 in [r[0] for r in typed[n + 1:n + 4]], "a release kept its record"
+        assert unrecorded == 0, f"{unrecorded} presses went before their records"
+        told = subprocess.check_output([sys.executable, "-I", "-c", TRACES], env=env, text=True, timeout=30).split()
+        assert not told, f"a later client can tell these were used: {told}"
+        assert records(env) == [] and modifiers(env) == (0, 0) and repeating_keys(env) == repeats
+        print("typing leaves no trace for a later client")
 
         def started_through(counter):
             try:
