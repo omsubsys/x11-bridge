@@ -1,0 +1,134 @@
+namespace spawn
+
+// Child processes through posix_spawnp. The standard library's own runner does
+// not compile with Blood 0.0.19 and clang 16 (undeclared llvm.fshr.i64).
+
+const FLAG_SIGDEF: i16 = 4
+const FLAG_SIGMASK: i16 = 8
+const FLAG_SETSID: i16 = 128
+const O_RDWR: i32 = 2
+const O_CLOEXEC: i32 = 524288
+const SIGPIPE_BIT: u64 = 4096
+const EINTR: i32 = 4
+const MAX_OUTPUT: u64 = 1048576
+
+/// This process's environment as `KEY=VALUE` text. Entries that are not UTF-8
+/// cannot be passed on and are left out.
+pub fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let value = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        out.push("$key=$value")
+    }
+    out
+}
+
+/// Set one variable, replacing any earlier value.
+pub fn set(mut env: Vec<str>, key: str, value: str) {
+    let prefix = "$key="
+    env.retain { entry => !entry.starts_with(prefix) }
+    env.push("$prefix$value")
+}
+
+/// Start `argv` in a new session with default SIGPIPE handling, no blocked
+/// signals and /dev/null for input, errors and, without `output`, output.
+priv fn start(argv: Vec<str>, env: Vec<str>, output: Option<i32>) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let failed = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", O_RDWR, 0)
+    failed |= if output is .Some(fd) {
+        std.sys.ProcSys.actions_dup(mut actions, fd, 1)
+    } else {
+        std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", O_RDWR, 0)
+    }
+    failed |= std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", O_RDWR, 0)
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let unblocked = std.sys.SigSet { words: [0u64; 16] }
+    let defaults = std.sys.SigSet { words: [0u64; 16] }
+    defaults.words[0] = SIGPIPE_BIT
+    failed |= std.sys.ProcSys.attrs_sigmask(mut attrs, mut unblocked)
+    failed |= std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults)
+    failed |= std.sys.ProcSys.attrs_flags(mut attrs, FLAG_SIGDEF | FLAG_SIGMASK | FLAG_SETSID)
+    if failed != 0 { fail std.os.Errno { code: failed } }
+    let pid = std.sys.SpawnPid { value: 0 }
+    // posix_spawnp returns its error instead of setting errno.
+    let code = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, env)?
+    if code != 0 { fail std.os.Errno { code: code } }
+    pid.value
+}
+
+/// Wait for a child. True when it exited with status zero.
+priv fn succeeded(pid: i32) -> bool needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let _ = std.sys.ProcSys.wait(pid, mut status, 0) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                fail std.os.Errno { code: code }
+            }
+        }
+        return status.value == 0
+    }
+}
+
+/// Start a program and leave it running after this process ends.
+pub fn detach(argv: Vec<str>, env: Vec<str>) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let _ = start(argv, env, .None)?
+}
+
+/// Run a program to completion. True when it exited with status zero.
+pub fn run(argv: Vec<str>, env: Vec<str>) -> bool needs { std.sys.ProcSys } fails { std.os.Errno } {
+    succeeded(start(argv, env, .None)?)?
+}
+
+/// Run a program and return its output, or `.None` when it failed.
+pub fn capture(argv: Vec<str>, env: Vec<str>) -> Option<std.bytes.Bytes> needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut pipe, O_CLOEXEC)?
+    let reader = std.os.from_raw(pipe.read)
+    defer std.os.close_quiet(move reader)
+    let writer = std.os.from_raw(pipe.write)
+    let started = try { start(argv, env, .Some(pipe.write))? }
+    // Only the child may hold the writing end, or the read below never ends.
+    std.os.close_quiet(move writer)
+    let pid = started?
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let complete = true
+    loop {
+        let room = scratch.slice_mut(0, 65536)
+        let count = std.os.Libc.read(pipe.read, mut room) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                complete = false
+                break
+            }
+        }
+        if count == 0i64 { break }
+        // Keep draining past the limit so the child can finish.
+        if out.len() + count.to_u64() > MAX_OUTPUT {
+            complete = false
+            continue
+        }
+        out.push_bytes(scratch.view_range(0, count.to_u64()))
+    }
+    if succeeded(pid)? && complete { .Some(out) } else { .None }
+}
+
+/// Replace this process with a fresh copy of itself using `env`.
+pub fn restart(env: Vec<str>) needs { std.sys.ProcSys, std.sys.Process, std.sys.Env } fails { std.os.Errno, std.sys.IoError } {
+    let path = std.sys.Process.self_path()?
+    let argv: Vec<str> = [path.clone()]
+    for arg in std.os.args() { argv.push(arg.clone()) }
+    let _ = std.sys.ProcSys.execve(path, argv, env)?
+}
+
+test "setting a variable replaces only that variable" {
+    let env: Vec<str> = ["A=1", "AB=2", "A=3"]
+    set(mut env, "A", "4")
+    assert env == ["AB=2", "A=4"]
+}

@@ -16,6 +16,8 @@ pub struct Pointer {
 @derive(Copy)
 pub struct Location {
     pub same_screen: bool
+    /// The mapped child of the destination window at this point, or 0.
+    pub child: u32
     pub x: i16
     pub y: i16
 }
@@ -86,12 +88,17 @@ pub fn query_pointer(mut d: Display, window: u32) -> Pointer needs { std.os.Libc
 
 /// Translate window coordinates into root coordinates.
 pub fn translate_to_root(mut d: Display, window: u32, x: i16, y: i16) -> Location needs { std.os.Libc } fails { Unavailable } {
+    translate(mut d, window, d.root, x, y)?
+}
+
+/// Translate coordinates from one window to another.
+pub fn translate(mut d: Display, window: u32, into: u32, x: i16, y: i16) -> Location needs { std.os.Libc } fails { Unavailable } {
     let packet = std.bytes.Bytes.with_capacity(16)
     packet.push_byte(40)
     packet.push_byte(0)
     packet.push_u16_le(4)
     packet.push_u32_le(window)
-    packet.push_u32_le(d.root)
+    packet.push_u32_le(into)
     packet.push_u16_le(x.to_u16())
     packet.push_u16_le(y.to_u16())
     let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
@@ -101,6 +108,7 @@ pub fn translate_to_root(mut d: Display, window: u32, x: i16, y: i16) -> Locatio
     }
     Location {
         same_screen: view[1] != 0
+        child: std.bytes.load_u32_le(view, 8)
         x: std.bytes.load_u16_le(view, 12).to_i16()
         y: std.bytes.load_u16_le(view, 14).to_i16()
     }

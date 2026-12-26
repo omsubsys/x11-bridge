@@ -17,10 +17,14 @@ priv fn parse_window(text: str) -> Option<u32> {
     .Some(value.to_u32())
 }
 
-priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock, std.sys.Process } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno, stream.Stopped } {
+priv fn work() -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno, stream.Stopped } {
     // A vanished consumer must surface as a write error, so cleanup still runs.
     std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
+    if args.len() > 0 && args[0] == "--desktop" {
+        desktop.run(args.slice(1, args.len()))?
+        return 0
+    }
     let display: Option<str> = .None
     let window: Option<u32> = .None
     let allow_input = false
@@ -62,13 +66,9 @@ priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock, std.sys.P
         return 1
     }
     defer x11.close(mut d)
-    let nonce = std.sys.Random.bytes(8)?
-    let generation = std.bytes.load_u64_le(nonce.view_of(), 0)
-    if generation == 0 {
-        generation = 1
-    }
+    let generation = stream.new_generation()?
     if window is .Some(target) {
-        stream.run(mut d, target, generation, allow_input)?
+        stream.run(mut d, target, generation, if allow_input { .Focused } else { .View })?
         return 0
     }
     let windows = x11.catalogue(mut d)?
@@ -92,7 +92,7 @@ priv fn report_failure(reason: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
         try {
             work()?
         } catch {

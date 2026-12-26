@@ -2,8 +2,8 @@
 
 The Blood workspace contains the SEAM v1 protocol and a Linux X11 agent.
 The agent lists windows on an authenticated local display and streams one
-window, with opt-in input, resize and plain-text clipboard. Desktop-entry
-launch is still pending.
+window, with opt-in input, resize and plain-text clipboard. It can also launch
+installed applications and stream their windows.
 Keep existing deployments pinned until the [streaming requirements](HANDOFF.md)
 pass and release publishing resumes.
 
@@ -33,6 +33,28 @@ The consumer speaks on stdin. The server needs the Composite and DAMAGE
 extensions. Add `--allow-input` to accept keys, clicks and resize requests;
 this also needs XTEST.
 Plain-text clipboard sharing is offered too when the server has XFIXES.
+
+## Desktop applications
+
+`--desktop` operations use `DISPLAY`. When it is unset, as in most SSH logins,
+the agent takes the desktop variables from the user's systemd manager. `TOKEN` is
+32 hex digits chosen by the consumer; it marks the processes of one launch.
+
+| Operation | Result |
+| --- | --- |
+| `--desktop list` | One `ID<TAB>name` line per application |
+| `--desktop open TOKEN ID` | Reuses a running copy or launches one, then prints each window's XID |
+| `--desktop launch TOKEN ID` | Always launches, then prints each window's XID |
+| `--desktop watch TOKEN` | Prints the windows of an earlier launch |
+| `--desktop attach TOKEN XID` | Streams a window of that launch |
+| `--desktop attach-app TOKEN XID ID` | Also accepts a window of the running application |
+
+Printing continues until every window has closed or standard input closes.
+Launching needs `gio`, and `dbus-run-session` for D-Bus activated entries. The X
+server needs XRes 1.2. A click may land on an unfocused window; keys need focus.
+
+Not ported yet: separate Chromium and web-app profiles, AppImage ownership, the
+ChatGPT and Hermes launchers, and raising or resizing windows through Hyprland.
 
 ## Protocol
 

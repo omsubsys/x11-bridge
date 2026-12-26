@@ -185,9 +185,9 @@ def packet(kind, generation, window, payload=b""):
 class Stream:
     """A consumer driving the agent's selected-window transport."""
 
-    def __init__(self, env, xid, allow_input=False):
+    def __init__(self, env, xid, allow_input=False, command=None):
         self.process = subprocess.Popen(
-            [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)]
+            command or [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)]
             + (["--allow-input"] if allow_input else []),
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
@@ -919,6 +919,219 @@ def check_stream_errors(env, spawn):
     print("protocol violations and bad windows are rejected")
 
 
+class Watch:
+    """A desktop operation that prints one window identity per line."""
+
+    def __init__(self, env, *args):
+        self.process = subprocess.Popen(
+            [BLOOD_AGENT, "--desktop", *args], env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.pending = b""
+
+    def window(self, timeout=15):
+        deadline = time.monotonic() + timeout
+        fd = self.process.stdout.fileno()
+        while b"\n" not in self.pending:
+            left = deadline - time.monotonic()
+            ready = left > 0 and select.select([fd], [], [], left)[0]
+            chunk = os.read(fd, 4096) if ready else b""
+            if not chunk:
+                return None
+            self.pending += chunk
+        line, self.pending = self.pending.split(b"\n", 1)
+        return int(line)
+
+    def finish(self, timeout=15):
+        """Hang up and return the exit status and diagnostics."""
+        self.process.stdin.close()
+        status = self.process.wait(timeout=timeout)
+        error = self.process.stderr.read().decode()
+        self.process.stdout.close()
+        self.process.stderr.close()
+        return status, error
+
+
+def check_desktop(env, spawn, work):
+    """List, launch, attach to and reconnect with desktop entries."""
+    home, system = os.path.join(work, "data"), os.path.join(work, "system")
+    env = dict(env, XDG_DATA_HOME=home, XDG_DATA_DIRS=system, LANG="de_AT.UTF-8",
+               XDG_CURRENT_DESKTOP="Fixture:Other")
+    env.pop("LANGUAGES", None)
+    report = os.path.join(work, "child-status")
+    # Records what the launched process inherited, then becomes the fixture.
+    script = os.path.join(work, "launched")
+    Path(script).write_text(
+        "#!/bin/sh\ngrep -E '^Sig(Ign|Blk)' /proc/self/status > " + report + "\n"
+        "ls -l /proc/$$/fd > " + report + ".fd\n"
+        "echo \"$GDK_BACKEND\" > " + report + ".env\n"
+        "exec xev -name ${1:-blood-launched} -geometry 200x150+300+200\n")
+    os.chmod(script, 0o755)
+
+    def entry(base, name, body, header="[Desktop Entry]\n"):
+        path = Path(base, "applications", name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((header + body).encode() if isinstance(body, str) else body)
+
+    app = "Type=Application\n"
+    entry(home, "launched.desktop", app + f"Name=zebra\nName[de]=Launched\nExec={script}\n")
+    entry(home, "bus.desktop", app + "Name=Bus\nDBusActivatable=true\n"
+          f"Exec={script} blood-bus\n")
+    entry(home, "term.desktop", app + "Name=äpfel\nStartupWMClass=xterm\n"
+          'Exec=xterm -title "blood reuse" %U\n')
+    entry(home, "kde/nested.desktop", app + "Name=Nested\nExec=true\n")
+    entry(home, "masked.desktop", app + "Name=Masked\nHidden=true\nExec=true\n")
+    entry(system, "masked.desktop", app + "Name=Must stay hidden\nExec=true\n")
+    entry(system, "system.desktop", app + "Name=System\nOnlyShowIn=fixture;\nExec=true\n")
+    entry(system, "elsewhere.desktop", app + "Name=E\nOnlyShowIn=KDE;\nExec=true\n")
+    entry(system, "terminal.desktop", app + "Name=T\nTerminal=true\nExec=true\n")
+    entry(system, "broken.desktop", app + "Name=B\nnot a key\n")
+    entry(system, "tab.desktop", app + "Name=a\\tb\nExec=true\n")
+    entry(system, "latin.desktop", b"[Desktop Entry]\nType=Application\nName=\xe4\n")
+
+    def desktop(*args, **options):
+        return subprocess.run([BLOOD_AGENT, "--desktop", *args], env=options.get("env", env),
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
+
+    listed = desktop("list")
+    assert listed.returncode == 0, listed.stderr
+    assert listed.stdout.decode() == (
+        "bus.desktop\tBus\nlaunched.desktop\tLaunched\nkde-nested.desktop\tNested\n"
+        "system.desktop\tSystem\nterm.desktop\täpfel\n"), listed.stdout.decode()
+    print("desktop entries are listed")
+
+    def clean_signals():
+        inherited = Path(report).read_text()
+        ignored = int(re.search(r"SigIgn:\s+(\w+)", inherited).group(1), 16)
+        assert not ignored & 1 << 12, f"launched process ignores SIGPIPE: {inherited}"
+        assert int(re.search(r"SigBlk:\s+(\w+)", inherited).group(1), 16) == 0, inherited
+
+    token, other = "0123456789abcdef" * 2, "f" * 32
+    launched = Watch(env, "open", token, "launched.desktop")
+    xid = launched.window()
+    assert xid and xid == wait_for_title(env, "blood-launched"), "launched window not reported"
+    clean_signals()
+    # The agent's X connection holds input state; an application must not get it.
+    assert "socket:" not in Path(report + ".fd").read_text(), Path(report + ".fd").read_text()
+    assert Path(report + ".env").read_text().strip() == "x11"
+    print("open launches an application and reports its window")
+
+    for args in (["attach", other, str(xid)], ["attach-app", other, str(xid), "term.desktop"],
+                 ["attach", token, "1"], ["attach", token, "junk"], ["attach", "short", str(xid)],
+                 ["attach-app", token, str(xid), "missing.desktop"], ["open", token, "missing.desktop"],
+                 ["open", token], ["unknown", token], []):
+        assert desktop(*args).returncode != 0, f"accepted {args}"
+    print("foreign windows and invalid operations are rejected")
+
+    # A click on the unfocused window is delivered; a key is not.
+    focus = Events(env, work, "blood-focused", "200x150+20+20")
+    subprocess.run(["xdotool", "windowfocus", "--sync", str(focus.xid)], env=env, check=True, timeout=5)
+    subprocess.run(["xdotool", "mousemove", "5", "5"], env=env, check=True, timeout=5)
+    before = subprocess.check_output(["xdotool", "getmouselocation"], env=env, timeout=5)
+    stream = Stream(env, xid, allow_input=True,
+                    command=[BLOOD_AGENT, "--desktop", "attach-app", token, str(xid), "launched.desktop"])
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    stream.frame()
+    log = os.path.join(work, "clicks")
+    watcher = spawn_logged(env, ["stdbuf", "-oL", "xev", "-id", str(xid)], log)
+    settle(lambda: Path(log).exists(), "xev did not attach")
+    time.sleep(0.5)
+    stream.send(INPUT, payload=motion(60, 70))
+    stream.send(INPUT, payload=key(0x71, 1))
+    stream.send(INPUT, payload=key(0x71, 0))
+    # A resize proves the earlier messages were processed.
+    stream.send(RESIZE, payload=struct.pack("<II", 210, 160))
+    stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (210, 160))
+    after = subprocess.check_output(["xdotool", "getmouselocation"], env=env, timeout=5)
+    assert before == after, "hovering over an unfocused window moved the real pointer"
+    time.sleep(0.3)
+    assert "keysym 0x71" not in Path(log).read_text(errors="replace"), "key sent without focus"
+    assert not focus.saw("KeyPress", "keysym 0x71"), "key sent to the focused window"
+    location = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+    left, top = (int(re.search(rf"Absolute upper-left {axis}:\s+(-?\d+)", location).group(1)) for axis in "XY")
+    stream.send(INPUT, payload=motion(60, 70))
+    stream.send(INPUT, payload=button(1, 1))
+    settle(lambda: button_down(env, 1), "click on an unfocused window was not pressed")
+    pointer = subprocess.check_output(["xdotool", "getmouselocation"], env=env, text=True, timeout=5)
+    assert f"x:{left + 60} y:{top + 70} " in pointer, (pointer, left, top)
+    stream.send(INPUT, payload=button(1, 0))
+    settle(lambda: not button_down(env, 1), "click was not released")
+    print("clicks reach an unfocused desktop window, keys and hovering do not")
+
+    # Nothing is pressed through a window that covers the target.
+    cover = Events(env, work, "blood-over", "700x600+0+0")
+    subprocess.run(["xdotool", "windowraise", str(cover.xid)], env=env, check=True, timeout=5)
+    time.sleep(0.3)
+    stream.send(INPUT, payload=motion(20, 20))
+    stream.send(INPUT, payload=button(1, 1))
+    stream.send(RESIZE, payload=struct.pack("<II", 220, 170))
+    stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (220, 170))
+    assert not button_down(env, 1) and not cover.records("ButtonPress"), "clicked a covering window"
+    cover.stop()
+    focus.stop()
+    assert stream.close() == 0
+    watcher.terminate()
+    watcher.wait(timeout=5)
+    print("covered desktop windows are not clicked")
+
+    # Closing the last window ends the operation by itself.
+    subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5,
+                   stdout=subprocess.DEVNULL)
+    assert launched.process.wait(timeout=15) == 0
+    launched.finish()
+    print("the operation ends after the last window closes")
+
+    bus = Watch(env, "launch", token, "bus.desktop")
+    xid = bus.window()
+    assert xid and xid == wait_for_title(env, "blood-bus"), "D-Bus application not reported"
+    # GIO resets signals itself; this path shows what the agent passes on.
+    clean_signals()
+    assert bus.finish()[0] == 0
+    assert subprocess.run(["xwininfo", "-id", str(xid)], env=env, timeout=5,
+                          capture_output=True).returncode == 0, "hanging up closed the application"
+    again = Watch(env, "watch", token)
+    assert again.window() == xid, "watch did not find the running launch"
+    assert again.finish()[0] == 0
+    subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5,
+                   stdout=subprocess.DEVNULL)
+    print("D-Bus applications launch and survive a hangup")
+
+    # A running copy is reused by open, never by launch.
+    child = spawn(["xterm", "-title", "blood reuse"])
+    xid = wait_for_title(env, "blood reuse")
+    reused = Watch(env, "open", other, "term.desktop")
+    windows = {reused.window()}
+    extra = reused.window(timeout=1)
+    assert extra is None, f"announced an unrelated window {extra}"
+    assert reused.finish()[0] == 0
+    running = {w for w in client_list(env)
+               if b"XTerm" in subprocess.check_output(["xprop", "-id", str(w), "WM_CLASS"], env=env)}
+    assert windows <= running and xid in running, (windows, running)
+    stream = Stream(env, xid, allow_input=True,
+                    command=[BLOOD_AGENT, "--desktop", "attach-app", other, str(xid), "term.desktop"])
+    assert stream.close() == 0
+    child.terminate()
+    print("open reuses a running application")
+
+    # Without DISPLAY the session comes from systemd.
+    tools = os.path.join(work, "tools")
+    os.mkdir(tools)
+    fake = Path(tools, "systemd-run")
+    fake.write_text(f"#!/bin/sh\nprintf 'DISPLAY={DISPLAY}\\0XDG_DATA_DIRS={system}\\0PATH=/nowhere\\0'\n")
+    fake.chmod(0o755)
+    remote = dict(env, PATH=f"{tools}:{env['PATH']}", XDG_DATA_DIRS="/nowhere")
+    del remote["DISPLAY"]
+    assert desktop("list", env=remote).stdout == listed.stdout, "session environment not imported"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    failed = desktop("list", env=remote)
+    assert failed.returncode == 1 and b"No authenticated desktop DISPLAY" in failed.stderr
+    print("the graphical session environment is imported")
+
+
+def spawn_logged(env, command, path):
+    with open(path, "wb") as output:
+        return subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
+
+
 def main():
     work = tempfile.mkdtemp(prefix="blood-e2e.")
     log = open(os.path.join(work, "servers.log"), "wb")
@@ -985,6 +1198,7 @@ def main():
         check_release_paths(env, spawn, work)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
+        check_desktop(env, spawn, work)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)

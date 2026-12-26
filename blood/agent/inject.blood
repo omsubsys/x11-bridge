@@ -15,6 +15,22 @@ priv struct Held {
     keycode: u8
 }
 
+/// What a transport may do to its window.
+@derive(Copy)
+pub enum Mode {
+    View
+    /// All input needs the window to hold keyboard focus.
+    Focused
+    /// Keys need focus. Clicks may land on an unfocused window, as on a desktop.
+    Desktop
+}
+
+@derive(Copy)
+priv struct Point {
+    x: u32
+    y: u32
+}
+
 /// Keys and buttons pressed by this transport. Only these are ever released.
 pub struct Injector {
     priv window: u32
@@ -24,16 +40,19 @@ pub struct Injector {
     /// The last motion pointed off screen, so the pointer is not where the
     /// consumer thinks it is and a press would land somewhere else.
     priv astray: bool
+    priv desktop: bool
+    /// Where the consumer's pointer is. Only desktop transports keep it.
+    priv at: Option<Point>
 }
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false }
+    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None }
 }
 
-pub fn start(mut d: x11.Display, window: u32) -> Injector needs { std.os.Libc } fails { x11.Unavailable } {
+pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.os.Libc } fails { x11.Unavailable } {
     let xtest = x11.start_xtest(mut d)?
-    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false }
+    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -49,11 +68,14 @@ pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc
     }
     i.keys.clear()
     i.buttons.clear()
+    i.at = .None
 }
 
-/// Release held input once the window no longer has keyboard focus.
+/// Release held input once the window no longer has keyboard focus. A desktop
+/// click does not need focus, so there only held keys count.
 pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
-    if i.holding() && x11.get_input_focus(mut d)? != i.window {
+    let needed = if i.desktop { i.keys.len() > 0 } else { i.holding() }
+    if needed && x11.get_input_focus(mut d)? != i.window {
         i.release(mut d)?
     }
 }
@@ -72,7 +94,8 @@ pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input
 }
 
 priv fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
-    if x11.get_input_focus(mut d)? != i.window {
+    let focused = x11.get_input_focus(mut d)? == i.window
+    if !focused && (!i.desktop || input is .Key { .. }) {
         i.release(mut d)?
         return
     }
@@ -85,9 +108,20 @@ priv fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: proto
         fail x11.Unavailable {}
     }
     match input {
-        .Motion { x, y } => i.motion(mut d, geometry, x, y)?
+        .Motion { x, y } => if i.desktop {
+            i.at = .Some(Point { x: x, y: y })
+            // Hovering must not move the real pointer over other windows.
+            if focused || i.buttons.len() > 0 {
+                let _ = i.move_onto_window(mut d, geometry, Point { x: x, y: y })?
+            }
+        } else {
+            i.motion(mut d, geometry, x, y)?
+        }
         .Key { keysym, pressed } => i.key(mut d, keysym, pressed)?
-        .Button { button, pressed } => i.button(mut d, geometry, button, pressed)?
+        .Button { button, pressed } => {
+            if i.desktop && !i.aim(mut d, geometry, pressed)? { return }
+            i.button(mut d, geometry, button, pressed)?
+        }
         .ReleaseAll => ()
     }
 }
@@ -109,6 +143,52 @@ priv fn Injector.motion(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
         return
     }
     x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
+}
+
+/// Move the pointer to a point of the window. False when the point is outside
+/// the window, off screen or covered; the pointer then stays where it was.
+priv fn Injector.move_onto_window(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, to: Point) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    if to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() || to.x > 32767 || to.y > 32767 {
+        return false
+    }
+    let x = to.x.to_i16()
+    let y = to.y.to_i16()
+    let at = x11.translate_to_root(mut d, i.window, x, y)?
+    let .Some(screen) = x11.get_geometry(mut d, d.root)? else { fail x11.Unavailable {} }
+    if !at.same_screen || at.x < 0 || at.y < 0 ||
+        at.x.to_i32() >= screen.width.to_i32() || at.y.to_i32() >= screen.height.to_i32() {
+        return false
+    }
+    // Follow the stacking order down to the window. A window manager may have
+    // put it inside a frame.
+    let child = at.child
+    let depth: u64 = 0
+    while child != i.window {
+        if child == 0 || depth >= MAX_DEPTH { return false }
+        child = x11.translate(mut d, i.window, child, x, y)?.child
+        depth += 1
+    }
+    x11.fake_input(mut d, i.xtest, MOTION, 0, at.x, at.y)?
+    true
+}
+
+/// Bring the pointer to the consumer's position before a desktop click. False
+/// when a press must not be delivered; held input is then released.
+priv fn Injector.aim(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, pressed: bool) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(to) = i.at else {
+        i.release(mut d)?
+        return false
+    }
+    let moved = i.move_onto_window(mut d, geometry, to)?
+    // A release goes through even when a menu now covers the window.
+    if !pressed { return true }
+    if moved {
+        // The server may have clamped the pointer to another pixel.
+        let pointer = x11.query_pointer(mut d, i.window)?
+        if pointer.win_x.to_i32() == to.x.to_i32() && pointer.win_y.to_i32() == to.y.to_i32() { return true }
+    }
+    i.release(mut d)?
+    false
 }
 
 /// The keycode that produces `keysym` without modifiers.
