@@ -61,7 +61,7 @@ priv fn work() -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails 
         std.sys.Stdio.eprintln("x11-bridge-agent: display must be a local authenticated X11 address")
         return 1
     }
-    let .Some(d) = x11.open(display) else {
+    let .Some(d) = x11.open(display, window.is_none()) else {
         std.sys.Stdio.eprintln("x11-bridge-agent: cannot open the authenticated display")
         return 1
     }

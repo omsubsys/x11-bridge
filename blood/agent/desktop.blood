@@ -386,7 +386,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } 
     } else if !(((action == "open" || action == "launch") && extra == 1) || (action == "watch" && extra == 0)) {
         fail stream.Stopped { reason: "invalid desktop operation" }
     }
-    let .Some(d) = x11.open(std.sys.Env.var("DISPLAY") ?? "") else {
+    let .Some(d) = x11.open(std.sys.Env.var("DISPLAY") ?? "", false) else {
         fail stream.Stopped { reason: "cannot open the authenticated display" }
     }
     defer x11.close(mut d)

@@ -16,6 +16,10 @@ const TITLE_WORDS: u32 = 1024
 /// told to stop. While the agent runs there is no limit: another client may
 /// hold the server for as long as it likes.
 const STOP_MS: i32 = 3000
+/// How long a one-shot command waits through the server's silence. It holds
+/// nothing and its consumer may have closed its input from the start, as SSH
+/// does, so neither counts as an order to stop. Signals end it at once.
+const ONCE_MS: i32 = 15000
 const POLLRDHUP: i16 = 0x2000
 const POLLHUP: i16 = 0x10
 const POLLERR: i16 = 0x8
@@ -106,8 +110,10 @@ pub struct Display {
     priv signals: i32
     /// The agent has been told to stop.
     priv stopping: bool
-    /// The server stayed silent past the limit while stopping.
+    /// The server stayed silent past the limit.
     priv stuck: bool
+    /// A one-shot command: every wait is limited by `ONCE_MS`.
+    priv once: bool
 }
 
 pub fn Display.closed() -> Display {
@@ -134,6 +140,7 @@ pub fn Display.closed() -> Display {
         signals: -1
         stopping: false
         stuck: false
+        once: false
     }
 }
 
@@ -214,14 +221,16 @@ pub fn close(mut d: Display) needs { std.os.Libc } {
     d.inbuf.clear()
 }
 
-pub fn open(display: str) -> Option<Display> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    let d = open_inner(display) catch {
+/// Connect. `once` marks a command that answers and ends, rather than one that
+/// streams or watches for as long as its consumer stays.
+pub fn open(display: str, once: bool) -> Option<Display> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let d = open_inner(display, once) catch {
         Unavailable { .. } => return .None
     }
     .Some(d)
 }
 
-priv fn open_inner(display: str) -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Unavailable } {
+priv fn open_inner(display: str, once: bool) -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Unavailable } {
     let .Some(addr) = parse_display(display) else { fail Unavailable {} }
     let path: str = "/tmp/.X11-unix/X"
     std.text.push_u64(mut path, addr.number)
@@ -239,8 +248,9 @@ priv fn open_inner(display: str) -> Display needs { std.sys.Env, std.sys.Fs, std
     }
     let cookie = read_cookie(addr.number)
     send_handshake(fd, cookie)?
-    let setup = read_setup(fd)?
+    let setup = read_setup(fd, once)?
     let d = parse_setup(setup, addr.screen, fd)?
+    d.once = once
     d
 }
 
@@ -392,14 +402,14 @@ priv fn wait_for(mut d: Display, events: i16) needs { std.os.Libc } fails { Unav
         if d.stuck { fail Unavailable {} }
         let fds = std.os.poll_batch(d.fd, events)
         let count: u64 = 1
-        if d.watching && !d.stopping {
+        if d.watching && !d.stopping && !d.once {
             fds.items[1] = std.os.PollFd { fd: d.signals, events: POLLIN, revents: 0 }
             // Hang-ups only: waiting input is no reason to stop.
             fds.items[2] = std.os.PollFd { fd: 0, events: POLLRDHUP, revents: 0 }
             fds.items[3] = std.os.PollFd { fd: 1, events: 0, revents: 0 }
             count = 4
         }
-        let limit: i32 = if d.stopping { STOP_MS } else { -1 }
+        let limit: i32 = if d.once { ONCE_MS } else if d.stopping { STOP_MS } else { -1 }
         let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), limit) catch {
             std.os.Errno { code } => if code == EINTR { continue } else { fail Unavailable {} }
         }
@@ -440,18 +450,19 @@ priv fn read_available(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 needs { s
     }
 }
 
-/// Wait for more of the server's setup. There is no limit until the consumer
-/// hangs up; signals still end the process here, as nothing is held yet.
-priv fn await_setup(fd: i32) needs { std.os.Libc } fails { Unavailable } {
+/// Wait for more of the server's setup. A stream has no limit until its consumer
+/// hangs up, and a one-shot command `ONCE_MS`; signals still end the process
+/// here, as nothing is held yet.
+priv fn await_setup(fd: i32, once: bool) needs { std.os.Libc } fails { Unavailable } {
     let left = false
     loop {
         let fds = std.os.poll_batch(fd, POLLIN)
         let count: u64 = 1
-        if !left {
+        if !left && !once {
             fds.items[1] = std.os.PollFd { fd: 0, events: POLLRDHUP, revents: 0 }
             count = 2
         }
-        let limit: i32 = if left { STOP_MS } else { -1 }
+        let limit: i32 = if once { ONCE_MS } else if left { STOP_MS } else { -1 }
         let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), limit) catch {
             std.os.Errno { code } => if code == EINTR { continue } else { fail Unavailable {} }
         }
@@ -461,13 +472,13 @@ priv fn await_setup(fd: i32) needs { std.os.Libc } fails { Unavailable } {
     }
 }
 
-priv fn read_exact_blocking(fd: i32, mut buf: std.bytes.Bytes, from: u64, count: u64) needs { std.os.Libc } fails { Unavailable } {
+priv fn read_exact_blocking(fd: i32, mut buf: std.bytes.Bytes, from: u64, count: u64, once: bool) needs { std.os.Libc } fails { Unavailable } {
     let scratch = std.bytes.Bytes.zeroed(65536)
     let at: u64 = 0
     while at < count {
         let want = std.num.min(count - at, 65536)
         let dst = scratch.slice_mut(0, want)
-        await_setup(fd)?
+        await_setup(fd, once)?
         let n = read_available(fd, mut dst, 0)?
         if n < 0i64 {
             fail Unavailable {}
@@ -503,9 +514,9 @@ priv fn send_handshake(fd: i32, cookie: Option<Vec<u8>>) needs { std.os.Libc } f
     }
 }
 
-priv fn read_setup(fd: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
+priv fn read_setup(fd: i32, once: bool) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
     let setup = std.bytes.Bytes.zeroed(8)
-    read_exact_blocking(fd, mut setup, 0, 8)?
+    read_exact_blocking(fd, mut setup, 0, 8, once)?
     if setup.byte(0) != 1u8 {
         fail Unavailable {}
     }
@@ -516,7 +527,7 @@ priv fn read_setup(fd: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { Una
     }
     if extra > 0 {
         setup.resize(8 + extra, 0)
-        read_exact_blocking(fd, mut setup, 8, extra)?
+        read_exact_blocking(fd, mut setup, 8, extra, once)?
     }
     setup
 }
@@ -623,6 +634,7 @@ priv fn parse_setup(setup: std.bytes.Bytes, screen_number: u64, fd: i32) -> Disp
         signals: -1
         stopping: false
         stuck: false
+        once: false
     }
 }
 
@@ -1142,7 +1154,7 @@ priv fn silent_server() -> (Display, i32) needs { std.os.Libc } fails { std.os.E
         image_byte_order: 0, formats: Vec.new<Format>(), visuals: Vec.new<Visual>(), min_keycode: 0,
         max_keycode: 0, max_request_bytes: 4194304, id_base: 0, id_mask: 0, next_id: 0, sequence: 0,
         events: Vec.new<std.bytes.Bytes>(), inbuf: std.bytes.Bytes.new(), last_error: 0,
-        watching: false, signals: -1, stopping: false, stuck: false
+        watching: false, signals: -1, stopping: false, stuck: false, once: false
     }
     (d, std.os.into_raw(far))
 }
