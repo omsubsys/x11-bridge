@@ -13,6 +13,9 @@ const EVENT_PROPERTY: u8 = 28
 // StructureNotify, FocusChange and PropertyChange.
 const WINDOW_EVENTS: u32 = 0x620000
 const FRAME_NS: u64 = 33000000
+/// Failed captures in a row before giving up, about 5 seconds' worth. A window
+/// that keeps resizing can spoil many.
+const MAX_RACES: u32 = 150
 const DRAIN_NS: u64 = 2000000000
 const STDIN: i32 = 0
 const STDOUT: i32 = 1
@@ -321,27 +324,48 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
     }
 }
 
+/// Append a Window and a Frame packet. The pixels are read straight into `out`,
+/// so without `.Ready` it can end in part of a packet.
+priv fn Session.queue_frame(mut s: Session, mut d: x11.Display, capture: x11.Capture, window: u32) -> x11.Shot<()> needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    // The window can vanish between two requests; its DestroyNotify follows.
+    let .Some(title) = x11.window_title(mut d, window)? else { return .Hidden }
+    // Nothing may come between measuring and reading: a resize there spoils
+    // the capture.
+    let view = match x11.measure(mut d, capture)? {
+        .Ready(found) => found
+        .Hidden => return .Hidden
+        .Gone => return .Gone
+        .TooLarge => return .TooLarge
+        .Raced => return .Raced
+    }
+    s.send(protocol.Message.Window { width: view.width, height: view.height, title: bounded_title(title) })?
+    protocol.write_frame_start(mut s.out, s.generation, WINDOW, view.width, view.height)?
+    x11.shoot(mut d, capture, view, mut s.out)?
+}
+
 priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error, Stopped } {
-    match x11.shoot(mut d, capture)? {
-        .Frame { width, height, rgba } => {
-            let .Some(title) = x11.window_title(mut d, window)? else {
-                // The window vanished between the two requests.
-                return
-            }
-            s.send(protocol.Message.Window { width: width, height: height, title: bounded_title(title) })?
-            s.send(protocol.Message.Frame { width: width, height: height, rgba: rgba })?
+    let start = s.out.len()
+    match s.queue_frame(mut d, capture, window)? {
+        .Ready(_) => {
             s.dirty = false
             s.failures = 0
+            return
         }
-        .Hidden => ()
+        .Hidden => {
+            s.out.truncate(start)
+            s.failures = 0
+        }
         .Gone => {
+            s.out.truncate(start)
             injector.release(mut d)?
             s.destroy()?
         }
         .TooLarge => fail Stopped { reason: "window exceeds frame limit" }
         .Raced => {
+            // Still dirty, so the next pass tries again.
+            s.out.truncate(start)
             s.failures += 1
-            if s.failures >= 3 { fail x11.Unavailable {} }
+            if s.failures >= MAX_RACES { fail x11.Unavailable {} }
         }
     }
 }
