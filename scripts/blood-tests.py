@@ -3,6 +3,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -12,6 +13,25 @@ from pathlib import Path
 
 BLOOD_AGENT = "/usr/local/bin/x11-bridge-agent"
 DISPLAY = ":99"
+
+# An override-redirect popup over the whole fixture, held until killed.
+POPUP = """
+import ctypes as c, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+w = c.c_ulong(x.XCreateSimpleWindow(d, root, 0, 0, 500, 400, 0, c.c_ulong(0), c.c_ulong(0)))
+# CWOverrideRedirect; override_redirect sits at this offset in XSetWindowAttributes.
+attributes = (c.c_long * 15)()
+attributes[11] = 1
+x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+x.XMapRaised(d, w)
+x.XSync(d, 0)
+print("mapped", flush=True)
+time.sleep(60)
+"""
 
 # Withdraw or map another client's window; no installed X tool can do both.
 REMAP = """
@@ -153,7 +173,8 @@ def wait_for_title(env, title, timeout=30):
     raise AssertionError(f"window {title} did not appear")
 
 
-HELLO, WINDOW, DESTROY, FRAME, PAUSE, RESUME = 1, 2, 3, 4, 6, 7
+HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
+VIEW, CONTROL = 1, 1 | 2 | 4
 
 
 def packet(kind, generation, window, payload=b""):
@@ -163,14 +184,16 @@ def packet(kind, generation, window, payload=b""):
 class Stream:
     """A consumer driving the agent's selected-window transport."""
 
-    def __init__(self, env, xid):
+    def __init__(self, env, xid, allow_input=False):
         self.process = subprocess.Popen(
-            [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)],
+            [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)]
+            + (["--allow-input"] if allow_input else []),
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.pending = b""
         kind, self.generation, window, payload = self.read()
-        assert (kind, window, payload) == (HELLO, 0, struct.pack("<I", 1)), "bad stream handshake"
+        offered = struct.pack("<I", CONTROL if allow_input else VIEW)
+        assert (kind, window, payload) == (HELLO, 0, offered), "bad stream handshake"
 
     def send(self, kind, window=1, payload=b"", generation=None):
         data = packet(kind, self.generation if generation is None else generation, window, payload)
@@ -300,6 +323,336 @@ def check_streaming(env, spawn):
         print("destroy ends the subscription")
 
 
+def motion(x, y):
+    return struct.pack("<BII", 0, x, y)
+
+
+def button(number, pressed):
+    return struct.pack("<BBB", 1, number, pressed)
+
+
+def key(keysym, pressed):
+    return struct.pack("<BBI", 2, pressed, keysym)
+
+
+def server_query(env, body):
+    """Run Xlib calls in a fresh client, independent of the agent."""
+    code = (
+        "import ctypes as c; x=c.CDLL('libX11.so.6'); "
+        "x.XOpenDisplay.restype=c.c_void_p; x.XDefaultRootWindow.restype=c.c_ulong; "
+        "d=c.c_void_p(x.XOpenDisplay(None)); " + body
+    )
+    return subprocess.check_output(
+        [sys.executable, "-I", "-c", code], env=env, text=True, timeout=5).strip()
+
+
+def key_down(env, keycode):
+    return server_query(env, (
+        "k=(c.c_ubyte*32)(); x.XQueryKeymap(d,k); "
+        f"print(k[{keycode // 8}] >> {keycode % 8} & 1)")) == "1"
+
+
+def button_down(env, number):
+    return server_query(env, (
+        "r=c.c_ulong(); w=c.c_ulong(); v=[c.c_int() for _ in range(4)]; m=c.c_uint(); "
+        "x.XQueryPointer(d,c.c_ulong(x.XDefaultRootWindow(d)),c.byref(r),c.byref(w),"
+        "*[c.byref(i) for i in v],c.byref(m)); "
+        f"print(m.value >> {7 + number} & 1)")) == "1"
+
+
+def settle(predicate, what):
+    deadline = time.monotonic() + 10
+    while not predicate():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.05)
+
+
+class Events:
+    """One xev window and the events it reports."""
+
+    def __init__(self, env, work, name, geometry):
+        self.path = Path(work, f"{name}.log")
+        with open(self.path, "wb") as output:
+            self.process = subprocess.Popen(
+                ["stdbuf", "-oL", "xev", "-name", name, "-geometry", geometry],
+                env=env, stdout=output, stderr=subprocess.STDOUT,
+            )
+        self.xid = wait_for_title(env, name)
+
+    def records(self, kind):
+        log = self.path.read_text(errors="replace")
+        return [r for r in log.split("\n\n") if r.lstrip().startswith(kind + " event")]
+
+    def saw(self, kind, text):
+        return any(text in r for r in self.records(kind))
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait(timeout=5)
+
+
+def check_release_paths(env, spawn, work):
+    """Every way out releases what the transport holds."""
+    def xdotool(*args):
+        subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+    def connect(target):
+        xdotool("windowactivate", "--sync", str(target.xid))
+        xdotool("windowfocus", "--sync", str(target.xid))
+        stream = Stream(env, target.xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream
+
+    def hold_key(stream, target, keysym, name):
+        stream.send(INPUT, payload=key(keysym, 1))
+        settle(lambda: target.saw("KeyPress", name), f"{name} was not pressed")
+        code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+        assert key_down(env, code), f"{name} is not held"
+        return code
+
+    def resized(stream, width, height):
+        """A resize round trip proves earlier packets were processed."""
+        stream.send(RESIZE, payload=struct.pack("<II", width, height))
+        stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (width, height))
+
+    target = Events(env, work, "blood-release", "200x150+50+50")
+    try:
+        for name in ("SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT"):
+            stream = connect(target)
+            stream.send(INPUT, payload=motion(30, 40))
+            stream.send(INPUT, payload=button(1, 1))
+            code = hold_key(stream, target, 0xffe1, "Shift_L")
+            settle(lambda: button_down(env, 1), "button is not held")
+            stream.process.send_signal(getattr(signal, name))
+            assert stream.process.wait(timeout=10) == 0, (name, stream.process.returncode)
+            assert not key_down(env, code), f"{name} left the key down"
+            assert not button_down(env, 1), f"{name} left the button down"
+            stream.close()
+        print("termination signals release held input")
+
+        stream = connect(target)
+        code = hold_key(stream, target, 0xffe1, "Shift_L")
+        stream.process.stdout.close()
+        stream.send(RESIZE, payload=struct.pack("<II", 210, 160))
+        assert stream.process.wait(timeout=10) == 1, stream.process.returncode
+        assert not key_down(env, code), "a vanished consumer left the key down"
+        stream.process.stdin.close()
+        stream.process.stderr.close()
+        print("a vanished consumer releases held input")
+
+        stream = connect(target)
+        code = hold_key(stream, target, 0xffe1, "Shift_L")
+        xdotool("windowunmap", "--sync", str(target.xid))
+        settle(lambda: not key_down(env, code), "unmap left the key down")
+        stream.close()
+        xdotool("windowmap", "--sync", str(target.xid))
+
+        xdotool("keydown", "Shift_L")
+        try:
+            stream = connect(target)
+            stream.send(INPUT, payload=key(0xffe1, 1))
+            assert stream.process.wait(timeout=10) != 0, "adopted a key held elsewhere"
+            assert key_down(env, code), "released a key held elsewhere"
+            stream.close()
+        finally:
+            xdotool("keyup", "Shift_L")
+        stream = connect(target)
+        stream.send(INPUT, payload=motion(30, 40))
+        resized(stream, 224, 164)
+        xdotool("mousedown", "3")
+        try:
+            stream.send(INPUT, payload=button(3, 1))
+            assert stream.process.wait(timeout=10) != 0, "adopted a button held elsewhere"
+            assert button_down(env, 3), "released a button held elsewhere"
+            stream.close()
+        finally:
+            xdotool("mouseup", "3")
+        print("keys and buttons held elsewhere are left alone")
+
+        stream = connect(target)
+        stream.send(INPUT, payload=motion(30, 40))
+        stream.send(INPUT, payload=button(3, 1))
+        settle(lambda: button_down(env, 3), "button is not held")
+        menu = subprocess.Popen(
+            [sys.executable, "-I", "-c", POPUP], env=env, stdout=subprocess.PIPE, text=True)
+        assert menu.stdout.readline().strip() == "mapped"
+        stream.send(INPUT, payload=button(3, 0))
+        resized(stream, 230, 170)
+        assert not button_down(env, 3), "the menu swallowed the release"
+        menu.terminate()
+        menu.wait(timeout=5)
+        menu.stdout.close()
+        stream.close()
+        print("release goes through under a popup")
+
+        xdotool("windowmove", "--sync", str(target.xid), "900", "100")
+        stream = connect(target)
+        presses = len(target.records("ButtonPress"))
+        stream.send(INPUT, payload=motion(200, 40))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        resized(stream, 232, 172)
+        assert len(target.records("ButtonPress")) == presses, "clicked at a clamped position"
+        stream.send(INPUT, payload=motion(20, 40))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        settle(lambda: len(target.records("ButtonPress")) == presses + 1, "on-screen click lost")
+        # A drag that ends off screen must still let the button go. Resizing lets
+        # the window manager pull the window back, so park it off screen again.
+        xdotool("windowmove", "--sync", str(target.xid), "900", "100")
+        stream.send(INPUT, payload=motion(20, 40))
+        stream.send(INPUT, payload=button(1, 1))
+        settle(lambda: button_down(env, 1), "button is not held")
+        info = subprocess.check_output(
+            ["xwininfo", "-id", str(target.xid)], env=env, text=True, timeout=5)
+        left = int(re.search(r"Absolute upper-left X:\s+(-?\d+)", info).group(1))
+        assert left + 200 >= 1024, f"the drag target is on screen at {left}"
+        stream.send(INPUT, payload=motion(200, 40))
+        stream.send(INPUT, payload=button(1, 0))
+        resized(stream, 234, 174)
+        assert not button_down(env, 1), "a drag off screen left the button down"
+        stream.close()
+        print("off-screen motion is ignored")
+
+        stream = connect(target)
+        code = hold_key(stream, target, 0xffe1, "Shift_L")
+        target.stop()
+        assert stream.process.wait(timeout=10) == 0, stream.process.returncode
+        assert not key_down(env, code), "destroy left the key down"
+        stream.close()
+        print("unmap and destroy release held input")
+    finally:
+        target.stop()
+
+
+def check_input(env, spawn, work):
+    """Inject into one focused window and release held input on every exit."""
+    events = os.path.join(work, "xev.log")
+    with open(events, "wb") as output:
+        children = subprocess.Popen(
+            ["stdbuf", "-oL", "xev", "-name", "blood-input", "-geometry", "200x150+50+50"],
+            env=env, stdout=output, stderr=subprocess.STDOUT,
+        )
+    try:
+        xid = wait_for_title(env, "blood-input")
+
+        def xdotool(*args):
+            subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+        def log():
+            return Path(events).read_text(errors="replace")
+
+        def wait_log(predicate, what):
+            deadline = time.monotonic() + 10
+            while not predicate(log()):
+                assert time.monotonic() < deadline, f"{what}\n{log()[-2000:]}"
+                time.sleep(0.05)
+
+        def records(kind):
+            return [r for r in log().split("\n\n") if r.lstrip().startswith(kind + " event")]
+
+        def saw(kind, text):
+            return lambda _: any(text in r for r in records(kind))
+
+        def key_down(keycode):
+            # XQueryKeymap in a fresh client, independent of the agent.
+            probe = (
+                "import ctypes as c; x=c.CDLL('libX11.so.6'); "
+                "x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(None)); "
+                "k=(c.c_ubyte*32)(); x.XQueryKeymap(d,k); "
+                f"print(k[{keycode // 8}] >> {keycode % 8} & 1)"
+            )
+            return subprocess.check_output(
+                ["python3", "-I", "-c", probe], env=env, text=True, timeout=5).strip() == "1"
+
+        def connect():
+            xdotool("windowactivate", "--sync", str(xid))
+            xdotool("windowfocus", "--sync", str(xid))
+            stream = Stream(env, xid, allow_input=True)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            return stream
+
+        stream = connect()
+        stream.send(INPUT, payload=motion(30, 40))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        stream.send(INPUT, payload=key(0x61, 1))
+        stream.send(INPUT, payload=key(0x61, 0))
+        wait_log(saw("ButtonRelease", "(30,40)"), "click did not arrive at (30,40)")
+        wait_log(saw("KeyRelease", "keysym 0x61, a"), "key did not arrive")
+        print("click and key reach the focused window")
+
+        stream.send(RESIZE, payload=struct.pack("<II", 220, 160))
+        stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (220, 160))
+        print("resize request applies")
+
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        wait_log(saw("KeyPress", "Shift_L"), "shift was not pressed")
+        assert not records("KeyRelease") or not any("Shift_L" in r for r in records("KeyRelease"))
+        assert stream.close() == 0
+        wait_log(saw("KeyRelease", "Shift_L"), "EOF did not release the held key")
+        print("EOF releases held input")
+
+        stream = connect()
+        stream.send(INPUT, payload=key(0xffe3, 1))
+        wait_log(saw("KeyPress", "Control_L"), "control was not pressed")
+        stream.send(PAUSE)
+        wait_log(saw("KeyRelease", "Control_L"), "pause did not release the held key")
+        stream.send(RESUME)
+
+        other = Events(env, work, "blood-other", "200x150+400+50")
+        xdotool("windowactivate", "--sync", str(xid))
+        xdotool("windowfocus", "--sync", str(xid))
+        stream.send(INPUT, payload=key(0x62, 1))
+        wait_log(saw("KeyPress", "keysym 0x62, b"), "b was not pressed")
+        keycode = int(records("KeyPress")[-1].split("keycode ")[1].split()[0])
+        assert key_down(keycode), "b is not held"
+        # The release goes to the newly focused window, so read server state.
+        xdotool("windowactivate", "--sync", str(other.xid))
+        xdotool("windowfocus", "--sync", str(other.xid))
+        deadline = time.monotonic() + 10
+        while key_down(keycode):
+            assert time.monotonic() < deadline, "focus loss did not release the held key"
+            time.sleep(0.05)
+        stream.send(INPUT, payload=key(0x63, 1))
+        # A later resize proves the key was processed.
+        stream.send(RESIZE, payload=struct.pack("<II", 240, 180))
+        stream.until(lambda p: p[0] == FRAME and struct.unpack_from("<II", p[3]) == (240, 180))
+        time.sleep(0.3)
+        assert not other.saw("KeyPress", "keysym 0x63, c"), "key sent to the focused window"
+        assert "keysym 0x63, c" not in log(), "key sent without focus"
+        other.stop()
+        assert stream.process.poll() is None, "lost focus must not end the transport"
+        stream.close()
+        print("pause and focus loss release held input")
+
+        for bad in (motion(500, 500), button(6, 1), key(0x1234567, 1)):
+            stream = connect()
+            stream.send(INPUT, payload=bad)
+            assert stream.process.wait(timeout=10) != 0, f"accepted {bad!r}"
+            stream.close()
+
+        stream = connect()
+        stream.send(INPUT, payload=motion(10, 10))
+        cover = Events(env, work, "blood-cover", "600x500+0+0")
+        xdotool("search", "--sync", "--name", "blood-cover", "windowraise")
+        xdotool("windowfocus", "--sync", str(xid))
+        presses = len(records("ButtonPress"))
+        stream.send(INPUT, payload=button(1, 1))
+        assert stream.process.wait(timeout=10) != 0, "clicked through a covering window"
+        time.sleep(0.3)
+        assert len(records("ButtonPress")) == presses
+        assert not cover.records("ButtonPress"), "clicked the covering window"
+        stream.close()
+        cover.stop()
+        print("invalid and obscured input is rejected")
+    finally:
+        children.terminate()
+        children.wait(timeout=5)
+
+
 def check_stream_errors(env, spawn):
     spawn(["xlogo", "-title", "blood-errors", "-geometry", "100x80+10+10"])
     xid = wait_for_title(env, "blood-errors")
@@ -403,8 +756,10 @@ def main():
 
         check_streaming(env, spawn)
         check_stream_errors(env, spawn)
+        check_input(env, spawn, work)
+        check_release_paths(env, spawn, work)
 
-        for args in (["--allow-input"], ["--window", "1", "--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
+        for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)
 
         # The X server cookie is required, even for a local fixture process.

@@ -2,8 +2,8 @@
 
 The Blood workspace contains the SEAM v1 protocol and a Linux X11 agent.
 The agent lists windows on an authenticated local display and streams one
-window, view only. Launch, input, resize requests and clipboard handling are
-still pending.
+window, with opt-in input and resize. Launch and clipboard handling are still
+pending.
 Keep existing deployments pinned until the [streaming requirements](HANDOFF.md)
 pass and release publishing resumes.
 
@@ -30,7 +30,8 @@ packets. Catalogue window identities are XIDs.
 
 Run `./x11-bridge-agent --display "$DISPLAY" --window XID` to stream one window.
 The consumer speaks on stdin. The server needs the Composite and DAMAGE
-extensions.
+extensions. Add `--allow-input` to accept keys, clicks and resize requests;
+this also needs XTEST.
 
 ## Protocol
 

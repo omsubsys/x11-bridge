@@ -68,11 +68,7 @@ priv fn work() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Clock, std.sys.P
         generation = 1
     }
     if window is .Some(target) {
-        if allow_input {
-            std.sys.Stdio.eprintln("x11-bridge-agent: input is not implemented yet")
-            return 1
-        }
-        stream.run(mut d, target, generation)?
+        stream.run(mut d, target, generation, allow_input)?
         return 0
     }
     let windows = x11.catalogue(mut d)?
