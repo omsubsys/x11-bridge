@@ -8,6 +8,9 @@ const TIMEOUT_NS: u64 = 1000000000
 /// After hyprctl hangs, leave it alone for this long.
 const REST_NS: u64 = 30000000000
 
+/// Hyprland cuts longer titles.
+const MAX_TITLE: u64 = 512
+
 /// The way to the compositor, if there is one.
 pub struct Compositor {
     priv present: bool
@@ -58,23 +61,24 @@ priv fn Compositor.dispatch(mut c: Compositor, mut d: x11.Display, window: u32, 
     let .Some(pid) = x11.owner_pid(mut d, res, window)? else { return false }
     let .Some(geometry) = x11.get_geometry(mut d, window)? else { return false }
     let at = x11.translate_to_root(mut d, window, 0, 0)?
-    let title = x11.window_title(mut d, window)? ?? ""
+    let title = kept_title(x11.raw_title(mut d, window)?)
     let text = script(pid, at.x, at.y, geometry.width, geometry.height, title, action)
     let began = std.sys.Clock.now()
-    let output = spawn.capture(["hyprctl", "eval", text], spawn.environment(), TIMEOUT_NS) catch {
-        std.sys.IoError { .. } => .None
+    let ran = spawn.finish(["hyprctl", "eval", text], spawn.environment(), TIMEOUT_NS) catch {
+        std.sys.IoError { .. } => spawn.Finished { succeeded: false, output: std.bytes.Bytes.new() }
     }
     let ended = std.sys.Clock.now()
-    if output is .Some(reply) {
-        let answer = std.text.trim(std.text.from_utf8_lossy(reply.view_of())).clone()
-        if answer == "ok" {
-            c.logged = ""
-            return true
-        }
-        c.log(window, answer)
-    } else if ended - began >= TIMEOUT_NS {
+    // It exits with a failure when Hyprland answers with an error.
+    let answer = std.text.trim(std.text.from_utf8_lossy(ran.output.view_of())).clone()
+    if ran.succeeded && answer == "ok" {
+        c.logged = ""
+        return true
+    }
+    if !ran.succeeded && ended - began >= TIMEOUT_NS {
         c.resume_at = ended + REST_NS
         c.log(window, "hyprctl did not answer")
+    } else if !answer.is_empty() {
+        c.log(window, answer)
     } else {
         c.log(window, "hyprctl failed")
     }
@@ -87,11 +91,26 @@ priv fn Compositor.log(mut c: Compositor, window: u32, reason: str) needs { std.
     std.sys.Stdio.eprintln("x11-bridge-agent: Hyprland request for window $window failed: $reason")
 }
 
+/// The part of a title that Hyprland keeps: whole characters within 512 bytes,
+/// up to the first NUL.
+priv fn kept_title(title: std.bytes.Bytes) -> std.bytes.Bytes {
+    let end = title.len()
+    if end > MAX_TITLE {
+        end = MAX_TITLE
+        while end > 0 && title.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    }
+    let kept = std.bytes.Bytes.new()
+    for n in 0..end {
+        if title.byte(n) == 0 { break }
+        kept.push_byte(title.byte(n))
+    }
+    kept
+}
+
 /// A Lua string of numeric escapes, so that no title can end it early.
-priv fn quote(text: str) -> str {
+priv fn quote(bytes: std.bytes.Bytes) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('\'')
-    let bytes = std.bytes.of_str(text)
     for n in 0..bytes.len() {
         let code = bytes.byte(n)
         out.push_byte('\\')
@@ -106,7 +125,7 @@ priv fn quote(text: str) -> str {
 /// Find the compositor's window and act on it in one evaluation. Hyprland uses
 /// logical units. With `force_zero_scaling`, X11 pixels are those times the
 /// monitor's scale. In X11 all monitors stand in one row from the left.
-priv fn script(pid: u32, x: i16, y: i16, width: u16, height: u16, title: str, action: Vec<str>) -> str {
+priv fn script(pid: u32, x: i16, y: i16, width: u16, height: u16, title: std.bytes.Bytes, action: Vec<str>) -> str {
     let wanted = quote(title)
     let lines: Vec<str> = [
         "(function()"
@@ -180,6 +199,17 @@ priv fn script(pid: u32, x: i16, y: i16, width: u16, height: u16, title: str, ac
 }
 
 test "titles cannot leave their Lua string" {
-    assert quote("a'\n") == "'\\097\\039\\010'"
-    assert quote("") == "''"
+    assert quote(std.bytes.Bytes.from_vec([97u8, 39u8, 10u8])) == "'\\097\\039\\010'"
+    assert quote(std.bytes.Bytes.new()) == "''"
+}
+
+test "titles are cut where Hyprland cuts them" {
+    let title = std.bytes.Bytes.new()
+    title.push_byte('a')
+    for _ in 0..300 { title.push_str("é") }
+    assert kept_title(title).len() == 511
+    title.set(3, 0)
+    assert kept_title(title).len() == 3
+    // Invalid bytes stay.
+    assert kept_title(std.bytes.Bytes.from_vec([99u8, 233u8])).len() == 2
 }

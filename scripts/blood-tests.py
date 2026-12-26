@@ -1186,7 +1186,8 @@ hl = {
 }
 local ok, reason = pcall(assert(load(arg[2])))
 log:close()
-print(ok and "ok" or reason)
+print(ok and "ok" or "error: " .. tostring(reason))
+os.exit(ok and 0 or 7)
 """
 
 
@@ -1228,7 +1229,7 @@ def check_hyprland(env, work):
         rows = []
         for xid, pid, title, rect in windows:
             x, y, width, height = logical(rect, scale, forced)
-            title = "".join(f"\\{byte:03}" for byte in title.encode())
+            title = "".join(f"\\{byte:03}" for byte in (title if isinstance(title, bytes) else title.encode()))
             rows.append(f"{{xid = {xid}, pid = {pid}, title = '{title}', xwayland = true, mapped = true,"
                         f" floating = {floating}, fullscreen = 0, at = {{x = {x}, y = {y}}},"
                         f" size = {{x = {width}, y = {height}}}, monitor = monitors[2]}}")
@@ -1312,6 +1313,23 @@ def check_hyprland(env, work):
     resize(stream, 210, 150)
     resize(stream, 211, 150)
     assert logged(stream, b"hyprctl failed").count(b"hyprctl failed") == 1, "a repeated failure was logged again"
+
+    # Hyprland cuts titles at 512 bytes and at a NUL, and keeps invalid bytes.
+    # The other window has the title a careless comparison would look for.
+    for width, raw, kept in ((221, ("a" + "é" * 300).encode(), ("a" + "é" * 255).encode()),
+                             (222, b"caf\xe9", b"caf\xe9"), (223, b"front\0back", b"front")):
+        subprocess.run([sys.executable, "-c",
+            "import ctypes as c,sys; x=c.CDLL('libX11.so.6'); x.XOpenDisplay.restype=c.c_void_p; "
+            "d=c.c_void_p(x.XOpenDisplay(None)); t=bytes.fromhex(sys.argv[2]); "
+            "x.XChangeProperty(d,c.c_ulong(int(sys.argv[1])),c.c_ulong(x.XInternAtom(d,b'_NET_WM_NAME',0)),"
+            "c.c_ulong(x.XInternAtom(d,b'UTF8_STRING',0)),8,0,t,len(t)); x.XSync(d,0)",
+            str(target.xid), raw.hex()], env=env, check=True, timeout=5)
+        mode("ok")
+        now = place(target.xid)
+        describe([(1, pid, raw.decode("utf-8", "replace"), now), (target.xid, pid, kept, now)])
+        resize(stream, width, 150)
+        assert actions() == [f"resize {target.xid} {width}.00 150.00"], (raw, actions())
+    odd = kept
 
     # Only the newest of several waiting resizes is carried out.
     mode("slow")
