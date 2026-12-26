@@ -261,7 +261,6 @@ priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<
         owned = existing_windows(mut d, res, running)?.contains(window)
     }
     if !owned { fail stream.Stopped { reason: "Window no longer belongs to this launch." } }
-    let _ = hyprland.fit(mut d, window)?
     stream.run(mut d, window, stream.new_generation()?, .Desktop)?
 }
 
