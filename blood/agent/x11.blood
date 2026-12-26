@@ -10,6 +10,9 @@ const MAX_PACKET_BYTES: u64 = 67_108_864
 const MAX_SETUP_BYTES: u64 = 4_194_304
 const MAX_WINDOWS: u64 = 4096
 const TITLE_WORDS: u32 = 1024
+/// How long the server may send nothing while a reply is owed. A frozen server
+/// must not keep the agent from ending.
+const REPLY_MS: i32 = 3000
 const AUTH_NAME: str = "MIT-MAGIC-COOKIE-1"
 const FAMILY_LOCAL: u16 = 256
 const FAMILY_WILD: u16 = 65535
@@ -90,6 +93,8 @@ pub struct Display {
     priv events: Vec<std.bytes.Bytes>
     priv inbuf: std.bytes.Bytes
     priv last_error: u8
+    /// The server stopped answering.
+    priv stuck: bool
 }
 
 pub fn Display.closed() -> Display {
@@ -112,6 +117,7 @@ pub fn Display.closed() -> Display {
         events: Vec.new<std.bytes.Bytes>()
         inbuf: std.bytes.Bytes.new()
         last_error: 0
+        stuck: false
     }
 }
 
@@ -372,7 +378,7 @@ priv fn read_exact_blocking(fd: i32, mut buf: std.bytes.Bytes, from: u64, count:
     while at < count {
         let want = std.num.min(count - at, 65536)
         let dst = scratch.slice_mut(0, want)
-        let n = read_available(fd, mut dst, -1)?
+        let n = read_available(fd, mut dst, REPLY_MS)?
         if n <= 0i64 {
             fail Unavailable {}
         }
@@ -520,6 +526,7 @@ priv fn parse_setup(setup: std.bytes.Bytes, screen_number: u64, fd: i32) -> Disp
         events: Vec.new<std.bytes.Bytes>()
         inbuf: std.bytes.Bytes.new()
         last_error: 0
+        stuck: false
     }
 }
 
@@ -607,9 +614,12 @@ priv fn next_packet(mut d: Display, timeout_ms: i32) -> Option<std.bytes.Bytes> 
 /// Send a request and wait for its reply. Errors return None and set
 /// last_error; unrelated events queue for take_events.
 priv fn call(mut d: Display, packet: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
+    // One silence is enough: whatever is still to be asked would only wait too.
+    if d.stuck { fail Unavailable {} }
     let sequence = send_request(mut d, packet)?
     loop {
-        let .Some(reply_packet) = next_packet(mut d, -1)? else {
+        let .Some(reply_packet) = next_packet(mut d, REPLY_MS)? else {
+            d.stuck = true
             fail Unavailable {}
         }
         let kind = reply_packet.byte(0)
