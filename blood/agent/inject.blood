@@ -335,8 +335,10 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     let depth: u64 = 0
     while child != i.window {
         if child == 0 || depth >= MAX_DEPTH {
-            // Another window covers the pointer.
-            fail x11.Unavailable {}
+            // Another window covers the pointer, such as an open menu. The
+            // press is dropped, as on a desktop.
+            i.release(mut d)?
+            return
         }
         child = x11.query_pointer(mut d, child)?.child
         depth += 1

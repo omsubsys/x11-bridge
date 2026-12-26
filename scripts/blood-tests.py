@@ -836,20 +836,30 @@ def check_input(env, spawn, work):
             assert stream.process.wait(timeout=10) != 0, f"accepted {bad!r}"
             stream.close()
 
+        # A click under a menu is dropped, and the stream carries on.
         stream = connect()
         stream.send(INPUT, payload=motion(10, 10))
-        cover = Events(env, work, "blood-cover", "600x500+0+0")
-        xdotool("search", "--sync", "--name", "blood-cover", "windowraise")
-        xdotool("windowfocus", "--sync", str(xid))
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        wait_log(saw("KeyPress", "Shift_L"), "shift was not pressed")
+        shift = int([r for r in records("KeyPress") if "Shift_L" in r][-1].split("keycode ")[1].split()[0])
+        menu = subprocess.Popen(
+            [sys.executable, "-I", "-c", POPUP], env=env, stdout=subprocess.PIPE, text=True)
+        assert menu.stdout.readline().strip() == "mapped"
         presses = len(records("ButtonPress"))
         stream.send(INPUT, payload=button(1, 1))
-        assert stream.process.wait(timeout=10) != 0, "clicked through a covering window"
+        settle(lambda: not key_down(shift), "a dropped click left a key held")
         time.sleep(0.3)
-        assert len(records("ButtonPress")) == presses
-        assert not cover.records("ButtonPress"), "clicked the covering window"
-        stream.close()
-        cover.stop()
-        print("invalid and obscured input is rejected")
+        assert stream.process.poll() is None, "a click under a menu ended the stream"
+        assert not button_down(env, 1) and len(records("ButtonPress")) == presses, "clicked through a menu"
+        menu.terminate()
+        menu.wait(timeout=5)
+        menu.stdout.close()
+        stream.send(INPUT, payload=button(1, 0))
+        stream.send(INPUT, payload=button(1, 1))
+        stream.send(INPUT, payload=button(1, 0))
+        wait_log(lambda _: len(records("ButtonPress")) == presses + 1, "no click once the menu closed")
+        assert stream.close() == 0
+        print("invalid input is rejected and a covered click is dropped")
     finally:
         children.terminate()
         children.wait(timeout=5)
