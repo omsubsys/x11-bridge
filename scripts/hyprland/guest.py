@@ -327,7 +327,10 @@ class Desk:
         for process in self.processes:
             process.kill()
             process.wait()
-        subprocess.run(["pkill", "-9", "-f", "chromium|gtkapp|xterm|foot"], capture_output=True)
+        # By name, and the script by its file: check names given to this program
+        # hold those words too.
+        subprocess.run(["pkill", "-9", "-x", "chromium|xterm|foot"], capture_output=True)
+        subprocess.run(["pkill", "-9", "-f", r"gtkapp\.py"], capture_output=True)
         until(lambda: not clients(), "windows to close")
         # An XTEST key or button outlives a killed client, and would spoil what follows.
         for code in json.loads(keys_down()):
