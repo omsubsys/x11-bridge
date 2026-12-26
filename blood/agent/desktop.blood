@@ -69,9 +69,15 @@ priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails
 }
 
 /// Start an application so that it opens X11 windows this launch can recognise.
-priv fn start_app(app: entries.App, token: str) needs { std.sys.Env, std.sys.Process } fails { stream.Stopped } {
+priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) needs { std.sys.Env, std.sys.Process } fails { stream.Stopped } {
     let env = spawn.environment()
     spawn.set(mut env, MARKER, token)
+    if owner.browser() is .Some(argv) {
+        spawn.detach(argv, env) catch {
+            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start Chromium" }
+        }
+        return
+    }
     spawn.set(mut env, "GDK_BACKEND", "x11")
     spawn.set(mut env, "QT_QPA_PLATFORM", "xcb")
     spawn.set(mut env, "MOZ_ENABLE_WAYLAND", "0")
@@ -154,25 +160,44 @@ priv fn class_matches(app: entries.App, program: Option<str>, class: str) -> boo
     false
 }
 
-/// The running program is the installed one, or the `.bin` file beside its
+/// The running program is the installed one, or the real program beside its
 /// wrapper script.
-priv fn program_matches(installed: str, running: str) -> bool {
-    installed == running || "$installed.bin" == running
+priv fn program_matches(id: str, installed: str, running: str) -> bool {
+    if installed == running || "$installed.bin" == running { return true }
+    let folder = std.text.strip_suffix(installed, "/codex-launcher") catch { std.NotFound { .. } => return false }
+    id == "chatgpt.desktop" && running == "$folder/ChatGPT"
+}
+
+/// Hermes runs from its own release folder, not from the installed command.
+priv fn is_hermes(id: str, running: str) -> bool needs { std.sys.Env } {
+    if id != "hermes-desktop.desktop" { return false }
+    let home = std.sys.Env.var("HERMES_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".hermes")
+    is_hermes_release(home, running)
+}
+
+priv fn is_hermes_release(home: str, running: str) -> bool {
+    let folder = std.path.join(home, "hermes-agent/apps/desktop/release")
+    running.starts_with("$folder/") && file_name(running) == "Hermes"
 }
 
 /// Visible windows of an already running copy of the application.
-priv fn existing_windows(mut d: x11.Display, res: u8, app: entries.App) -> Vec<u32> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { x11.Unavailable } {
+priv fn existing_windows(mut d: x11.Display, res: u8, app: entries.App, owner: persistent.Owner) -> Vec<u32> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { x11.Unavailable } {
     let matched = Vec.new<u32>()
     let program = installed_program(app)
-    let .Some(installed) = program else { return matched }
     for window in x11.client_windows(mut d)? {
         let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
         if attrs.map_state != VIEWABLE { continue }
+        if owner.special() {
+            let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
+            if owner.owns(pid) && owner.allows(mut d, window)? { matched.push(window) }
+            continue
+        }
         let .Some(class) = x11.window_class(mut d, window)? else { continue }
         if !class_matches(app, program, class) { continue }
         let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
         let running = std.sys.Fs.read_link("/proc/$pid/exe") catch { std.sys.IoError { .. } => continue }
-        if program_matches(installed, running) { matched.push(window) }
+        let same = if program is .Some(installed) { program_matches(app.id, installed, running) } else { false }
+        if same || is_hermes(app.id, running) { matched.push(window) }
     }
     matched
 }
@@ -192,7 +217,7 @@ priv fn consumer_left() -> bool needs { std.os.Libc } {
 
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
-priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let owners = Vec.new<u32>()
     for window in initial {
         if x11.owner_pid(mut d, res, window)? is .Some(pid) { owners.push(pid) }
@@ -218,7 +243,12 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>) needs 
             if attrs.class != INPUT_OUTPUT { continue }
             if !known.contains(window) && attrs.map_state != VIEWABLE { continue }
             let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
-            if !owners.contains(pid) && !has_marker(pid, token) { continue }
+            let ours = owners.contains(pid) || has_marker(pid, token)
+            if owner is .Some(special) {
+                if !(ours || special.owns(pid)) || !special.allows(mut d, window)? { continue }
+            } else if !ours {
+                continue
+            }
             current.push(window)
             if !known.contains(window) { announce(window)? }
         }
@@ -238,13 +268,18 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>) needs 
 
 priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let app = find_app(id)?
-    let existing = if reuse { existing_windows(mut d, res, app)? } else { Vec.new<u32>() }
+    let owner = persistent.of(app)?
+    let existing = if reuse { existing_windows(mut d, res, app, owner)? } else { Vec.new<u32>() }
     if existing.is_empty() {
-        start_app(app, token)?
+        start_app(app, owner, token)?
+    } else if owner.special() {
+        // Every window of the profile or image belongs to the application, so
+        // the watch announces them all.
+        existing.clear()
     } else {
         announce(existing[existing.len() - 1])?
     }
-    watch(mut d, res, token, existing)?
+    watch(mut d, res, token, existing, .Some(owner))?
 }
 
 /// Stream a window after checking that it belongs to this launch, or to the
@@ -257,8 +292,15 @@ priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<
         fail stream.Stopped { reason: "Window no longer belongs to this launch." }
     }
     let owned = if x11.owner_pid(mut d, res, window)? is .Some(pid) { has_marker(pid, token) } else { false }
-    if !owned && app is .Some(running) {
-        owned = existing_windows(mut d, res, running)?.contains(window)
+    if app is .Some(running) {
+        let owner = persistent.of(running)?
+        if owner.special() && !owned {
+            if x11.owner_pid(mut d, res, window)? is .Some(pid) { owned = owner.owns(pid) }
+        }
+        owned = owned && owner.allows(mut d, window)?
+        if !owned && !owner.special() {
+            owned = existing_windows(mut d, res, running, owner)?.contains(window)
+        }
     }
     if !owned { fail stream.Stopped { reason: "Window no longer belongs to this launch." } }
     stream.run(mut d, window, stream.new_generation()?, .Desktop)?
@@ -307,7 +349,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } 
         x11.Unavailable { .. } => fail stream.Stopped { reason: "XRes 1.2 is required to identify the launched process" }
     }
     if action == "watch" {
-        watch(mut d, res, token, [])?
+        watch(mut d, res, token, [], .None)?
     } else if window != 0 {
         attach(mut d, res, token, window, if extra == 2 { .Some(args[3].clone()) } else { .None })?
     } else {
@@ -338,10 +380,23 @@ test "only session variables are imported" {
     assert !import_session(mut env, std.bytes.Bytes.new())
 }
 
+test "Hermes runs from its release folder" {
+    let program = "/h/.hermes/hermes-agent/apps/desktop/release/1.2/Hermes"
+    assert is_hermes_release("/h/.hermes", program)
+    assert is_hermes_release("/h/.hermes/", program)
+    assert !is_hermes_release("/other", program)
+    assert !is_hermes_release("/h/.hermes", "/h/.hermes/hermes-agent/apps/desktop/release/1.2/helper")
+}
+
 test "running programs match the installed one or its bin file" {
-    assert program_matches("/opt/a/app", "/opt/a/app")
-    assert program_matches("/opt/a/app", "/opt/a/app.bin")
-    assert !program_matches("/opt/a/app", "/opt/b/app")
+    assert program_matches("a.desktop", "/opt/a/app", "/opt/a/app")
+    assert program_matches("a.desktop", "/opt/a/app", "/opt/a/app.bin")
+    assert !program_matches("a.desktop", "/opt/a/app", "/opt/b/app")
+    let wrapper = "/opt/chatgpt/codex-launcher"
+    assert program_matches("chatgpt.desktop", wrapper, "/opt/chatgpt/ChatGPT")
+    assert !program_matches("other.desktop", wrapper, "/opt/chatgpt/ChatGPT")
+    assert !program_matches("chatgpt.desktop", wrapper, "/other/ChatGPT")
+    assert !program_matches("chatgpt.desktop", wrapper, "/opt/chatgpt/other")
     assert file_stem("/usr/bin/xterm") == "xterm"
     assert file_stem("/opt/App.AppImage") == "App"
 }
