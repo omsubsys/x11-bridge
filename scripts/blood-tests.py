@@ -1694,6 +1694,7 @@ def check_click_focus(env, work, wm):
         wm.send_signal(signal.SIGCONT)
         set_focus(env, other.xid)
         mode("ok")
+        # No motion: the agent still knows where the pointer is.
         stream.send(INPUT, payload=button(3, 1))
         stream.send(INPUT, payload=button(3, 0))
         tap(stream, "b")
