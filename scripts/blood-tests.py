@@ -922,9 +922,10 @@ def check_stream_errors(env, spawn):
 class Watch:
     """A desktop operation that prints one window identity per line."""
 
-    def __init__(self, env, *args):
+    def __init__(self, env, *args, blocked=()):
         self.process = subprocess.Popen(
             [BLOOD_AGENT, "--desktop", *args], env=env,
+            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, blocked),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.pending = b""
 
@@ -961,8 +962,7 @@ def check_desktop(env, spawn, work):
     # Records what the launched process inherited, then becomes the fixture.
     script = os.path.join(work, "launched")
     Path(script).write_text(
-        "#!/bin/sh\ngrep -E '^Sig(Ign|Blk)' /proc/self/status > " + report + "\n"
-        "ls -l /proc/$$/fd > " + report + ".fd\n"
+        "#!/bin/sh\nls -l /proc/$$/fd > " + report + ".fd\n"
         "readlink /proc/$$/fd/0 > " + report + ".stdin\n"
         "cut -d' ' -f6 /proc/$$/stat > " + report + ".session\n"
         "echo \"$GDK_BACKEND\" > " + report + ".env\n"
@@ -1001,17 +1001,27 @@ def check_desktop(env, spawn, work):
         "system.desktop\tSystem\nterm.desktop\täpfel\n"), listed.stdout.decode()
     print("desktop entries are listed")
 
-    def clean_signals():
-        inherited = Path(report).read_text()
-        ignored = int(re.search(r"SigIgn:\s+(\w+)", inherited).group(1), 16)
-        assert not ignored & 1 << 12, f"launched process ignores SIGPIPE: {inherited}"
-        assert int(re.search(r"SigBlk:\s+(\w+)", inherited).group(1), 16) == 0, inherited
-
     token, other = "0123456789abcdef" * 2, "f" * 32
+    # Not a script: some shells reset their signals when they start.
+    status = os.path.join(work, "signals")
+    for activation in ("false", "true"):
+        entry(home, "signals.desktop", app + f"Name=S\nDBusActivatable={activation}\n"
+              f"Exec=/bin/cp /proc/self/status {status}\n")
+        probe = Watch(env, "launch", token, "signals.desktop",
+                      blocked={signal.SIGHUP, signal.SIGINT, signal.SIGUSR1, signal.SIGTERM})
+        settle(lambda: Path(status).exists() and "SigIgn" in Path(status).read_text(), "probe did not run")
+        inherited = Path(status).read_text()
+        ignored, held = (int(re.search(rf"{name}:\s+(\w+)", inherited).group(1), 16)
+                         for name in ("SigIgn", "SigBlk"))
+        assert not ignored & 1 << 12, "launched process ignores SIGPIPE"
+        assert held == 0, f"launched process has blocked signals: {held:x}, D-Bus {activation}"
+        assert probe.finish()[0] == 0
+        os.unlink(status)
+    os.unlink(Path(home, "applications", "signals.desktop"))
+
     launched = Watch(env, "open", token, "launched.desktop")
     xid = launched.window()
     assert xid and xid == wait_for_title(env, "blood-launched"), "launched window not reported"
-    clean_signals()
     # The agent's X connection holds input state; an application must not get it.
     assert "socket:" not in Path(report + ".fd").read_text(), Path(report + ".fd").read_text()
     assert Path(report + ".env").read_text().strip() == "x11"
@@ -1085,8 +1095,6 @@ def check_desktop(env, spawn, work):
     bus = Watch(env, "launch", token, "bus.desktop")
     xid = bus.window()
     assert xid and xid == wait_for_title(env, "blood-bus"), "D-Bus application not reported"
-    # GIO resets signals itself; this path shows what the agent passes on.
-    clean_signals()
     assert Path(report + ".stdin").read_text().strip() == "/dev/null", "application shares the agent's stdin"
     assert int(Path(report + ".session").read_text()) != os.getsid(bus.process.pid), \
         "application shares the agent's session"
