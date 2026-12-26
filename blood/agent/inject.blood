@@ -64,15 +64,19 @@ pub fn Injector.holding(i: Injector) -> bool {
 }
 
 pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
-    for held in i.keys.view_of() {
-        x11.fake_input(mut d, i.xtest, KEY_RELEASE, held.keycode, 0, 0)?
-    }
+    i.release_keys(mut d)?
     for button in i.buttons.view_of() {
         x11.fake_input(mut d, i.xtest, BUTTON_RELEASE, button, 0, 0)?
     }
-    i.keys.clear()
     i.buttons.clear()
     i.at = .None
+}
+
+pub fn Injector.release_keys(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    for held in i.keys.view_of() {
+        x11.fake_input(mut d, i.xtest, KEY_RELEASE, held.keycode, 0, 0)?
+    }
+    i.keys.clear()
 }
 
 /// Release held input because the keyboard focus is elsewhere. Under Hyprland

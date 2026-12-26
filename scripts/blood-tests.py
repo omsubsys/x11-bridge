@@ -728,6 +728,86 @@ def check_child_focus(env, work, wm):
         family.stdout.close()
 
 
+# Another window takes a keyboard grab, as a menu does, until killed.
+GRAB = """
+import ctypes as c, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+w = c.c_ulong(x.XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, c.c_ulong(0), c.c_ulong(0)))
+attributes = (c.c_long * 15)()
+attributes[11] = 1
+x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+x.XMapRaised(d, w)
+x.XSync(d, 0)
+assert x.XGrabKeyboard(d, w, 0, 1, 1, c.c_ulong(0)) == 0
+x.XSync(d, 0)
+print("grabbed", flush=True)
+time.sleep(60)
+"""
+
+
+def check_grabs(env, work):
+    """A keyboard grab releases keys, not the button that may be dragging."""
+    target = Events(env, work, "blood-grab", "200x150+50+50")
+    other = Events(env, work, "blood-grab-other", "200x150+400+50")
+    grab = None
+    try:
+        def xdotool(*args):
+            subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+        xdotool("windowactivate", "--sync", str(target.xid))
+        xdotool("windowfocus", "--sync", str(target.xid))
+        stream = Stream(env, target.xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+
+        def hold():
+            before = len(target.records("KeyPress"))
+            stream.send(INPUT, payload=motion(30, 40))
+            stream.send(INPUT, payload=button(1, 1))
+            stream.send(INPUT, payload=key(0xffe1, 1))
+            settle(lambda: len(target.records("KeyPress")) > before, "shift was not pressed")
+            code = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+            assert button_down(env, 1) and key_down(env, code)
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-c", GRAB], env=env, stdout=subprocess.PIPE, text=True)
+            assert process.stdout.readline().strip() == "grabbed"
+            settle(lambda: not key_down(env, code), "a keyboard grab left a key held")
+            time.sleep(0.3)
+            assert button_down(env, 1), "a keyboard grab released the button"
+            return process
+
+        def end(process):
+            process.terminate()
+            process.wait(timeout=5)
+            process.stdout.close()
+
+        grab = hold()
+        releases = len(target.records("ButtonRelease"))
+        stream.send(INPUT, payload=motion(90, 100))
+        stream.send(INPUT, payload=button(1, 0))
+        settle(lambda: not button_down(env, 1), "the drag did not end")
+        settle(lambda: len(target.records("ButtonRelease")) > releases, "the release was not delivered")
+        assert "(90,100)" in target.records("ButtonRelease")[-1]
+        end(grab)
+        print("a drag survives a keyboard grab")
+
+        # A real focus change during a grab still releases everything.
+        grab = hold()
+        xdotool("windowfocus", "--sync", str(other.xid))
+        settle(lambda: not button_down(env, 1), "focus loss during a grab left the button held")
+        assert stream.close() == 0
+        print("focus loss during a grab releases the button")
+    finally:
+        if grab and grab.poll() is None:
+            grab.terminate()
+        target.stop()
+        other.stop()
+
+
 def check_input(env, spawn, work):
     """Inject into one focused window and release held input on every exit."""
     events = os.path.join(work, "xev.log")
@@ -2091,6 +2171,7 @@ def main():
         check_input(env, spawn, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
+        check_grabs(env, work)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)

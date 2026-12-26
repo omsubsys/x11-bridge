@@ -3,6 +3,8 @@ namespace stream
 const EVENT_FOCUS_OUT: u8 = 10
 // The FocusOut detail for focus that moved to a child of the window.
 const NOTIFY_INFERIOR: u8 = 2
+// The FocusOut mode for a keyboard grab, which leaves the focus where it was.
+const NOTIFY_GRAB: u8 = 1
 const EVENT_DESTROY: u8 = 17
 const EVENT_UNMAP: u8 = 18
 const EVENT_MAP: u8 = 19
@@ -273,7 +275,13 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
             s.destroy()?
             return
         } else if kind == EVENT_FOCUS_OUT && view[1] != NOTIFY_INFERIOR {
-            injector.lose_focus(mut d)?
+            // A grab takes the keys but not the pointer: a GTK menu takes one
+            // while the button that opened it is still held.
+            if view[8] == NOTIFY_GRAB {
+                injector.release_keys(mut d)?
+            } else {
+                injector.lose_focus(mut d)?
+            }
         } else if kind == EVENT_UNMAP {
             injector.release(mut d)?
             if s.negotiated { s.send(protocol.Message.Pause)? }
