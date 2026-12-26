@@ -1,6 +1,8 @@
 namespace stream
 
 const EVENT_FOCUS_OUT: u8 = 10
+// The FocusOut detail for focus that moved to a child of the window.
+const NOTIFY_INFERIOR: u8 = 2
 const EVENT_DESTROY: u8 = 17
 const EVENT_UNMAP: u8 = 18
 const EVENT_MAP: u8 = 19
@@ -270,7 +272,7 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
             injector.release(mut d)?
             s.destroy()?
             return
-        } else if kind == EVENT_FOCUS_OUT {
+        } else if kind == EVENT_FOCUS_OUT && view[1] != NOTIFY_INFERIOR {
             injector.release(mut d)?
         } else if kind == EVENT_UNMAP {
             injector.release(mut d)?
