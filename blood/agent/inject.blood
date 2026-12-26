@@ -55,6 +55,8 @@ pub struct Injector {
     /// Under XWayland the compositor overwrites the modifiers whenever the
     /// desktop's own change, so each event is checked whatever XTEST sets.
     priv xwayland: bool
+    /// The session's first XTEST key has been seen to. See `spend_first_key`.
+    priv spent: bool
     /// Owns the record of each key whose repeat is off.
     priv owner: u32
     priv keys: Vec<Held>
@@ -72,7 +74,7 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, spent: false, owner: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
@@ -83,7 +85,7 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     x11.grab_server(mut d)?
     x11.restore_hushed(mut d)?
     x11.ungrab_server(mut d)?
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: x11.is_xwayland(mut d), owner: owner, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: x11.is_xwayland(mut d), spent: false, owner: owner, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -401,6 +403,10 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
         return
     }
     let modifiers = i.modifiers_for(mut d, map, keysym, keycode)?
+    if i.xwayland && !i.spent {
+        x11.spend_first_key(mut d, i.xtest)?
+        i.spent = true
+    }
     i.keys.push(Held { keysym: keysym, keycode: keycode, modifiers: modifiers, hushed: false })
     // The server repeats a held key by itself, and a repeat would not get the
     // modifiers that are locked around this press only.

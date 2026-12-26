@@ -21,6 +21,7 @@ const STDIN: i32 = 0
 const STDOUT: i32 = 1
 const POLLIN: i16 = 1
 const POLLOUT: i16 = 4
+const POLLRDHUP: i16 = 0x2000
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const O_NONBLOCK: i32 = 2048
@@ -243,6 +244,15 @@ priv fn signalled(signals: i32) -> bool needs { std.os.Libc } {
     fds.items[0].revents != 0
 }
 
+/// The other end of `fd` has closed, whatever is still to be read from it.
+priv fn hung_up(fd: i32) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(fd, POLLRDHUP)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    fds.items[0].revents != 0
+}
+
 /// Wait until the consumer, the X server or the capture timer needs attention.
 /// Returns true when standard input should be read.
 priv fn wait(socket: i32, signals: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
@@ -359,6 +369,23 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
     if window == d.root {
         fail Stopped { reason: "select a client window, not the root" }
     }
+    // Termination signals become a normal return, so held input is released.
+    // Declared before the release below so that it closes after it. Waits for
+    // the server watch them, and the consumer, from here on.
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Quit]
+    let signals = std.sys.Signals.open(watched) catch {
+        std.sys.IoError { .. } => fail Stopped { reason: "cannot watch termination signals" }
+    }
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => fd.raw_fd()
+        .None => -1
+    }
+    defer {
+        let _ = std.sys.Signals.close(move signals) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore signal handling")
+        }
+    }
+    x11.watch_for_stop(mut d, signal_fd)
     if x11.checked(mut d, x11.select_events(window, WINDOW_EVENTS))? != 0 {
         fail Stopped { reason: "cannot watch the selected window" }
     }
@@ -402,25 +429,11 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         sent: 0
     }
     s.send(protocol.Message.Hello { capabilities: offered })?
-    // Termination signals become a normal return, so held input is released.
-    // Declared before the release below so that it closes after it.
-    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Quit]
-    let signals = std.sys.Signals.open(watched) catch {
-        std.sys.IoError { .. } => fail Stopped { reason: "cannot watch termination signals" }
-    }
-    let signal_fd = match std.sys.Signals.poll_fd(signals) {
-        .Some(fd) => fd.raw_fd()
-        .None => -1
-    }
-    defer {
-        let _ = std.sys.Signals.close(move signals) catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore signal handling")
-        }
-    }
     let inbox = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.zeroed(65536)
     // Release whatever is still held however the stream ends.
     defer {
+        x11.stop(mut d)
         let _ = injector.release(mut d) catch {
             x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not release held input")
         }
@@ -429,13 +442,23 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
     // Input read and not yet handled, and whether the consumer has finished.
     let backlog = false
     let eof = false
+    // The consumer reads nothing more, but what it sent is still to be handled.
+    let deaf = false
     loop {
         let signal = std.sys.Signals.try_recv(signals) catch {
             std.sys.IoError { .. } => fail Stopped { reason: "cannot read termination signals" }
         }
         if signal is .Some(_) { return }
         s.flush() catch {
-            std.os.Errno { .. } => fail Stopped { reason: "output transport closed" }
+            std.os.Errno { .. } => {
+                if !hung_up(STDIN) { fail Stopped { reason: "output transport closed" } }
+                deaf = true
+                x11.stop(mut d)
+            }
+        }
+        if deaf {
+            s.out.clear()
+            s.sent = 0
         }
         let now = std.sys.Clock.now()
         if s.closing {
@@ -454,7 +477,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         }
         // Capture only once earlier output has drained, so a slow consumer
         // always receives the newest frame and never a backlog.
-        let wanted = s.negotiated && s.dirty && !s.paused && !s.closing && s.out.len() == 0
+        let wanted = s.negotiated && s.dirty && !s.paused && !s.closing && !deaf && s.out.len() == 0
         if wanted && now >= s.last_capture + FRAME_NS {
             // Anchor to the start so a slow capture never causes catch-up frames.
             s.last_capture = now

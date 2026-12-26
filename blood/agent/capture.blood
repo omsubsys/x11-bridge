@@ -52,18 +52,20 @@ pub fn Display.has_events(d: Display) -> bool {
 pub fn checked(mut d: Display, packet: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { Unavailable } {
     let request = send_request(mut d, packet)?
     let fence = send_request(mut d, get_input_focus_request())?
+    // A server that has stopped answering is still sent the releases.
+    if d.stuck { return 0 }
     await_fence(mut d, request, 1, fence)?
 }
 
 /// `checked` for `count` requests that must reach the server in one write.
 priv fn checked_together(mut d: Display, mut requests: std.bytes.Bytes, count: u16) -> u8 needs { std.os.Libc } fails { Unavailable } {
-    if d.stuck { fail Unavailable {} }
     let fence = get_input_focus_request()
     requests.push_bytes(fence.view_of())
     let first = bump_sequence(mut d)
     for _ in 0..count { let _ = bump_sequence(mut d) }
     let last = d.sequence
-    write_all_raw(d.fd, requests.view_of(), REPLY_MS)?
+    write_all_raw(mut d, requests.view_of())?
+    if d.stuck { return 0 }
     await_fence(mut d, first, count, last)?
 }
 
@@ -72,10 +74,7 @@ priv fn checked_together(mut d: Display, mut requests: std.bytes.Bytes, count: u
 priv fn await_fence(mut d: Display, first: u16, count: u16, fence: u16) -> u8 needs { std.os.Libc } fails { Unavailable } {
     let code: u8 = 0
     loop {
-        let .Some(reply) = next_packet(mut d, REPLY_MS)? else {
-            d.stuck = true
-            fail Unavailable {}
-        }
+        let .Some(reply) = next_packet(mut d, true)? else { fail Unavailable {} }
         let kind = reply.byte(0)
         let sequence = std.bytes.load_u16_le(reply.view_of(), 2)
         if kind == 0u8 {

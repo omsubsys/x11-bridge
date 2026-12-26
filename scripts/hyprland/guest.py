@@ -696,7 +696,8 @@ def menu_through_the_parent_window_known_behaviour(desk):
         stream.motion(*items[name], pause=0.2)
     stream.button(1, False, 0.4)
     stream.alive()
-    print("    chosen through the parent window:", app.records("menu") or "nothing")
+    time.sleep(0.3)  # nothing should be chosen, so there is nothing to wait for
+    assert not app.records("menu"), f"chosen through the parent window after all: {app.records('menu')}"
 
 
 def refuses_keys(desk, unrelated):
@@ -783,8 +784,8 @@ def a_window_on_a_hidden_workspace_known_behaviour(desk):
     stream.alive()
     assert workspace() == 1 and active() == shown["address"], "the desktop switched"
     assert open("/tmp/cover.log", "rb").read().split(b"\n", 1)[1] == b"", "input reached the shown window"
-    print("     reached the hidden window:",
-          {kind: len(app.records(kind)) - count for kind, count in before.items()})
+    reached = {kind: len(app.records(kind)) - count for kind, count in before.items()}
+    assert reached == {"press": 1, "keypress": 1}, f"reached the hidden window: {reached}"
 
 
 def native_cover(desk):
@@ -831,7 +832,11 @@ def covered_window_keeps_input_out(desk, make_cover, cover_has_focus):
     assert not reports(log), f"the wheel reached the covering window: {reports(log)}"
     if cover_has_focus:
         assert active() == client["address"], "scrolling moved the focus"
-    print("    wheel on the covered window:", [s["direction"] for s in app.records("scroll")] or "dropped")
+    # The X server knows of a focused X11 window on top, so the wheel is
+    # dropped. Otherwise it goes to the streamed window underneath.
+    wheel = [event["direction"] for event in app.records("scroll")]
+    expected = [] if make_cover is x11_cover and cover_has_focus else ["up", "down"]
+    assert wheel == expected, f"wheel on the covered window: {wheel}, expected {expected}"
     before = len(app.records("release"))
     stream.click(*point)
     try:
@@ -1015,6 +1020,10 @@ def frozen(desk, server, end):
     # input stays down, as when the agent is killed.
     if server == "Hyprland":
         until(lambda: keys_down() == "[]" and buttons_down() == "0", f"release; {keys_down()} {buttons_down()}", 5)
+    else:
+        time.sleep(0.5)
+        assert keys_down() != "[]" and buttons_down() != "0", \
+            f"held input was released after all: {keys_down()} {buttons_down()}"
 
 
 def end_input(stream):
@@ -1294,6 +1303,23 @@ def modifiers_survive_compositor_updates(desk):
     assert got.count("A") >= 145, repr(got)
 
 
+# The longest a frame may be kept waiting while input is queued.
+FRAME_GAP = 0.3
+PAINTER = """
+import ctypes as c, sys, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = x.XCreateGC.restype = c.c_void_p
+d = c.c_void_p(x.XOpenDisplay(None))
+window = c.c_ulong(int(sys.argv[1]))
+gc = c.c_void_p(x.XCreateGC(d, window, c.c_ulong(0), None))
+for n in range(10**9):
+    x.XSetForeground(d, gc, c.c_ulong(n * 4099 & 0xffffff))
+    x.XFillRectangle(d, window, gc, 0, 0, 40, 40)
+    x.XSync(d, 0)
+    time.sleep(0.01)
+"""
+
+
 @check
 def modifiers_burst_cost(desk):
     """A fast burst with a modifier held: how long until the application has all
@@ -1321,7 +1347,10 @@ def modifiers_burst_cost(desk):
     def motion_event(x, y):
         return message(struct.pack("<BII", 0, x, y))
 
+    painter = subprocess.Popen([sys.executable, "-c", PAINTER, str(app.xid)])
+    desk.processes.append(painter)
     x, y = app.area()
+    slow = []
     bursts = {
         "typing": ("keyrelease", 1500, [key_event(ord("a"), p) for _ in range(1500) for p in (1, 0)]),
         "scrolling": ("scroll", 1500, [button_event(4 + n % 2, p) for n in range(1500) for p in (1, 0)]),
@@ -1353,9 +1382,12 @@ def modifiers_burst_cost(desk):
             gap = max(b - a for a, b in zip(edges, edges[1:]))
             print(f"     COST {name} {'with Shift' if held else 'no modifier'}: {len(messages)} events in "
                   f"{took * 1000:.0f} ms, {len(edges) - 2} frames, longest wait for a frame {gap * 1000:.0f} ms")
+            if gap > FRAME_GAP:
+                slow.append((name, "with Shift" if held else "no modifier", round(gap * 1000)))
             if held:
                 stream.key(held, False)
             stream.alive()
+    assert not slow, f"frames stopped for over {FRAME_GAP} s: {slow}"
 
 
 @check
@@ -1429,9 +1461,9 @@ def probe_classic():
     """Does this Hyprland still take the classic configuration language?"""
     process = start_hyprland("monitor=,1280x720,0x0,1\nxwayland {\n    force_zero_scaling = true\n}\n", "classic.conf")
     errors = hyprctl("configerrors")
-    print("classic configuration: configerrors:", errors[:300] or "(none)")
-    print("classic configuration: hyprctl eval:", hyprctl("eval", "return 1")[:200])
-    print("classic configuration: force_zero_scaling:", hyprctl("getoption", "xwayland:force_zero_scaling")[:100])
+    print("information, not a check: classic configuration configerrors:", errors[:300] or "(none)")
+    print("information, not a check: classic configuration hyprctl eval:", hyprctl("eval", "return 1")[:200])
+    print("information, not a check: classic configuration force_zero_scaling:", hyprctl("getoption", "xwayland:force_zero_scaling")[:100])
     process.terminate()
     process.wait(10)
 
@@ -1453,14 +1485,16 @@ def run(name, function, results):
 
 
 def first_key_of_the_session(desk):
-    """Xwayland 24.1 loses the first XTEST key it is ever sent, whoever sends it,
-    so one is spent before the checks, and what became of it is reported."""
+    """Xwayland 24.1 loses the first XTEST key it is ever sent. The agent spends
+    one that types nothing, so the first key a consumer sends arrives. This has
+    to run before anything else types."""
     app = desk.open("xterm-test.desktop")
+    stream = app.attach()
     focus(app.client)
-    output("xdotool", "type", "--delay", "50", "ab")
+    stream.type("ab")
     typed = steady(lambda: app.log().split(b"\n", 1)[1], "the keys", 0.5)
-    print(f"    XTEST typed a then b; the terminal got {typed}", flush=True)
-    assert typed.endswith(b"b"), typed
+    assert typed == b"ab", f"the session's first keys, a then b, arrived as {typed}"
+    assert keys_down() == "[]", keys_down()
 
 
 def main():

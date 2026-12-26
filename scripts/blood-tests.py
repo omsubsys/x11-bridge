@@ -1336,6 +1336,25 @@ def check_input_burst(env, spawn, work):
     assert stream.process.wait(timeout=30) == 0
     settle(lambda: target.saw("KeyRelease", "keysym 0x7a, z"), "the last key was lost")
     assert len(target.records("KeyPress")) == taps + 1, len(target.records("KeyPress"))
+
+    # Nor does a consumer that stops reading too. The resize makes the agent
+    # write a frame, and so find out, with nearly all of the input still queued.
+    stream = Stream(env, target.xid, allow_input=True)
+    stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+    stream.frame()
+    burst = [resize(320, 220)]
+    for n in range(taps):
+        burst.append(queued(INPUT, motion(10 + n % 100, 20)))
+        burst.append(queued(INPUT, key(0x61, 1)))
+        burst.append(queued(INPUT, key(0x61, 0)))
+    stream.process.stdin.write(b"".join(burst))
+    stream.process.stdin.close()
+    stream.process.stdout.close()
+    assert stream.process.wait(timeout=60) == 0, stream.process.stderr.read()
+    stream.process.stderr.close()
+    wanted = 2 * taps + 1
+    settle(lambda: len(target.records("KeyPress")) >= wanted, "queued input was lost")
+    assert len(target.records("KeyPress")) == wanted
     presses = [r for r in target.records("KeyPress") if "keysym 0x7a, z" in r]
     assert target.records("KeyPress")[-1] == presses[0], "input arrived out of order"
     stream.process.stdout.close()
@@ -1344,10 +1363,42 @@ def check_input_burst(env, spawn, work):
     print("a burst of input leaves frames flowing and arrives whole and in order")
 
 
-def check_frozen_server(env, work, xserver):
-    """A server that has stopped answering cannot keep the agent from ending."""
-    target = Events(env, work, "blood-frozen", "200x150+50+50")
-    for ending in ("end of input", "SIGTERM"):
+SERVER_GRAB = '''
+import ctypes as c, sys
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+d = c.c_void_p(x.XOpenDisplay(None))
+x.XGrabServer(d)
+x.XSync(d, 0)
+print("grabbed", flush=True)
+sys.stdin.readline()
+x.XUngrabServer(d)
+x.XSync(d, 0)
+'''
+
+
+class Grab:
+    """Another client holding the whole server, as a screenshot tool may."""
+
+    def __init__(self, env):
+        self.process = subprocess.Popen([sys.executable, "-I", "-c", SERVER_GRAB], env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert self.process.stdout.readline() == "grabbed\n"
+
+    def release(self):
+        self.process.communicate("\n", timeout=10)
+
+
+def keys_down(env):
+    return server_query(env, "k=(c.c_ubyte*32)(); x.XQueryKeymap(d,k); "
+                             "print([i for i in range(256) if k[i//8]>>(i%8)&1])")
+
+
+def check_waiting(env, work, xserver):
+    """No wait for the server has a limit until the agent is told to stop."""
+    target = Events(env, work, "blood-waiting", "200x150+50+50")
+
+    def holding():
         subprocess.run(["xdotool", "windowfocus", "--sync", str(target.xid)], env=env, check=True, timeout=5)
         stream = Stream(env, target.xid, allow_input=True)
         stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
@@ -1356,28 +1407,86 @@ def check_frozen_server(env, work, xserver):
         stream.send(INPUT, payload=key(0xffe1, 1))
         stream.send(INPUT, payload=button(1, 1))
         settle(lambda: button_down(env, 1), "the button was not pressed")
-        xserver.send_signal(signal.SIGSTOP)
-        try:
-            for _ in range(200):
-                stream.send(INPUT, payload=motion(31, 41))
-                stream.send(INPUT, payload=key(0x61, 1))
-                stream.send(INPUT, payload=key(0x61, 0))
-            if ending == "SIGTERM":
-                stream.process.terminate()
-            else:
-                stream.process.stdin.close()
-            stream.process.wait(timeout=8)
-        finally:
-            xserver.send_signal(signal.SIGCONT)
-        # The server drops what an agent that has left wrote to it, so the
-        # releases are lost, as when the agent is killed.
-        subprocess.run(["xdotool", "mouseup", "1", "keyup", "Shift_L", "keyup", "a"], env=env, check=True, timeout=5)
+        return stream
+
+    def queue(stream):
+        for _ in range(200):
+            stream.send(INPUT, payload=motion(31, 41))
+            stream.send(INPUT, payload=key(0x61, 1))
+            stream.send(INPUT, payload=key(0x61, 0))
+
+    def stop(stream, ending):
+        if ending == "SIGTERM":
+            stream.process.terminate()
+        else:
+            stream.process.stdin.close()
+            if ending == "closed pipes":
+                stream.process.stdout.close()
+
+    def nothing_held(why):
+        settle(lambda: not button_down(env, 1) and keys_down(env) == "[]", f"{why}: input stayed down")
+
+    def dispose(stream):
         if not stream.process.stdin.closed:
             stream.process.stdin.close()
         stream.process.stdout.close()
         stream.process.stderr.close()
+
+    # A long grab is no fault: the stream goes on, with everything still held.
+    stream = holding()
+    grab = Grab(env)
+    queue(stream)
+    time.sleep(5)
+    assert stream.process.poll() is None, "a server grab ended the stream"
+    grab.release()
+    stream.send(INPUT, payload=key(0x7a, 1))
+    stream.send(INPUT, payload=key(0x7a, 0))
+    settle(lambda: target.saw("KeyRelease", "keysym 0x7a, z"), "no input after the grab")
+    assert button_down(env, 1) and keys_down(env) != "[]", "held input was released by a grab"
+    stop(stream, "end of input")
+    assert stream.process.wait(timeout=10) == 0
+    nothing_held("closing after a grab")
+    dispose(stream)
+
+    # A grab that ends while the agent is stopping still gets the releases.
+    for ending in ("end of input", "SIGTERM", "closed pipes"):
+        stream = holding()
+        grab = Grab(env)
+        stream.send(INPUT, payload=motion(31, 41))
+        time.sleep(0.2)
+        stop(stream, ending)
+        time.sleep(1)
+        assert stream.process.poll() is None, f"{ending}: gave up on a grab at once"
+        grab.release()
+        stream.process.wait(timeout=8)
+        nothing_held(f"{ending} during a grab")
+        dispose(stream)
+
+    # A server that never answers cannot keep the agent from ending. One silence
+    # is enough, so this takes little more than the limit of 3 seconds.
+    for ending in ("end of input", "SIGTERM", "closed pipes"):
+        for queued in (False, True):
+            stream = holding()
+            xserver.send_signal(signal.SIGSTOP)
+            try:
+                if queued:
+                    queue(stream)
+                began = time.monotonic()
+                stop(stream, ending)
+                stream.process.wait(timeout=5)
+                assert queued or time.monotonic() - began < 5
+            finally:
+                xserver.send_signal(signal.SIGCONT)
+            # The server drops what an agent that has left wrote to it, so the
+            # releases are lost, as when the agent is killed.
+            time.sleep(0.5)
+            assert button_down(env, 1) and keys_down(env) != "[]", "the releases arrived after all"
+            subprocess.run(["xdotool", "mouseup", "1", "keyup", "Shift_L", "keyup", "a"],
+                           env=env, check=True, timeout=5)
+            nothing_held("cleaning up")
+            dispose(stream)
     target.stop()
-    print("a frozen server does not keep the agent running")
+    print("waits for the server have no limit until the agent is stopping, and then end")
 
 
 def check_clipboard(env, spawn):
@@ -2741,7 +2850,7 @@ def main():
         check_grabs(env, work)
         check_modifiers(env, work)
         check_input_burst(env, spawn, work)
-        check_frozen_server(env, work, xserver)
+        check_waiting(env, work, xserver)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
