@@ -61,20 +61,21 @@ priv fn Compositor.dispatch(mut c: Compositor, mut d: x11.Display, window: u32, 
     let title = x11.window_title(mut d, window)? ?? ""
     let text = script(pid, at.x, at.y, geometry.width, geometry.height, title, action)
     let began = std.sys.Clock.now()
-    let output = spawn.capture(["hyprctl", "eval", text], spawn.environment(), TIMEOUT_NS) catch {
-        std.sys.IoError { .. } => .None
+    let ran = spawn.finish(["hyprctl", "eval", text], spawn.environment(), TIMEOUT_NS) catch {
+        std.sys.IoError { .. } => spawn.Finished { succeeded: false, output: std.bytes.Bytes.new() }
     }
     let ended = std.sys.Clock.now()
-    if output is .Some(reply) {
-        let answer = std.text.trim(std.text.from_utf8_lossy(reply.view_of())).clone()
-        if answer == "ok" {
-            c.logged = ""
-            return true
-        }
-        c.log(window, answer)
-    } else if ended - began >= TIMEOUT_NS {
+    // It exits with a failure when Hyprland answers with an error.
+    let answer = std.text.trim(std.text.from_utf8_lossy(ran.output.view_of())).clone()
+    if ran.succeeded && answer == "ok" {
+        c.logged = ""
+        return true
+    }
+    if !ran.succeeded && ended - began >= TIMEOUT_NS {
         c.resume_at = ended + REST_NS
         c.log(window, "hyprctl did not answer")
+    } else if !answer.is_empty() {
+        c.log(window, answer)
     } else {
         c.log(window, "hyprctl failed")
     }
