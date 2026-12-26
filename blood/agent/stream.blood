@@ -27,6 +27,12 @@ pub struct Stopped {
     pub reason: str
 }
 
+/// A fresh random transport identity, never zero.
+pub fn new_generation() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let nonce = std.sys.Random.bytes(8)?
+    std.num.max(std.bytes.load_u64_le(nonce.view_of(), 0), 1)
+}
+
 /// Replacement characters can expand invalid UTF-8 beyond the wire limit.
 pub fn bounded_title(move title: str) -> str {
     if title.len() <= protocol.MAX_TEXT {
@@ -290,7 +296,7 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
 }
 
 /// Stream one window over stdin and stdout until EOF or its destruction.
-pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
+pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) needs { std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
     if window == d.root {
         fail Stopped { reason: "select a client window, not the root" }
     }
@@ -298,8 +304,9 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, allow_input: bool) 
         fail Stopped { reason: "cannot watch the selected window" }
     }
     let capture = x11.start_capture(mut d, window)?
+    let allow_input = !(mode is .View)
     let injector = if allow_input {
-        inject.start(mut d, window)?
+        inject.start(mut d, window, mode is .Desktop)?
     } else {
         inject.disabled(window)
     }

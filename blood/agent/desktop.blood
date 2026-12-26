@@ -1,0 +1,341 @@
+namespace desktop
+
+const VIEWABLE: u8 = 2
+const INPUT_OUTPUT: u16 = 1
+const STRUCTURE_NOTIFY: u32 = 0x20000
+const POLL_MS: i32 = 250
+const FIRST_WINDOW_NS: u64 = 20_000_000_000
+const LAST_WINDOW_NS: u64 = 3_000_000_000
+const EINTR: i32 = 4
+/// Marks every process started by one launch, so its windows can be recognised.
+const MARKER: str = "X11_BRIDGE_LAUNCH_ID"
+
+/// Print the installed applications as `ID<TAB>name` lines.
+priv fn list() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for app in entries.applications() {
+        out.push_str(app.id)
+        out.push_byte('\t')
+        out.push_str(app.name)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn is_session_variable(key: str) -> bool {
+    let names: Vec<str> = [
+        "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE",
+        "XDG_CURRENT_DESKTOP", "XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS"
+    ]
+    names.contains(key)
+}
+
+/// Add the graphical session's variables from `env -0` output. False when it
+/// has no display.
+priv fn import_session(mut env: Vec<str>, output: std.bytes.Bytes) -> bool {
+    let text = std.text.from_utf8_lossy(output.view_of())
+    let found = false
+    for entry in text.split("\0") {
+        let pair = std.text.split_once(entry, "=") catch { std.NotFound { .. } => continue }
+        if !is_session_variable(pair.before) { continue }
+        spawn.set(mut env, pair.before, pair.after)
+        if pair.before == "DISPLAY" && !pair.after.is_empty() { found = true }
+    }
+    found
+}
+
+/// SSH logins often lack the graphical session's environment. Take the desktop
+/// variables from the user's systemd manager and start again with them.
+priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } fails { stream.Stopped } {
+    if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() { return }
+    let env = spawn.environment()
+    let query: Vec<str> = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
+    let output = spawn.capture(query, env) catch { std.os.Errno { .. } => .None }
+    let ready = if output is .Some(text) { import_session(mut env, text) } else { false }
+    if !ready {
+        fail stream.Stopped { reason: "No authenticated desktop DISPLAY. Import DISPLAY and XAUTHORITY into the graphical user's systemd environment, or configure the agent's login environment." }
+    }
+    spawn.restart(env) catch {
+        std.os.Errno { .. } | std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot restart in the desktop session" }
+    }
+}
+
+priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails { stream.Stopped } {
+    for app in entries.applications() {
+        if app.id == id { return app.clone() }
+    }
+    fail stream.Stopped { reason: "Desktop entry is no longer available. Refresh the launcher." }
+}
+
+/// Start an application so that it opens X11 windows this launch can recognise.
+priv fn start_app(app: entries.App, token: str) needs { std.sys.Env, std.sys.ProcSys } fails { stream.Stopped } {
+    let env = spawn.environment()
+    spawn.set(mut env, MARKER, token)
+    spawn.set(mut env, "GDK_BACKEND", "x11")
+    spawn.set(mut env, "QT_QPA_PLATFORM", "xcb")
+    spawn.set(mut env, "MOZ_ENABLE_WAYLAND", "0")
+    spawn.set(mut env, "SDL_VIDEODRIVER", "x11")
+    spawn.set(mut env, "ELECTRON_OZONE_PLATFORM_HINT", "x11")
+    if app.dbus_activatable {
+        if app.command is .Some(command) {
+            // The session bus could pass the request to a running Wayland copy
+            // of the application. A private bus keeps it in this launch.
+            let argv: Vec<str> = ["dbus-run-session", "--"]
+            for arg in command { argv.push(arg.clone()) }
+            spawn.detach(argv, env) catch {
+                std.os.Errno { .. } => fail stream.Stopped { reason: "cannot start dbus-run-session" }
+            }
+            return
+        }
+    }
+    let started = spawn.run(["gio", "launch", app.path.clone()], env) catch {
+        std.os.Errno { .. } => fail stream.Stopped { reason: "cannot start gio" }
+    }
+    if !started { fail stream.Stopped { reason: "GIO could not launch the desktop entry." } }
+}
+
+/// The process inherited this launch's marker.
+priv fn has_marker(pid: u32, token: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("/proc/$pid/environ") catch { std.sys.IoError { .. } => return false }
+    contains_entry(data.view_of(), "$MARKER=$token")
+}
+
+/// Whether NUL-separated `data` has exactly this entry.
+priv fn contains_entry(data: [u8], entry: str) -> bool {
+    let wanted = std.bytes.of_str(entry)
+    let start: u64 = 0
+    for at in 0..=data.len() {
+        if at < data.len() && data[at] != 0 { continue }
+        if std.bytes.eq(data[start..at], wanted.view_of()) { return true }
+        start = at + 1
+    }
+    false
+}
+
+/// The program the desktop entry runs, with links resolved.
+priv fn installed_program(app: entries.App) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(command) = app.command else { return .None }
+    let program = command[0].clone()
+    if program.starts_with("/") { return existing(program) }
+    if program.contains("/") { return .None }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if existing(std.path.join(dir, program)) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+/// Resolve links; `.None` when nothing is there.
+priv fn existing(path: str) -> Option<str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    if !(std.sys.Fs.exists(real) ?? false) { return .None }
+    .Some(real)
+}
+
+priv fn file_name(path: str) -> str {
+    std.path.file_name(path) ?? ""
+}
+
+priv fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    let dot = std.text.rfind(name, ".") ?? 0
+    if dot == 0 { return name }
+    name[0..dot].clone()
+}
+
+priv fn class_matches(app: entries.App, program: Option<str>, class: str) -> bool {
+    if app.startup_wm_class is .Some(name) {
+        if entries.same_name(name, class) { return true }
+    }
+    let id = std.text.strip_suffix(app.id, ".desktop") ?? app.id.clone()
+    if entries.same_name(id, class) { return true }
+    if program is .Some(path) { return entries.same_name(file_stem(path), class) }
+    false
+}
+
+/// The running program is the installed one, or the `.bin` file beside its
+/// wrapper script.
+priv fn program_matches(installed: str, running: str) -> bool {
+    installed == running || "$installed.bin" == running
+}
+
+/// Visible windows of an already running copy of the application.
+priv fn existing_windows(mut d: x11.Display, res: u8, app: entries.App) -> Vec<u32> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { x11.Unavailable } {
+    let matched = Vec.new<u32>()
+    let program = installed_program(app)
+    let .Some(installed) = program else { return matched }
+    for window in x11.client_windows(mut d)? {
+        let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
+        if attrs.map_state != VIEWABLE { continue }
+        let .Some(class) = x11.window_class(mut d, window)? else { continue }
+        if !class_matches(app, program, class) { continue }
+        let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
+        let running = std.sys.Fs.read_link("/proc/$pid/exe") catch { std.sys.IoError { .. } => continue }
+        if program_matches(installed, running) { matched.push(window) }
+    }
+    matched
+}
+
+priv fn announce(window: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$window\n")?
+}
+
+/// Wait up to one poll interval. True once the consumer writes or hangs up.
+priv fn consumer_left() -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(0, 1)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), POLL_MS) catch {
+        std.os.Errno { code } => return code != EINTR
+    }
+    fds.items[0].revents != 0
+}
+
+/// Print each new window of this launch until all are gone or the consumer
+/// leaves. `initial` holds windows of an application that was already running.
+priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+    let owners = Vec.new<u32>()
+    for window in initial {
+        if x11.owner_pid(mut d, res, window)? is .Some(pid) { owners.push(pid) }
+    }
+    let known = Vec.new<u32>()
+    // One process can own several unrelated documents. Those already open are
+    // not part of this launch, so only later windows are announced.
+    if owners.len() > 0 {
+        for window in x11.top_level_windows(mut d)? {
+            let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
+            if attrs.class != INPUT_OUTPUT || attrs.map_state != VIEWABLE { continue }
+            if x11.owner_pid(mut d, res, window)? is .Some(pid) {
+                if owners.contains(pid) { known.push(window) }
+            }
+        }
+    }
+    let appeared = known.len() > 0
+    let empty_since = std.sys.Clock.now()
+    loop {
+        let current = Vec.new<u32>()
+        for window in x11.top_level_windows(mut d)? {
+            let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
+            if attrs.class != INPUT_OUTPUT { continue }
+            if !known.contains(window) && attrs.map_state != VIEWABLE { continue }
+            let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
+            if !owners.contains(pid) && !has_marker(pid, token) { continue }
+            current.push(window)
+            if !known.contains(window) { announce(window)? }
+        }
+        known = move current
+        let now = std.sys.Clock.now()
+        if known.len() > 0 {
+            appeared = true
+            empty_since = now
+        } else if appeared && now >= empty_since + LAST_WINDOW_NS {
+            return
+        } else if !appeared && now >= empty_since + FIRST_WINDOW_NS {
+            fail stream.Stopped { reason: "No launch-owned X11 window appeared. Native Wayland, sandboxed and existing single-instance processes may not expose an attachable window." }
+        }
+        if consumer_left() { return }
+    }
+}
+
+priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+    let app = find_app(id)?
+    let existing = if reuse { existing_windows(mut d, res, app)? } else { Vec.new<u32>() }
+    if existing.is_empty() {
+        start_app(app, token)?
+    } else {
+        announce(existing[existing.len() - 1])?
+    }
+    watch(mut d, res, token, existing)?
+}
+
+/// Stream a window after checking that it belongs to this launch, or to the
+/// running application `id`.
+priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<str>) needs { std.sys.Host, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, stream.Stopped } {
+    let app: Option<entries.App> = if id is .Some(name) { .Some(find_app(name)?) } else { .None }
+    // Subscribe before checking ownership. If the window is destroyed later and
+    // its number reused, the queued event still ends this stream.
+    if window == d.root || x11.checked(mut d, x11.select_events(window, STRUCTURE_NOTIFY))? != 0 {
+        fail stream.Stopped { reason: "Window no longer belongs to this launch." }
+    }
+    let owned = if x11.owner_pid(mut d, res, window)? is .Some(pid) { has_marker(pid, token) } else { false }
+    if !owned && app is .Some(running) {
+        owned = existing_windows(mut d, res, running)?.contains(window)
+    }
+    if !owned { fail stream.Stopped { reason: "Window no longer belongs to this launch." } }
+    stream.run(mut d, window, stream.new_generation()?, .Desktop)?
+}
+
+priv fn valid_token(token: str) -> bool {
+    if token.len() != 32 { return false }
+    for n in 0..token.len() {
+        let c = std.text.ascii_lower(token.byte(n))
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Run one `--desktop` operation.
+pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, std.sys.IoError, stream.Stopped } {
+    enter_session()?
+    if args.len() == 1 && args[0] == "list" {
+        list()?
+        return
+    }
+    if args.len() < 2 { fail stream.Stopped { reason: "expected desktop list, launch, watch or attach" } }
+    if !valid_token(args[1]) { fail stream.Stopped { reason: "invalid launch identity" } }
+    let action = args[0].clone()
+    let token = args[1].clone()
+    let extra = args.len() - 2
+    let window: u32 = 0
+    if (action == "attach" && extra == 1) || (action == "attach-app" && extra == 2) {
+        let id = std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        if id == 0 || id > 0xffffffff { fail stream.Stopped { reason: "invalid window identity" } }
+        window = id.to_u32()
+    } else if !(((action == "open" || action == "launch") && extra == 1) || (action == "watch" && extra == 0)) {
+        fail stream.Stopped { reason: "invalid desktop operation" }
+    }
+    let .Some(d) = x11.open(std.sys.Env.var("DISPLAY") ?? "") else {
+        fail stream.Stopped { reason: "cannot open the authenticated display" }
+    }
+    defer x11.close(mut d)
+    let res = x11.start_res(mut d) catch {
+        x11.Unavailable { .. } => fail stream.Stopped { reason: "XRes 1.2 is required to identify the launched process" }
+    }
+    if action == "watch" {
+        watch(mut d, res, token, [])?
+    } else if window != 0 {
+        attach(mut d, res, token, window, if extra == 2 { .Some(args[3].clone()) } else { .None })?
+    } else {
+        open_app(mut d, res, token, args[2], action == "open")?
+    }
+}
+
+test "launch identities are 32 hex digits" {
+    assert valid_token("0123456789abcdefABCDEF0123456789")
+    assert !valid_token("0123456789abcdef")
+    assert !valid_token("0123456789abcdefABCDEF012345678g")
+}
+
+test "environment entries match exactly" {
+    let data = std.bytes.of_str("A=1\0X=ab\0B=2")
+    assert contains_entry(data.view_of(), "X=ab")
+    assert contains_entry(data.view_of(), "B=2")
+    assert !contains_entry(data.view_of(), "X=a")
+    assert !contains_entry(data.view_of(), "=ab")
+}
+
+test "only session variables are imported" {
+    let env: Vec<str> = ["DISPLAY=", "PATH=/bin"]
+    let output = std.bytes.Bytes.new()
+    output.push_str("PATH=/evil\0DISPLAY=:1\0XAUTHORITY=/x=y\0")
+    assert import_session(mut env, output)
+    assert env == ["PATH=/bin", "DISPLAY=:1", "XAUTHORITY=/x=y"]
+    assert !import_session(mut env, std.bytes.Bytes.new())
+}
+
+test "running programs match the installed one or its bin file" {
+    assert program_matches("/opt/a/app", "/opt/a/app")
+    assert program_matches("/opt/a/app", "/opt/a/app.bin")
+    assert !program_matches("/opt/a/app", "/opt/b/app")
+    assert file_stem("/usr/bin/xterm") == "xterm"
+    assert file_stem("/opt/App.AppImage") == "App"
+}

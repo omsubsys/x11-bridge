@@ -1,0 +1,57 @@
+namespace entries
+
+priv fn args(exec: str) -> Option<Vec<str>> {
+    let group = parse("[Desktop Entry]\nName=N\nIcon=I\nExec=$exec\n", []) catch {
+        Malformed { .. } => return .None
+    }
+    command(group, "/p.desktop")
+}
+
+test "Exec quoting and field codes" {
+    assert args("app --new %U") == .Some(["app", "--new"])
+    assert args("\"my app\" \"%U\" %i %c %k %d") == .Some(["my app", "%U", "I", "N", "/p.desktop"])
+    assert args("A=1 app").is_none()
+    assert args("\"open").is_none()
+    assert args("%U").is_none()
+}
+
+test "one malformed line rejects the file" {
+    assert try { parse("Name=x\n[Desktop Entry]\n", [])? }.is_err()
+    assert try { parse("[Desktop Entry]\nName\n", [])? }.is_err()
+    assert try { parse("[Desktop Entry]\nName=a\\q\n", [])? }.is_err()
+    assert try { parse("[Desktop Entry]\nComment[de]=x\n", ["de"])? }.is_err()
+    assert try { parse("[Desktop Entry]\nComment[fr]=x\n", ["de"])? }.is_ok()
+}
+
+test "translations fall back from territory to language to default" {
+    let text = "[Desktop Entry]\r\nName= Files\nName[de]=Dateien\nName[pt_BR]=Arquivos\n[Other]\nName=No\n"
+    let german = parse(text, ["de_AT"])?
+    assert localized_field(german, "Name", ["de_AT"]) == .Some("Dateien")
+    let brazil = parse(text, ["pt_BR"])?
+    assert localized_field(brazil, "Name", ["pt_BR"]) == .Some("Arquivos")
+    let other = parse(text, ["nb"])?
+    assert localized_field(other, "Name", ["nb"]) == .Some("Files")
+    assert normalize_locale("sr_RS.UTF-8@latin") == "sr_RS@latin"
+}
+
+test "visibility follows the desktop lists" {
+    assert shown_in("GNOME;Hyprland;", "hyprland")
+    assert shown_in("KDE;", "GNOME:KDE")
+    assert !shown_in("KDE", "Hyprland")
+    assert presentable("Tëst")
+    assert !presentable("a\tb")
+    assert !presentable("")
+}
+
+test "file IDs join subdirectories with dashes" {
+    assert file_id("/a/applications", "/a/applications/kde/x.desktop") == .Some("kde-x.desktop")
+    assert file_id("/a/applications", "/b/x.desktop").is_none()
+}
+
+test "translations stay with the key being read" {
+    let locales: Vec<str> = ["de"]
+    let later = parse("[Desktop Entry]\nName=A\nType=T\nName[de]=X\nName=B\n", locales)?
+    assert localized_field(later, "Name", locales) == .Some("X")
+    let replaced = parse("[Desktop Entry]\nName=A\nName[de]=X\nName=B\n", locales)?
+    assert localized_field(replaced, "Name", locales) == .Some("B")
+}

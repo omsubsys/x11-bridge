@@ -1,0 +1,442 @@
+namespace entries
+
+// Desktop-entry discovery. The rules follow the freedesktop-desktop-entry
+// crate used by the earlier agent, so both list the same applications.
+
+const MAIN_GROUP: str = "Desktop Entry"
+const MAX_TEXT: u64 = 4096
+
+@derive(Copy)
+pub struct Malformed {}
+
+priv struct Localized {
+    locale: str
+    value: str
+}
+
+priv struct Entry {
+    key: str
+    value: str
+    localized: Vec<Localized>
+}
+
+priv struct Orphan {
+    key: str
+    localized: Localized
+}
+
+pub struct App {
+    pub id: str
+    pub name: str
+    pub path: str
+    /// The parsed Exec line without field codes; `.None` when it is unusable.
+    pub command: Option<Vec<str>>
+    pub startup_wm_class: Option<str>
+    pub dbus_activatable: bool
+}
+
+/// Undo the string escapes of the desktop-entry specification.
+priv fn unescape(raw: view str) -> str fails { Malformed } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = if raw.starts_with(" ") { 1 } else { 0 }
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c != '\\' {
+            out.push_byte(c)
+            at += 1
+            continue
+        }
+        if at + 1 >= raw.len() { fail Malformed {} }
+        let escaped = raw.byte(at + 1)
+        out.push_byte(if escaped == 's' {
+            ' '
+        } else if escaped == 'n' {
+            '\n'
+        } else if escaped == 't' {
+            '\t'
+        } else if escaped == 'r' {
+            '\r'
+        } else if escaped == '\\' {
+            '\\'
+        } else {
+            fail Malformed {}
+        })
+        at += 2
+    }
+    out.to_str() catch { std.Malformed { .. } => fail Malformed {} }
+}
+
+priv fn position(group: Vec<Entry>, key: str) -> Option<u64> {
+    for n in 0..group.len() {
+        if group[n].key == key { return .Some(n) }
+    }
+    .None
+}
+
+/// Attach translations that did not directly follow their key.
+priv fn adopt(mut group: Vec<Entry>, mut orphans: Vec<Orphan>) fails { Malformed } {
+    let waiting = std.mem.take(mut orphans)
+    for orphan in move waiting {
+        let .Some(at) = position(group, orphan.key) else { fail Malformed {} }
+        group[at].localized.push(orphan.localized.clone())
+    }
+}
+
+/// Parse the main group. One malformed line anywhere rejects the whole file.
+priv fn parse(text: str, locales: Vec<str>) -> Vec<Entry> fails { Malformed } {
+    let main = Vec.new<Entry>()
+    let group = Vec.new<Entry>()
+    let orphans = Vec.new<Orphan>()
+    // The key being read. Like the earlier parser, it joins its group only when
+    // the next key or group starts.
+    let active: Option<Entry> = .None
+    let named = false
+    let in_main = false
+    let lines = std.text.split_views(text, "\n")
+    for n in 0..lines.len() {
+        let raw = lines[n]
+        // Only a carriage return before a newline belongs to the line ending.
+        let line: view str = if n + 1 < lines.len() && raw.ends_with("\r") { raw[0..raw.len() - 1] } else { raw }
+        if std.text.trim_view(line).is_empty() || line.starts_with("#") { continue }
+        if line.byte(0) == '[' {
+            let end = std.text.rfind(line, "]") catch { std.NotFound { .. } => fail Malformed {} }
+            adopt(mut group, mut orphans)?
+            if std.mem.take(mut active) is .Some(entry) { put(mut group, entry.clone()) }
+            if in_main { merge(mut main, mut group) }
+            group.clear()
+            named = true
+            let name: view str = line[1..end]
+            in_main = name == MAIN_GROUP
+            continue
+        }
+        let split = line.find("=") catch { std.NotFound { .. } => fail Malformed {} }
+        if split == 0 { fail Malformed {} }
+        let key: view str = line[0..split]
+        let value = unescape(line[split + 1..line.len()])?
+        if key.ends_with("]") {
+            let open = key.find("[") ?? key.len()
+            if open < key.len() {
+                let locale: view str = key[open + 1..key.len() - 1]
+                let base: str = key[0..open].clone()
+                if !wanted(locales, locale) { continue }
+                let translated = Localized { locale: locale.to_owned(), value: value }
+                let follows = if active is .Some(entry) { entry.key == base } else { false }
+                if follows {
+                    let .Some(entry) = std.mem.take(mut active) else { continue }
+                    entry.localized.push(move translated)
+                    active = .Some(entry)
+                } else {
+                    orphans.push(Orphan { key: base, localized: translated })
+                }
+                continue
+            }
+        }
+        // Ubuntu puts this between a name and its translations.
+        if key == "X-Ubuntu-Gettext-Domain" { continue }
+        if !named { fail Malformed {} }
+        if std.mem.take(mut active) is .Some(entry) { put(mut group, entry.clone()) }
+        active = .Some(Entry {
+            key: std.text.trim(key)
+            value: value
+            localized: Vec.new<Localized>()
+        })
+    }
+    if std.mem.take(mut active) is .Some(entry) { put(mut group, entry.clone()) }
+    adopt(mut group, mut orphans)?
+    if in_main { merge(mut main, mut group) }
+    main
+}
+
+/// Add an entry, replacing an earlier one with the same key.
+priv fn put(mut group: Vec<Entry>, move entry: Entry) {
+    if position(group, entry.key) is .Some(at) {
+        group[at] = move entry
+        return
+    }
+    group.push(move entry)
+}
+
+priv fn merge(mut into: Vec<Entry>, mut group: Vec<Entry>) {
+    let taken = std.mem.take(mut group)
+    for entry in move taken { put(mut into, move entry) }
+}
+
+/// The language without its territory: `de` for `de_AT`.
+priv fn language(locale: view str) -> view str {
+    let end = locale.find("_") ?? locale.len()
+    locale[0..end]
+}
+
+priv fn wanted(locales: Vec<str>, locale: view str) -> bool {
+    for l in locales {
+        if l == locale || language(l) == locale { return true }
+    }
+    false
+}
+
+priv fn field(group: Vec<Entry>, key: str) -> Option<str> {
+    let at = position(group, key)?
+    .Some(group[at].value.clone())
+}
+
+priv fn flag(group: Vec<Entry>, key: str) -> bool {
+    field(group, key) == .Some("true")
+}
+
+priv fn translation(entry: Entry, locale: view str) -> Option<str> {
+    // A later value replaces an earlier one.
+    let n = entry.localized.len()
+    while n > 0 {
+        n -= 1
+        if entry.localized[n].locale == locale { return .Some(entry.localized[n].value.clone()) }
+    }
+    .None
+}
+
+priv fn localized_field(group: Vec<Entry>, key: str, locales: Vec<str>) -> Option<str> {
+    let at = position(group, key)?
+    for locale in locales {
+        if translation(group[at], locale) is .Some(text) { return .Some(text.clone()) }
+        if translation(group[at], language(locale)) is .Some(text) { return .Some(text.clone()) }
+    }
+    .Some(group[at].value.clone())
+}
+
+priv struct Word {
+    text: str
+    quoted: bool
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+priv fn push_word(mut words: Vec<Word>, mut text: std.bytes.Bytes, quoted: bool) fails { Malformed } {
+    let word = text.to_str() catch { std.Malformed { .. } => fail Malformed {} }
+    words.push(Word { text: word, quoted: quoted })
+    text.clear()
+}
+
+/// Split an Exec value by the specification's quoting rules.
+priv fn split_exec(exec: str) -> Vec<Word> fails { Malformed } {
+    let words = Vec.new<Word>()
+    let text = std.bytes.Bytes.new()
+    let started = false
+    let quoted = false
+    let inside = false
+    let at: u64 = 0
+    while at < exec.len() {
+        let c = exec.byte(at)
+        at += 1
+        if inside {
+            if c == '"' {
+                inside = false
+            } else if c == '\\' {
+                if at >= exec.len() { fail Malformed {} }
+                let next = exec.byte(at)
+                at += 1
+                if next != '"' && next != '`' && next != '$' && next != '\\' { text.push_byte('\\') }
+                text.push_byte(next)
+            } else {
+                text.push_byte(c)
+            }
+        } else if c == '"' {
+            started = true
+            quoted = true
+            inside = true
+        } else if c == '\\' {
+            started = true
+            if at < exec.len() {
+                text.push_byte(exec.byte(at))
+                at += 1
+            } else {
+                text.push_byte('\\')
+            }
+        } else if is_space(c) {
+            if started {
+                push_word(mut words, mut text, quoted)?
+                started = false
+                quoted = false
+            }
+        } else {
+            started = true
+            text.push_byte(c)
+        }
+    }
+    if inside { fail Malformed {} }
+    if started { push_word(mut words, mut text, quoted)? }
+    words
+}
+
+/// The command to run without files or URLs. Unknown field codes are dropped.
+priv fn command(group: Vec<Entry>, path: str) -> Option<Vec<str>> {
+    let exec = field(group, "Exec")?
+    let words = split_exec(exec) catch { Malformed { .. } => return .None }
+    let args = Vec.new<str>()
+    for word in words {
+        if word.quoted || !word.text.starts_with("%") {
+            args.push(word.text.clone())
+        } else if word.text == "%i" {
+            if field(group, "Icon") is .Some(icon) { args.push(icon.clone()) }
+        } else if word.text == "%c" {
+            if field(group, "Name") is .Some(name) { args.push(name.clone()) }
+        } else if word.text == "%k" {
+            args.push(path.clone())
+        }
+    }
+    if args.is_empty() || args[0].contains("=") { return .None }
+    .Some(args)
+}
+
+/// Text the consumer accepts in its line-based catalogue.
+priv fn presentable(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_TEXT { return false }
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { return false }
+    }
+    true
+}
+
+/// Equal apart from ASCII letter case.
+pub fn same_name(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for n in 0..a.len() {
+        if std.text.ascii_lower(a.byte(n)) != std.text.ascii_lower(b.byte(n)) { return false }
+    }
+    true
+}
+
+priv fn shown_in(names: str, desktops: str) -> bool {
+    for name in std.text.split_views(names, ";") {
+        for desktop in std.text.split_views(desktops, ":") {
+            if same_name(name, desktop) { return true }
+        }
+    }
+    false
+}
+
+/// Build the application, or `.None` when the entry should not be offered.
+priv fn application(id: str, path: str, group: Vec<Entry>, locales: Vec<str>, desktops: str) -> Option<App> {
+    if field(group, "Type") != .Some("Application") { return .None }
+    if flag(group, "Hidden") || flag(group, "NoDisplay") || flag(group, "Terminal") { return .None }
+    if field(group, "OnlyShowIn") is .Some(names) {
+        if !shown_in(names, desktops) { return .None }
+    }
+    if field(group, "NotShowIn") is .Some(names) {
+        if shown_in(names, desktops) { return .None }
+    }
+    let name = localized_field(group, "Name", locales)?
+    if !presentable(id) || !presentable(name) { return .None }
+    .Some(App {
+        id: id.clone()
+        name: name
+        path: path.clone()
+        command: command(group, path)
+        startup_wm_class: field(group, "StartupWMClass")
+        dbus_activatable: flag(group, "DBusActivatable")
+    })
+}
+
+/// `de_AT.UTF-8@euro` becomes `de_AT@euro`.
+priv fn normalize_locale(locale: view str) -> str {
+    let at = locale.find("@") ?? locale.len()
+    let plain: view str = locale[0..at]
+    let modifier: view str = locale[at..locale.len()]
+    let dot = plain.find(".") ?? plain.len()
+    let out: str = plain[0..dot].clone()
+    out.push(modifier)
+    out
+}
+
+priv fn languages() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    if std.sys.Env.var("LANG") is .Some(lang) { out.push(normalize_locale(lang)) }
+    if std.sys.Env.var("LANGUAGES") is .Some(all) {
+        for lang in std.text.split_views(all, ":") { out.push(normalize_locale(lang)) }
+    }
+    out
+}
+
+/// The user's applications directory first, then the system ones.
+priv fn application_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    let home = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if home.starts_with("/") {
+        out.push(std.path.join(home, "applications"))
+    } else if std.sys.Env.var("HOME") is .Some(user) {
+        out.push(std.path.join(user, ".local/share/applications"))
+    }
+    let before = out.len()
+    let configured = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    for dir in configured.split(":") {
+        if dir.starts_with("/") { out.push(std.path.join(dir, "applications")) }
+    }
+    if out.len() == before {
+        out.push("/usr/local/share/applications")
+        out.push("/usr/share/applications")
+    }
+    out
+}
+
+/// Every `.desktop` file under `base`, in the order that decides duplicates.
+priv fn desktop_files(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let files = Vec.new<str>()
+    let visited: Vec<str> = [base.clone()]
+    let pending: Vec<str> = [base.clone()]
+    while pending.len() > 0 {
+        let dir = pending.pop() ?? ""
+        let listing = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for item in listing {
+            // Links count as whatever they point at; dangling ones are skipped.
+            let path = std.path.join(dir, item.name)
+            let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => continue }
+            let stat = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => continue }
+            if stat.kind is .Dir {
+                if !visited.contains(real) {
+                    visited.push(real.clone())
+                    pending.push(real)
+                }
+            } else if stat.kind is .File && item.name.len() > 8 && item.name.ends_with(".desktop") {
+                files.push(path)
+            }
+        }
+    }
+    files
+}
+
+/// The desktop-file ID: the path below `base` with `-` for `/`.
+priv fn file_id(base: str, path: str) -> Option<str> {
+    let prefix = "$base/"
+    if !path.starts_with(prefix) { return .None }
+    let relative = path[prefix.len()..path.len()].clone()
+    .Some(std.text.replace(relative, "/", "-"))
+}
+
+/// Installed graphical applications, sorted by name.
+pub fn applications() -> Vec<App> needs { std.sys.Env, std.sys.Fs } {
+    let locales = languages()
+    let desktops = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+    let seen = Vec.new<str>()
+    let apps = Vec.new<App>()
+    for dir in application_dirs() {
+        let base = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => continue }
+        for path in desktop_files(base) {
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            let group = parse(text, locales) catch { Malformed { .. } => continue }
+            let .Some(id) = file_id(base, path) else { continue }
+            // The first entry with an ID wins, even when it hides the application.
+            if seen.contains(id) { continue }
+            seen.push(id.clone())
+            if application(id, path, group, locales, desktops) is .Some(app) {
+                apps.push(app.clone())
+            }
+        }
+    }
+    apps.sort_by({ (a: App, b: App) -> Ordering =>
+        std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+    })
+    apps
+}
