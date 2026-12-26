@@ -509,8 +509,10 @@ def move_mouse(app, point):
         at = [int(v) for v in hyprctl("cursorpos").split(",")]
         if at == target:
             return True
-        send_to_devices(*[f"move {n} {max(-4, min(4, target[n] - at[n]))}" for n in (0, 1) if at[n] != target[n]])
+        send_to_devices(*[f"move {n} {max(-24, min(24, target[n] - at[n]))}" for n in (0, 1) if at[n] != target[n]])
 
+    # Without acceleration a step is a pixel.
+    lua('hl.config({input = {accel_profile = "flat", sensitivity = 0}})')
     until(there, f"the pointer to reach {target}, it is at {hyprctl('cursorpos')}", 15)
 
 
@@ -554,23 +556,49 @@ def compare_drags(desk, entry, span, selected):
     """The same drag from the desktop's mouse, from XTEST and from the agent."""
     print("     " + output("pacman", "-Q", "xorg-xwayland"))
     found = {}
-    for way in ("the desktop's mouse", "XTEST", "the agent"):
+    for way, parked in (("the desktop's mouse", False), ("XTEST", False), ("the agent", False),
+                        ("XTEST", True), ("the agent", True)):
         app = desk.open(entry)
         stream = app.attach()
         focus(app.client)
         start, end = span(app, stream)
+        if parked:
+            # Off the window, in the gap at the edge of the screen.
+            lua('hl.config({input = {accel_profile = "flat", sensitivity = 0}})')
+            for _ in range(120):
+                send_to_devices("move 0 24", "move 1 24")
+            steady(lambda: hyprctl("cursorpos"), "the cursor to reach the corner")
         clear_selection()
+        print(f"       desktop cursor at {hyprctl('cursorpos')}, window at {geometry(app.xid)}, drag {start} to {end}")
+        with open("/tmp/xi2.log", "w") as events:
+            watch = subprocess.Popen(["stdbuf", "-oL", "xinput", "test-xi2", "--root"], stdout=events)
+        time.sleep(0.3)
         if way == "the agent":
             stream.drag(start, end)
         else:
             stream.eof()
             (xtest_drag if way == "XTEST" else mouse_drag)(app, start, end)
-        found[way] = selected(app)
-        print(f"     {way}: selected {found[way]!r}")
+        found[way, parked] = selected(app)
+        watch.kill()
+        watch.wait()
+        print("       server saw", pointer_events("/tmp/xi2.log"))
+        print(f"     {way}{', cursor in the corner' if parked else ''}: selected {found[way, parked]!r}")
         if "gtk" in entry:
             print("       the entry saw", [(r["event"], r["x"], r["state"]) for r in app.records("entrypointer")][-8:])
         desk.close()
     return found
+
+
+def pointer_events(path):
+    """Button and motion events of an `xinput test-xi2` log: kind, device, position."""
+    seen = []
+    for event in open(path).read().split("EVENT type ")[1:]:
+        kind = re.match(r"\d+ \((ButtonPress|ButtonRelease|Motion)\)", event)
+        device = re.search(r"device: (\d+) \((\d+)\)", event)
+        root = re.search(r"root: ([\d.]+)/([\d.]+)", event)
+        if kind and device and root:
+            seen.append(f"{kind[1].replace('Button', '')}:{device[2]}:{float(root[1]):.0f},{float(root[2]):.0f}")
+    return " ".join(seen[-40:])
 
 
 @check
@@ -957,12 +985,17 @@ def frozen(desk, server, end):
     os.kill(pid, signal.SIGSTOP)
     try:
         # Under a pipe's size, so that writing does not block on a stuck agent.
+        # In one write: the agent gives up after three seconds of silence.
+        def message(payload):
+            return struct.pack("<4sHHIIQQ", b"SEAM", 1, INPUT, len(payload), 0, stream.generation, 1) + payload
+
+        queued = []
         for n in range(150):
-            stream.motion(x + n % 7, y, pause=0)
-            stream.button(1, False, pause=0)
-            stream.button(1, True, pause=0)
-            stream.key(ord("a"), True)
-            stream.key(ord("a"), False)
+            queued.append(message(struct.pack("<BII", 0, x + n % 7, y)))
+            queued += [message(struct.pack("<BBB", 1, 1, pressed)) for pressed in (0, 1)]
+            queued += [message(struct.pack("<BBI", 2, pressed, ord("a"))) for pressed in (1, 0)]
+        stream.process.stdin.write(b"".join(queued))
+        stream.process.stdin.flush()
         began = time.monotonic()
         end(stream)
         try:
