@@ -1010,6 +1010,13 @@ def modifiers(env):
         "x.XkbGetState(d,0x100,s); print(s[6], s[9])")).split()))
 
 
+def repeating_keys(env):
+    """Which keys the server repeats while they are held."""
+    return server_query(env, (
+        "s=(c.c_char*88)(); x.XGetKeyboardControl.argtypes=[c.c_void_p,c.c_void_p]; "
+        "x.XGetKeyboardControl(d,s); print(bytes(s)[28:60].hex())"))
+
+
 def lock_modifiers(env, affect, values):
     server_query(env, (
         "x.XkbLockModifiers.argtypes=[c.c_void_p,c.c_uint,c.c_uint,c.c_uint]; "
@@ -1056,13 +1063,15 @@ def check_modifiers(env, work):
             "key repeat": send(stream, "KeyPress", key(0x61, 1)),
             "key release": send(stream, "KeyRelease", key(0x61, 0)),
             "motion": send(stream, "MotionNotify", motion(60, 70)),
-            "button press": send(stream, "ButtonPress", button(1, 1)),
         }
-        # A drag: state is read on motion, with the button's own bit.
-        seen["drag"] = send(stream, "MotionNotify", motion(90, 70)) & 0xff
-        seen["button release"] = send(stream, "ButtonRelease", button(1, 0)) & 0xff
-        seen["wheel"] = send(stream, "ButtonPress", button(4, 1))
-        send(stream, "ButtonRelease", button(4, 0))
+        # Openbox takes clicks with Alt or Super for itself.
+        if not bits & 0x48:
+            seen["button press"] = send(stream, "ButtonPress", button(1, 1))
+            # A drag: state is read on motion, with the button's own bit.
+            seen["drag"] = send(stream, "MotionNotify", motion(90, 70)) & 0xff
+            seen["button release"] = send(stream, "ButtonRelease", button(1, 0)) & 0xff
+            seen["wheel"] = send(stream, "ButtonPress", button(4, 1))
+            send(stream, "ButtonRelease", button(4, 0))
         assert seen == dict.fromkeys(seen, bits), f"held {keysyms}: {seen}"
         for keysym in reversed(keysyms):
             send(stream, "KeyRelease", key(keysym, 0))
@@ -1108,6 +1117,31 @@ def check_modifiers(env, work):
             held(stream, keysyms, bits)
             assert modifiers(env) == (0, 0), f"left in effect after {keysyms}: {modifiers(env)}"
         print("held modifiers are added to each event and do not linger")
+
+        # A held key does not repeat on its own without its modifiers, the
+        # consumer's repeats carry them, and the key repeats again afterwards.
+        before = repeating_keys(env)
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        repeated = lambda: sum("keysym 0x41, A" in r for r in target.records("KeyPress"))
+        count = repeated()
+        time.sleep(1.2)
+        assert repeated() == count, "the server repeated a shifted key"
+        assert repeating_keys(env) != before
+        for _ in range(3):
+            count = repeated()
+            stream.send(INPUT, payload=key(0x61, 1))
+            settle(lambda: repeated() > count, "the consumer's repeat did not type a capital")
+        send(stream, "KeyRelease", key(0x61, 0))
+        send(stream, "KeyRelease", key(shift, 0))
+        assert repeating_keys(env) == before, "repeat was not restored"
+        send(stream, "KeyPress", key(shift, 1))
+        send(stream, "KeyPress", key(0x61, 1))
+        stream.send(PAUSE)
+        settle(lambda: repeating_keys(env) == before, "Pause did not restore repeat")
+        stream.send(RESUME)
+        stream.frame()
+        print("a shifted key repeats only as the consumer repeats it")
 
         # Locks that are not ours stay: Caps Lock, Num Lock and Shift.
         for bit in (2, 0x10, 1):
