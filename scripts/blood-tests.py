@@ -963,6 +963,8 @@ def check_desktop(env, spawn, work):
     Path(script).write_text(
         "#!/bin/sh\ngrep -E '^Sig(Ign|Blk)' /proc/self/status > " + report + "\n"
         "ls -l /proc/$$/fd > " + report + ".fd\n"
+        "readlink /proc/$$/fd/0 > " + report + ".stdin\n"
+        "cut -d' ' -f6 /proc/$$/stat > " + report + ".session\n"
         "echo \"$GDK_BACKEND\" > " + report + ".env\n"
         "exec xev -name ${1:-blood-launched} -geometry 200x150+300+200\n")
     os.chmod(script, 0o755)
@@ -1085,6 +1087,9 @@ def check_desktop(env, spawn, work):
     assert xid and xid == wait_for_title(env, "blood-bus"), "D-Bus application not reported"
     # GIO resets signals itself; this path shows what the agent passes on.
     clean_signals()
+    assert Path(report + ".stdin").read_text().strip() == "/dev/null", "application shares the agent's stdin"
+    assert int(Path(report + ".session").read_text()) != os.getsid(bus.process.pid), \
+        "application shares the agent's session"
     assert bus.finish()[0] == 0
     assert subprocess.run(["xwininfo", "-id", str(xid)], env=env, timeout=5,
                           capture_output=True).returncode == 0, "hanging up closed the application"

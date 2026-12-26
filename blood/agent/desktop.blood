@@ -51,7 +51,7 @@ priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, s
     if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() { return }
     let env = spawn.environment()
     let query: Vec<str> = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
-    let output = spawn.capture(query, env) catch { std.os.Errno { .. } => .None }
+    let output = spawn.capture(query, env) catch { std.sys.IoError { .. } => .None }
     let ready = if output is .Some(text) { import_session(mut env, text) } else { false }
     if !ready {
         fail stream.Stopped { reason: "No authenticated desktop DISPLAY. Import DISPLAY and XAUTHORITY into the graphical user's systemd environment, or configure the agent's login environment." }
@@ -69,7 +69,7 @@ priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails
 }
 
 /// Start an application so that it opens X11 windows this launch can recognise.
-priv fn start_app(app: entries.App, token: str) needs { std.sys.Env, std.sys.ProcSys } fails { stream.Stopped } {
+priv fn start_app(app: entries.App, token: str) needs { std.sys.Env, std.sys.Process } fails { stream.Stopped } {
     let env = spawn.environment()
     spawn.set(mut env, MARKER, token)
     spawn.set(mut env, "GDK_BACKEND", "x11")
@@ -84,13 +84,13 @@ priv fn start_app(app: entries.App, token: str) needs { std.sys.Env, std.sys.Pro
             let argv: Vec<str> = ["dbus-run-session", "--"]
             for arg in command { argv.push(arg.clone()) }
             spawn.detach(argv, env) catch {
-                std.os.Errno { .. } => fail stream.Stopped { reason: "cannot start dbus-run-session" }
+                std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start dbus-run-session" }
             }
             return
         }
     }
     let started = spawn.run(["gio", "launch", app.path.clone()], env) catch {
-        std.os.Errno { .. } => fail stream.Stopped { reason: "cannot start gio" }
+        std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
     }
     if !started { fail stream.Stopped { reason: "GIO could not launch the desktop entry." } }
 }

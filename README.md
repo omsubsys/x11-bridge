@@ -10,7 +10,7 @@ pass and release publishing resumes.
 ## Test and build
 
 Run `sh scripts/test-blood-e2e.sh` with Docker on Linux ARM64 or x86-64.
-The image pins Blood 0.0.19, runs both packages' tests, checks and lint,
+The image pins Blood 0.0.23, runs both packages' tests, checks and lint,
 and verifies that the agent is statically linked. The isolated Xvfb test
 checks catalogue output against xwininfo and `_NET_CLIENT_LIST`, and rejects invalid options and
 missing X authority.
@@ -58,6 +58,6 @@ ChatGPT and Hermes launchers, and raising or resizing windows through Hyprland.
 
 ## Protocol
 
-Run `cd blood/protocol && blood test --release` with Blood 0.0.19.
+Run `cd blood/protocol && blood test --release` with Blood 0.0.23.
 The tests decode and re-encode all 25 messages in the frozen
 `tests/fixtures/seam_v1.bin` corpus and check session behaviour.
