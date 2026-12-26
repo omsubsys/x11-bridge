@@ -1,6 +1,7 @@
 namespace spawn
 
 const MAX_OUTPUT: u64 = 1048576
+const SIGKILL: i32 = 9
 
 /// This process's environment as `KEY=VALUE` text. Entries that are not UTF-8
 /// cannot be passed on and are left out.
@@ -36,11 +37,12 @@ priv fn start(argv: Vec<str>, env: Vec<str>, move output: std.sys.Stream, timeou
     })?
 }
 
-/// Start a program in its own session and leave it running after this process ends.
-pub fn detach(argv: Vec<str>, env: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+/// Start a program in its own session and leave it running after this process
+/// ends. Returns its process ID.
+pub fn detach(argv: Vec<str>, env: Vec<str>) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
     let child = start(argv, env, .Null, 0)?
     match std.sys.IoChild.detach(move child) {
-        .Ok(_) => {}
+        .Ok(pid) => pid
         .Err(std.sys.IoDetachError { child: left, error }) => {
             std.sys.IoChild.abort(move left)
             fail error
@@ -48,10 +50,19 @@ pub fn detach(argv: Vec<str>, env: Vec<str>) needs { std.sys.Process } fails { s
     }
 }
 
-/// Run a program to completion. True when it exited with status zero.
-pub fn run(argv: Vec<str>, env: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+/// Run a program to completion. True when it exited with status zero; `.None`
+/// when it was still running after `timeout_ns` and has been killed. Only that
+/// process is killed, not what it started.
+pub fn run(argv: Vec<str>, env: Vec<str>, timeout_ns: u64) -> Option<bool> needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
     let child = start(argv, env, .Null, 0)?
-    std.sys.IoChild.wait(move child)? is .Code { code: 0 }
+    // The child has to be waited for on every path, so no `?` before that.
+    let finished = std.sys.IoChild.wait_within(mut child, timeout_ns) catch { std.sys.IoError { .. } => .None }
+    if finished.is_none() {
+        let _ = std.sys.ProcSys.kill(std.sys.IoChild.pid(child).to_i32(), SIGKILL)
+    }
+    let status = std.sys.IoChild.wait(move child)?
+    if finished.is_none() { return .None }
+    .Some(status is .Code { code: 0 })
 }
 
 /// Run a program and return its output, or `.None` when it failed. It is killed

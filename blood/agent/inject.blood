@@ -11,6 +11,8 @@ const MAX_DEPTH: u64 = 64
 /// How long a press waits for the focus the compositor was asked for.
 const FOCUS_WAIT_NS: u64 = 200000000
 const FOCUS_CHECK_MS: i32 = 5
+/// How long presses stop waiting after the focus never came.
+const FOCUS_REST_NS: u64 = 30000000000
 
 @derive(Copy)
 priv struct Held {
@@ -47,16 +49,18 @@ pub struct Injector {
     /// Where the consumer's pointer is. Only desktop transports keep it.
     priv at: Option<Point>
     pub compositor: hyprland.Compositor
+    /// Until then a press does not wait for focus.
+    priv no_wait_until: u64
 }
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent() }
+    Injector { window: window, xtest: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
     let xtest = x11.start_xtest(mut d)?
-    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect() }
+    Injector { window: window, xtest: xtest, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -64,15 +68,19 @@ pub fn Injector.holding(i: Injector) -> bool {
 }
 
 pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
-    for held in i.keys.view_of() {
-        x11.fake_input(mut d, i.xtest, KEY_RELEASE, held.keycode, 0, 0)?
-    }
+    i.release_keys(mut d)?
     for button in i.buttons.view_of() {
         x11.fake_input(mut d, i.xtest, BUTTON_RELEASE, button, 0, 0)?
     }
-    i.keys.clear()
     i.buttons.clear()
     i.at = .None
+}
+
+pub fn Injector.release_keys(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    for held in i.keys.view_of() {
+        x11.fake_input(mut d, i.xtest, KEY_RELEASE, held.keycode, 0, 0)?
+    }
+    i.keys.clear()
 }
 
 /// Release held input because the keyboard focus is elsewhere. Under Hyprland
@@ -107,12 +115,11 @@ priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.
     true
 }
 
-/// Validate and inject under one server grab, so no other X client can change
-/// focus or stacking in between. Closing the connection drops the grab.
-pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+/// What has to happen before the server grab. False when nothing is left to do.
+pub fn Injector.prepare(mut i: Injector, mut d: x11.Display, input: protocol.Input) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     if input is .ReleaseAll {
         i.release(mut d)?
-        return
+        return false
     }
     if i.desktop && i.buttons.is_empty() && i.compositor.present() {
         if input is .Button { button, pressed } {
@@ -120,10 +127,7 @@ pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input
             if pressed && button <= 3 { i.present(mut d)? }
         }
     }
-    x11.grab_server(mut d)?
-    let applied = try { i.apply_grabbed(mut d, input)? }
-    x11.ungrab_server(mut d)?
-    applied?
+    true
 }
 
 /// Ask the compositor to raise and focus the window when a click would miss it,
@@ -137,16 +141,18 @@ priv fn Injector.present(mut i: Injector, mut d: x11.Display) needs { std.sys.En
     let .Some(geometry) = x11.get_geometry(mut d, i.window)? else { return }
     if attrs.map_state != MAP_STATE_VIEWABLE || to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() { return }
     if i.uncovered_point(mut d, geometry, to)?.is_some() && i.has_focus(mut d)? { return }
-    if i.compositor.raise(mut d, i.window)? { i.await_focus(mut d)? }
+    if i.compositor.raise(mut d, i.window)? && std.sys.Clock.now() >= i.no_wait_until { i.await_focus(mut d)? }
 }
 
 /// The compositor's focus change can reach the X server after its reply, and a
 /// key that follows the click needs it.
-priv fn Injector.await_focus(i: Injector, mut d: x11.Display) needs { std.sys.Clock, std.os.Libc } fails { x11.Unavailable } {
+priv fn Injector.await_focus(mut i: Injector, mut d: x11.Display) needs { std.sys.Clock, std.os.Libc } fails { x11.Unavailable } {
     let deadline = std.sys.Clock.now() + FOCUS_WAIT_NS
     while !i.has_focus(mut d)? && std.sys.Clock.now() < deadline {
         pause(FOCUS_CHECK_MS)
     }
+    // A window that never takes focus must not slow every click.
+    if !i.has_focus(mut d)? { i.no_wait_until = std.sys.Clock.now() + FOCUS_REST_NS }
 }
 
 priv fn pause(ms: i32) needs { std.os.Libc } {
@@ -157,7 +163,10 @@ priv fn pause(ms: i32) needs { std.os.Libc } {
     }
 }
 
-priv fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
+/// Validate and inject. The caller holds the server grab, so no other X client
+/// can change focus or stacking in between, and has handled the events from
+/// before it. Closing the connection drops the grab.
+pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.os.Libc } fails { x11.Unavailable } {
     let focused = i.has_focus(mut d)?
     if !focused && (!i.desktop || input is .Key { .. }) {
         i.lose_focus(mut d)?
@@ -335,8 +344,10 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     let depth: u64 = 0
     while child != i.window {
         if child == 0 || depth >= MAX_DEPTH {
-            // Another window covers the pointer.
-            fail x11.Unavailable {}
+            // Another window covers the pointer, such as an open menu. The
+            // press is dropped, as on a desktop.
+            i.release(mut d)?
+            return
         }
         child = x11.query_pointer(mut d, child)?.child
         depth += 1
