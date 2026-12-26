@@ -979,6 +979,173 @@ def check_input(env, spawn, work):
         children.wait(timeout=5)
 
 
+LOCK_WATCHER = """
+import ctypes as c
+x = c.CDLL('libX11.so.6')
+x.XOpenDisplay.restype = c.c_void_p
+d = c.c_void_p(x.XOpenDisplay(None))
+class State(c.Structure):
+    _fields_ = [('type', c.c_int), ('serial', c.c_ulong), ('send_event', c.c_int), ('display', c.c_void_p),
+                ('time', c.c_ulong), ('xkb_type', c.c_int), ('device', c.c_int), ('changed', c.c_uint),
+                ('groups', c.c_int * 4), ('mods', c.c_uint), ('base_mods', c.c_uint),
+                ('latched_mods', c.c_uint), ('locked_mods', c.c_uint)]
+x.XkbSelectEvents.argtypes = [c.c_void_p, c.c_uint, c.c_ulong, c.c_ulong]
+x.XkbSelectEvents(d, 0x100, 1 << 2, 1 << 2)
+x.XSync.argtypes = [c.c_void_p, c.c_int]
+x.XSync(d, 0)
+print('ready', flush=True)
+event = (c.c_long * 24)()
+while True:
+    x.XNextEvent(d, c.byref(event))
+    state = c.cast(event, c.POINTER(State)).contents
+    if state.xkb_type == 2:
+        print(state.locked_mods, flush=True)
+"""
+
+
+def modifiers(env):
+    """The modifiers in effect and those locked."""
+    return tuple(map(int, server_query(env, (
+        "s=(c.c_ubyte*32)(); x.XkbGetState.argtypes=[c.c_void_p,c.c_uint,c.c_void_p]; "
+        "x.XkbGetState(d,0x100,s); print(s[6], s[9])")).split()))
+
+
+def lock_modifiers(env, affect, values):
+    server_query(env, (
+        "x.XkbLockModifiers.argtypes=[c.c_void_p,c.c_uint,c.c_uint,c.c_uint]; "
+        "x.XSync.argtypes=[c.c_void_p,c.c_int]; "
+        f"x.XkbLockModifiers(d,0x100,{affect},{values}); x.XSync(d,0)"))
+
+
+def check_modifiers(env, work):
+    """Held modifiers reach every event, on Xorg and on a server whose XTEST
+    keys set no modifier state, as XWayland 26.1 behaves."""
+    shift, control, alt, super_, alt_gr = 0xffe1, 0xffe3, 0xffe9, 0xffeb, 0xfe03
+    target = Events(env, work, "blood-modifiers", "200x150+50+50")
+
+    def xdotool(*args):
+        subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+    def connect():
+        xdotool("windowactivate", "--sync", str(target.xid))
+        xdotool("windowfocus", "--sync", str(target.xid))
+        stream = Stream(env, target.xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream
+
+    def state(record):
+        return int(re.search(r"state 0x([0-9a-f]+)", record).group(1), 16)
+
+    def last(kind):
+        return state(target.records(kind)[-1])
+
+    def send(stream, kind, *payloads):
+        count = len(target.records(kind))
+        for payload in payloads:
+            stream.send(INPUT, payload=payload)
+        settle(lambda: len(target.records(kind)) > count, f"no {kind}")
+        return last(kind)
+
+    def held(stream, keysyms, bits):
+        """Every kind of event carries `bits` while `keysyms` are held."""
+        for keysym in keysyms:
+            send(stream, "KeyPress", key(keysym, 1))
+        seen = {
+            "key press": send(stream, "KeyPress", key(0x61, 1)),
+            "key repeat": send(stream, "KeyPress", key(0x61, 1)),
+            "key release": send(stream, "KeyRelease", key(0x61, 0)),
+            "motion": send(stream, "MotionNotify", motion(60, 70)),
+            "button press": send(stream, "ButtonPress", button(1, 1)),
+        }
+        # A drag: state is read on motion, with the button's own bit.
+        seen["drag"] = send(stream, "MotionNotify", motion(90, 70)) & 0xff
+        seen["button release"] = send(stream, "ButtonRelease", button(1, 0)) & 0xff
+        seen["wheel"] = send(stream, "ButtonPress", button(4, 1))
+        send(stream, "ButtonRelease", button(4, 0))
+        assert seen == dict.fromkeys(seen, bits), f"held {keysyms}: {seen}"
+        for keysym in reversed(keysyms):
+            send(stream, "KeyRelease", key(keysym, 0))
+        assert send(stream, "KeyPress", key(0x62, 1)) == 0, "a modifier outlived its key"
+        send(stream, "KeyRelease", key(0x62, 0))
+        send(stream, "MotionNotify", motion(30, 40))
+
+    watcher = subprocess.Popen([sys.executable, "-I", "-c", LOCK_WATCHER], env=env,
+                               stdout=subprocess.PIPE, text=True)
+    assert watcher.stdout.readline().strip() == "ready"
+    stream = connect()
+    send(stream, "MotionNotify", motion(30, 40))
+    held(stream, [shift], 1)
+    held(stream, [control, shift], 5)
+    stream.close()
+    watcher.terminate()
+    locks = set(watcher.stdout.read().split())
+    watcher.wait(timeout=5)
+    assert locks <= {"0"}, f"the agent locked modifiers on Xorg: {locks}"
+    print("modifiers on Xorg come from the XTEST keys alone")
+
+    original, emulated = Path(work, "original.xkb"), Path(work, "no-actions.xkb")
+    subprocess.run(["xkbcomp", "-xkb", env["DISPLAY"], str(original)], env=env, check=True, timeout=10,
+                   stderr=subprocess.DEVNULL)
+    emulated.write_text(re.sub(r"SetMods\([^)]*\)", "NoAction()", original.read_text()))
+
+    def load(path):
+        subprocess.run(["xkbcomp", str(path), env["DISPLAY"]], env=env, check=True, timeout=10,
+                       stderr=subprocess.DEVNULL)
+
+    load(emulated)
+    try:
+        xdotool("windowfocus", "--sync", str(target.xid))
+        count = len(target.records("KeyPress"))
+        xdotool("key", "shift+a")
+        settle(lambda: len(target.records("KeyPress")) >= count + 2, "no keys from xdotool")
+        assert last("KeyPress") == 0, "the emulation does not hold: XTEST still sets modifiers"
+
+        stream = connect()
+        send(stream, "MotionNotify", motion(30, 40))
+        for keysyms, bits in (([shift], 1), ([control], 4), ([alt], 8), ([super_], 0x40),
+                              ([alt_gr], 0x80), ([control, shift], 5), ([control, alt, shift], 13)):
+            held(stream, keysyms, bits)
+            assert modifiers(env) == (0, 0), f"left in effect after {keysyms}: {modifiers(env)}"
+        print("held modifiers are added to each event and do not linger")
+
+        # Locks that are not ours stay: Caps Lock, Num Lock and Shift.
+        for bit in (2, 0x10, 1):
+            lock_modifiers(env, bit, bit)
+            send(stream, "KeyPress", key(shift, 1))
+            assert send(stream, "KeyPress", key(0x61, 1)) == bit | 1
+            send(stream, "KeyRelease", key(0x61, 0))
+            send(stream, "KeyRelease", key(shift, 0))
+            assert modifiers(env) == (bit, bit), (bit, modifiers(env))
+            lock_modifiers(env, bit, 0)
+        print("locks set by others are left alone")
+        assert stream.close() == 0
+
+        # Killed at any moment, no lock stays behind.
+        keycode = {}
+        for attempt in range(60):
+            stream = connect()
+            send(stream, "KeyPress", key(shift, 1))
+            keycode[shift] = int(target.records("KeyPress")[-1].split("keycode ")[1].split()[0])
+            burst = b"".join(packet(INPUT, stream.generation, 1, key(0x61, down))
+                             for _ in range(40) for down in (1, 0))
+            stream.process.stdin.write(burst)
+            stream.process.stdin.flush()
+            time.sleep(attempt % 20 * 0.002)
+            stream.process.kill()
+            stream.process.wait(timeout=5)
+            stream.process.stdin.close()
+            stream.process.stdout.close()
+            stream.process.stderr.close()
+            found = modifiers(env)
+            assert found == (0, 0), f"attempt {attempt}: SIGKILL left {found}"
+            xdotool("keyup", str(keycode[shift]), "keyup", "a")
+        print("SIGKILL leaves no modifier locked")
+    finally:
+        load(original)
+        target.stop()
+
+
 def check_clipboard(env, spawn):
     """Copy text in both directions, larger than one X request."""
     spawn(["xlogo", "-title", "blood-clip", "-geometry", "100x80+10+10"])
@@ -2338,6 +2505,7 @@ def main():
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
         check_grabs(env, work)
+        check_modifiers(env, work)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
