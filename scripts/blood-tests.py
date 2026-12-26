@@ -1266,6 +1266,145 @@ def check_hyprland(env, work):
     print("Hyprland resizes, raises and fits windows, with a fallback")
 
 
+# Stands in for Chromium: drops its environment and locks its data directory.
+CHROMIUM = """#!/bin/sh
+for arg; do
+    case "$arg" in --user-data-dir=*) profile=${arg#*=} ;; esac
+done
+echo "$0 $*" > "$BROWSER_TEST_DIR/args"
+mkdir -p "$profile"
+ln -sfn "$(cat /proc/sys/kernel/hostname)-$$" "$profile/SingletonLock"
+name=app
+[ -e "$BROWSER_TEST_DIR/generic" ] && name="chromium ($profile)"
+exec env -i DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \\
+    "$BROWSER_TEST_DIR/real/chromium" -name "$name" -title "${0##*/} window" -e sleep 600
+"""
+
+
+def check_app_owners(env, work):
+    home = Path(work, "owners")
+    tools, apps, real = home / "tools", home / "data/applications", home / "real"
+    for path in (tools, apps, real):
+        path.mkdir(parents=True)
+    shutil.copy("/usr/bin/xterm", real / "chromium")
+    for name in ("chromium", "omarchy-launch-webapp"):
+        (tools / name).write_text(CHROMIUM)
+    (tools / "omarchy-cmd-default-browser").write_text("#!/bin/sh\necho ${DEFAULT_BROWSER-chromium.desktop}\n")
+    for path in tools.iterdir():
+        path.chmod(0o755)
+    env = dict(env, PATH=f"{tools}:{env['PATH']}", XDG_DATA_HOME=str(home / "data"),
+               XDG_DATA_DIRS="/nowhere", BROWSER_TEST_DIR=str(home))
+
+    def entry(name, command):
+        (apps / name).write_text(f"[Desktop Entry]\nType=Application\nName={name}\nExec={command}\n")
+
+    entry("chromium.desktop", "chromium %U")
+    entry("site.desktop", "omarchy-launch-webapp https://site.test/")
+    tokens = ["1" * 32, "2" * 32, "3" * 32]
+    profiles = home / "data/omarchy-launchpad"
+
+    def kill(xid):
+        subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
+
+    def attach(token, xid, name):
+        stream = Stream(env, xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach-app", token, str(xid), name])
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        assert stream.close() == 0
+
+    def rejected(token, xid, name):
+        return subprocess.run([BLOOD_AGENT, "--desktop", "attach-app", token, str(xid), name],
+                              env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20).returncode != 0
+
+    browser = Watch(env, "open", tokens[0], "chromium.desktop")
+    xid = browser.window()
+    assert xid and xid == wait_for_title(env, "chromium window"), "Chromium window not reported"
+    assert (home / "args").read_text().split() == [
+        str(tools / "chromium"), "--ozone-platform=x11", f"--user-data-dir={profiles}/chromium"]
+    site = Watch(env, "open", tokens[1], "site.desktop")
+    page = site.window()
+    assert page and page == wait_for_title(env, "omarchy-launch-webapp window"), "web app window not reported"
+    assert (home / "args").read_text().split() == [
+        str(tools / "omarchy-launch-webapp"), "https://site.test/", "--ozone-platform=x11",
+        f"--user-data-dir={profiles}/webapps/site.desktop"]
+    attach(tokens[0], xid, "chromium.desktop")
+    attach(tokens[1], page, "site.desktop")
+    assert rejected(tokens[0], page, "chromium.desktop"), "a web app window passed as the browser"
+    assert rejected(tokens[1], xid, "site.desktop"), "a browser window passed as the web app"
+    # A second launch finds the running browser instead of starting another.
+    (home / "args").unlink()
+    again = Watch(env, "open", tokens[2], "chromium.desktop")
+    assert again.window() == xid, "the running browser was not found"
+    assert again.window(timeout=1) is None, "a window was reported twice"
+    assert not (home / "args").exists(), "a second browser was started"
+    for watch in (again, browser, site):
+        assert watch.finish()[0] == 0
+    kill(page)
+    kill(xid)
+
+    # The web app's profile opened an ordinary browser window.
+    (home / "generic").touch()
+    popup = Watch(env, "launch", tokens[1], "site.desktop")
+    page = wait_for_title(env, "omarchy-launch-webapp window")
+    assert popup.window(timeout=2) is None, "a browser popup was reported as the web app"
+    assert rejected(tokens[1], page, "site.desktop"), "a browser popup was streamed as the web app"
+    assert popup.finish()[0] == 0
+    kill(page)
+    print("Chromium and web apps run in their own profiles")
+
+    # Another default browser gets no Chromium options.
+    entry("plain.desktop", "omarchy-launch-webapp https://plain.test/")
+    (home / "args").unlink()
+    other = Watch(dict(env, DEFAULT_BROWSER="firefox.desktop"), "launch", tokens[1], "plain.desktop")
+    settle(lambda: (home / "args").exists() and (home / "args").read_text(), "web app was not launched")
+    assert "--user-data-dir" not in (home / "args").read_text()
+    other.finish()
+
+    check_appimage(env, home, entry, rejected, attach)
+
+
+def check_appimage(env, home, entry, rejected, attach):
+    """A file system server named like an AppImage, serving one program."""
+    image, inside, mount = home / "Fixture.AppImage", home / "inside", home / "mount"
+    shutil.copy(shutil.which("bindfs"), image)
+    inside.mkdir()
+    mount.mkdir()
+    shutil.copy("/usr/bin/xev", inside / "Fixture")
+    entry("fixture.desktop", str(image))
+    server = subprocess.Popen([image, "-f", inside, mount], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 5
+        while not (mount / "Fixture").exists() and server.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not (mount / "Fixture").exists():
+            print("SKIPPED: AppImage ownership (no FUSE mounts here)")
+            return
+        details = "".join(path.read_text() for path in Path(f"/proc/{server.pid}/fdinfo").iterdir())
+        if "fuse_connection:" not in details:
+            print("SKIPPED: AppImage ownership (this kernel does not report FUSE connections)")
+            return
+        # The same program outside the image must not match.
+        copy = subprocess.Popen([inside / "Fixture", "-name", "blood-copy"], env=env, stdout=subprocess.DEVNULL)
+        stray = wait_for_title(env, "blood-copy")
+        running = subprocess.Popen([mount / "Fixture", "-name", "blood-image"], env=env, stdout=subprocess.DEVNULL)
+        xid = wait_for_title(env, "blood-image")
+        found = Watch(env, "open", "4" * 32, "fixture.desktop")
+        assert found.window() == xid, "the running AppImage was not found"
+        assert found.window(timeout=1) is None, "a window outside the AppImage was reported"
+        assert found.finish()[0] == 0
+        attach("4" * 32, xid, "fixture.desktop")
+        assert rejected("4" * 32, stray, "fixture.desktop"), "a window outside the AppImage was streamed"
+        for process in (running, copy):
+            process.terminate()
+            process.wait(timeout=5)
+        print("AppImage windows are matched to their image")
+    finally:
+        subprocess.run(["umount", "-l", mount], stderr=subprocess.DEVNULL)
+        server.terminate()
+        server.wait(timeout=5)
+
+
 def spawn_logged(env, command, path):
     with open(path, "wb") as output:
         return subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -1339,6 +1478,7 @@ def main():
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
         check_hyprland(env, work)
+        check_app_owners(env, work)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):
             run_agent(BLOOD_AGENT, env, args, expect_success=False)

@@ -1,0 +1,211 @@
+namespace persistent
+
+// Applications whose windows cannot be recognised by the launch marker.
+// Chromium clears its environment, and an AppImage may already be running.
+
+const BROWSER_QUERY_NS: u64 = 5000000000
+const CHROMIUM: str = "chromium.desktop"
+
+/// What identifies such an application's processes. Both are `.None` for an
+/// ordinary application.
+pub struct Owner {
+    /// Chromium's data directory, used by nothing else.
+    priv profile: Option<str>
+    priv image: Option<Image>
+    /// The browser command to run with `profile`.
+    priv command: Vec<str>
+    priv webapp: bool
+}
+
+priv struct Image {
+    path: str
+    /// The program inside the image, ignoring case.
+    name: str
+}
+
+/// The browser command when the entry starts stock Chromium. Entries with their
+/// own arguments are left to the desktop launcher.
+priv fn chromium_command(app: entries.App) -> Option<Vec<str>> {
+    if app.id != CHROMIUM { return .None }
+    let words = std.text.split_whitespace(app.exec ?? "")
+    if words.is_empty() || (words[0] != "chromium" && words[0] != "/usr/bin/chromium") { return .None }
+    let fields: Vec<str> = ["%U", "%u", "%F", "%f"]
+    for n in 1..words.len() {
+        if !fields.contains(words[n]) { return .None }
+    }
+    .Some([words[0].clone()])
+}
+
+/// The launcher and address of an Omarchy web app.
+priv fn webapp_command(app: entries.App) -> Option<Vec<str>> {
+    let words = std.text.split_whitespace(app.exec ?? "")
+    if words.len() != 2 { return .None }
+    if words[0] != "omarchy-launch-webapp" && words[0] != "/usr/bin/omarchy-launch-webapp" { return .None }
+    let url = words[1]
+    if !url.starts_with("https://") && !url.starts_with("http://") { return .None }
+    if url.contains("\"") || url.contains("'") || url.contains("\\") || url.contains("%") { return .None }
+    .Some([words[0].clone(), url.clone()])
+}
+
+priv fn chromium_is_default() -> bool needs { std.sys.Env, std.sys.Process } {
+    let output = spawn.capture(["omarchy-cmd-default-browser"], spawn.environment(), BROWSER_QUERY_NS) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let .Some(text) = output else { return false }
+    std.text.trim(std.text.from_utf8_lossy(text.view_of())) == CHROMIUM
+}
+
+priv fn data_home() -> Option<str> needs { std.sys.Env } {
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if data.starts_with("/") { return .Some(data) }
+    let home = std.sys.Env.var("HOME")?
+    .Some(std.path.join(home, ".local/share"))
+}
+
+priv fn image_of(app: entries.App) -> Option<Image> needs { std.sys.Fs } {
+    let .Some(command) = app.command else { return .None }
+    if command.len() != 1 || !command[0].starts_with("/") || !command[0].ends_with(".AppImage") { return .None }
+    let name = std.text.strip_suffix(app.id, ".desktop") catch { std.NotFound { .. } => return .None }
+    let path = std.sys.Fs.resolve(command[0]) catch { std.sys.IoError { .. } => return .None }
+    .Some(Image { path: path, name: name })
+}
+
+pub fn of(app: entries.App) -> Owner needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { stream.Stopped } {
+    let owner = Owner { profile: .None, image: image_of(app), command: [], webapp: false }
+    let part = ""
+    if chromium_command(app) is .Some(command) {
+        owner.command = command.clone()
+        part = "chromium"
+    } else if webapp_command(app) is .Some(command) {
+        if !chromium_is_default() { return owner }
+        owner.command = command.clone()
+        owner.webapp = true
+        part = "webapps/${app.id}"
+    } else {
+        return owner
+    }
+    let .Some(data) = data_home() else { fail stream.Stopped { reason: "Missing Chromium profile directory" } }
+    owner.profile = .Some(std.path.join(data, "omarchy-launchpad/$part"))
+    owner
+}
+
+/// True when windows are recognised by this owner and not by class.
+pub fn Owner.special(o: Owner) -> bool {
+    o.profile.is_some() || o.image.is_some()
+}
+
+/// The command that opens the application in its own profile.
+pub fn Owner.browser(o: Owner) -> Option<Vec<str>> {
+    let .Some(profile) = o.profile else { return .None }
+    let argv = o.command.clone()
+    argv.push("--ozone-platform=x11")
+    argv.push("--user-data-dir=$profile")
+    .Some(argv)
+}
+
+pub fn Owner.owns(o: Owner, pid: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if o.profile is .Some(profile) {
+        if holds_profile(pid, profile) { return true }
+    }
+    if o.image is .Some(image) { return runs_from(pid, image) }
+    false
+}
+
+/// A web app's profile can also open ordinary browser windows and popups, which
+/// are not the application. Those carry the profile's own instance name.
+pub fn Owner.allows(o: Owner, mut d: x11.Display, window: u32) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    if !o.webapp { return true }
+    let .Some(profile) = o.profile else { return true }
+    (x11.window_instance(mut d, window)? ?? "") != "chromium ($profile)"
+}
+
+/// Chromium's lock names the process that uses a data directory.
+priv fn holds_profile(pid: u32, profile: str) -> bool needs { std.sys.Fs } {
+    let lock = std.sys.Fs.read_link(std.path.join(profile, "SingletonLock")) catch { std.sys.IoError { .. } => return false }
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    if lock != "${std.text.trim(host)}-$pid" { return false }
+    let program = std.sys.Fs.read_link("/proc/$pid/exe") catch { std.sys.IoError { .. } => return false }
+    program.ends_with("/chromium")
+}
+
+/// The process runs a program from the file system that this AppImage serves.
+priv fn runs_from(pid: u32, image: Image) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let exe = "/proc/$pid/exe"
+    let program = std.sys.Fs.read_link(exe) catch { std.sys.IoError { .. } => return false }
+    if !entries.same_name(std.path.file_name(program) ?? "", image.name) { return false }
+    // Holding the program open keeps its device number from being reused while
+    // the server is looked up.
+    let held = std.sys.Fs.open(exe, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.os.close_quiet(move held)
+    let stat = std.sys.Fs.stat_fd(held) catch { std.sys.IoError { .. } => return false }
+    let .Some(connection) = fuse_connection(stat.dev) else { return false }
+    serves(image.path, connection)
+}
+
+/// FUSE file systems have no device: major number 0, and the connection ID as
+/// the minor number.
+priv fn fuse_connection(dev: u64) -> Option<u64> {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000)
+    if major != 0 { return .None }
+    .Some((dev & 0xff) | ((dev >> 12) & 0xffffff00))
+}
+
+priv fn serves(path: str, connection: u64) -> bool needs { std.sys.Fs } {
+    let processes = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return false }
+    for process in processes {
+        let dir = "/proc/${process.name}"
+        let exe = std.sys.Fs.read_link("$dir/exe") catch { std.sys.IoError { .. } => continue }
+        if exe != path { continue }
+        let files = std.sys.Fs.list("$dir/fd") catch { std.sys.IoError { .. } => continue }
+        for file in files {
+            let target = std.sys.Fs.read_link("$dir/fd/${file.name}") catch { std.sys.IoError { .. } => continue }
+            if target != "/dev/fuse" { continue }
+            let info = std.sys.Fs.read_text("$dir/fdinfo/${file.name}") catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => continue
+            }
+            if names_connection(info, connection) { return true }
+        }
+    }
+    false
+}
+
+priv fn names_connection(info: str, connection: u64) -> bool {
+    for line in std.text.lines(info) {
+        let id = std.text.strip_prefix(line, "fuse_connection:") catch { std.NotFound { .. } => continue }
+        if std.text.trim(id) == "$connection" { return true }
+    }
+    false
+}
+
+priv fn entry(id: str, exec: str) -> entries.App {
+    entries.App {
+        id: id.clone(), name: "A", path: "/a", exec: .Some(exec.clone()), command: .None
+        startup_wm_class: .None, dbus_activatable: false
+    }
+}
+
+test "only stock Chromium entries get a profile" {
+    assert chromium_command(entry(CHROMIUM, "/usr/bin/chromium %U")) == .Some(["/usr/bin/chromium"])
+    assert chromium_command(entry(CHROMIUM, "chromium --incognito %U")).is_none()
+    assert chromium_command(entry(CHROMIUM, "/opt/chromium %U")).is_none()
+    assert chromium_command(entry("other.desktop", "chromium %U")).is_none()
+}
+
+test "only plain web app entries get a profile" {
+    assert webapp_command(entry("w.desktop", "omarchy-launch-webapp https://a.test/")) == .Some(["omarchy-launch-webapp", "https://a.test/"])
+    for exec in ["omarchy-launch-webapp", "omarchy-launch-webapp ftp://a", "omarchy-launch-webapp https://a --x",
+        "omarchy-launch-webapp https://a/%20", "omarchy-launch-webapp \"https://a\"", "webapp https://a"] {
+        assert webapp_command(entry("w.desktop", exec)).is_none()
+    }
+}
+
+test "FUSE connections come from the device number" {
+    assert fuse_connection(71) == .Some(71)
+    // Minor 300 is split around the major number.
+    assert fuse_connection(0x10002c) == .Some(300)
+    assert fuse_connection(0x801).is_none()
+    assert names_connection("pos:\t0\nfuse_connection:\t71\n", 71)
+    assert !names_connection("pos:\t71\nfuse_connection:\t710\n", 71)
+}

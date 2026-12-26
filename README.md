@@ -56,8 +56,10 @@ server needs XRes 1.2. A click may land on an unfocused window; keys need focus.
 Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
 window before a click, and to move one that hangs off its monitor back onto it.
 
-Not ported yet: separate Chromium and web-app profiles, AppImage ownership, and
-the ChatGPT and Hermes launchers.
+Chromium and Omarchy web apps each run in their own data directory under
+`$XDG_DATA_HOME/omarchy-launchpad`, because Chromium would otherwise hand the
+request to a browser that is already running. A running AppImage is found through
+its FUSE mount, which needs a kernel that reports `fuse_connection` in `fdinfo`.
 
 ## Protocol
 

@@ -29,6 +29,7 @@ pub struct App {
     pub id: str
     pub name: str
     pub path: str
+    pub exec: Option<str>
     /// The parsed Exec line without field codes; `.None` when it is unusable.
     pub command: Option<Vec<str>>
     pub startup_wm_class: Option<str>
@@ -331,6 +332,7 @@ priv fn application(id: str, path: str, group: Vec<Entry>, locales: Vec<str>, de
         id: id.clone()
         name: name
         path: path.clone()
+        exec: field(group, "Exec")
         command: command(group, path)
         startup_wm_class: field(group, "StartupWMClass")
         dbus_activatable: flag(group, "DBusActivatable")
