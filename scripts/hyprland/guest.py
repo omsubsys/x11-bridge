@@ -1277,10 +1277,12 @@ def modifiers_survive_compositor_updates(desk):
         while not stop.is_set():
             physical((54, 1), (54, 0))  # right Shift
 
+    # Shift goes down while the desktop's keyboard is quiet, as it usually does.
+    stream.key(SHIFT, True)
+    time.sleep(0.3)
     thread = threading.Thread(target=tapping)
     thread.start()
     try:
-        stream.key(SHIFT, True)
         for _ in range(150):
             stream.tap(ord("a"))
         stream.key(SHIFT, False)

@@ -52,6 +52,9 @@ pub struct Injector {
     priv xkb: u8
     /// An XTEST modifier key has been seen to set its modifier, as on Xorg.
     priv xtest_sets: bool
+    /// Under XWayland the compositor overwrites the modifiers whenever the
+    /// desktop's own change, so each event is checked whatever XTEST sets.
+    priv xwayland: bool
     /// Owns the record of each key whose repeat is off.
     priv owner: u32
     priv keys: Vec<Held>
@@ -69,7 +72,7 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, owner: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
@@ -80,7 +83,7 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     x11.grab_server(mut d)?
     x11.restore_hushed(mut d)?
     x11.ungrab_server(mut d)?
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, owner: owner, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: x11.is_xwayland(mut d), owner: owner, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -405,7 +408,7 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
         i.hush(mut d, i.keys.len() - 1)?
     }
     // The first modifier key to take effect shows that XTEST sets modifiers.
-    let watch = modifiers != 0 && !i.xtest_sets
+    let watch = modifiers != 0 && !i.xtest_sets && !i.xwayland
     let before = if watch { x11.effective_modifiers(mut d, i.xkb)? } else { 0u8 }
     i.send(mut d, KEY_PRESS, keycode, 0, 0)?
     if watch {
