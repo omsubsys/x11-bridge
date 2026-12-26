@@ -55,7 +55,8 @@ server needs XRes 1.2. A click may land on an unfocused
 window; keys need focus, on the window or one of its children.
 
 Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
-window before a click, and to move one that hangs off its monitor back onto it.
+window before a click, to focus an unfocused one that is clicked, which may switch
+workspace, and to move one that hangs off its monitor back onto it.
 
 Chromium and Omarchy web apps each run in their own data directory under
 `$XDG_DATA_HOME/omarchy-launchpad`, because Chromium would otherwise hand the

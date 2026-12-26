@@ -8,6 +8,9 @@ const MOTION: u8 = 6
 const MAP_STATE_VIEWABLE: u8 = 2
 // Window trees, with a manager's frame or a toolkit's children, are shallow.
 const MAX_DEPTH: u64 = 64
+/// How long a press waits for the focus the compositor was asked for.
+const FOCUS_WAIT_NS: u64 = 200000000
+const FOCUS_CHECK_MS: i32 = 5
 
 @derive(Copy)
 priv struct Held {
@@ -106,7 +109,7 @@ pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input
     if i.desktop && i.buttons.is_empty() && i.compositor.present() {
         if input is .Button { button, pressed } {
             // Buttons 4 and 5 scroll.
-            if pressed && button <= 3 { i.uncover(mut d)? }
+            if pressed && button <= 3 { i.present(mut d)? }
         }
     }
     x11.grab_server(mut d)?
@@ -115,16 +118,34 @@ pub fn Injector.apply(mut i: Injector, mut d: x11.Display, input: protocol.Input
     applied?
 }
 
-/// Ask the compositor to raise the window when another one covers the click.
-/// This cannot happen under the server grab, which would hold up the raise, so
-/// the press is checked again afterwards.
-priv fn Injector.uncover(mut i: Injector, mut d: x11.Display) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+/// Ask the compositor to raise and focus the window when a click would miss it,
+/// because another window covers the point or it lacks the keyboard. A native
+/// Wayland window does the latter without showing in X11. This cannot happen
+/// under the server grab, which would hold up the raise, so the press is checked
+/// again afterwards.
+priv fn Injector.present(mut i: Injector, mut d: x11.Display) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     let .Some(to) = i.at else { return }
     let .Some(attrs) = x11.get_window_attributes(mut d, i.window)? else { return }
     let .Some(geometry) = x11.get_geometry(mut d, i.window)? else { return }
     if attrs.map_state != MAP_STATE_VIEWABLE || to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() { return }
-    if i.uncovered_point(mut d, geometry, to)?.is_none() {
-        let _ = i.compositor.raise(mut d, i.window)?
+    if i.uncovered_point(mut d, geometry, to)?.is_some() && i.has_focus(mut d)? { return }
+    if i.compositor.raise(mut d, i.window)? { i.await_focus(mut d)? }
+}
+
+/// The compositor's focus change can reach the X server after its reply, and a
+/// key that follows the click needs it.
+priv fn Injector.await_focus(i: Injector, mut d: x11.Display) needs { std.sys.Clock, std.os.Libc } fails { x11.Unavailable } {
+    let deadline = std.sys.Clock.now() + FOCUS_WAIT_NS
+    while !i.has_focus(mut d)? && std.sys.Clock.now() < deadline {
+        pause(FOCUS_CHECK_MS)
+    }
+}
+
+priv fn pause(ms: i32) needs { std.os.Libc } {
+    // poll ignores a negative descriptor, so this only waits.
+    let fds = std.os.poll_batch(-1, 0)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms) catch {
+        std.os.Errno { .. } => return
     }
 }
 
