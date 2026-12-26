@@ -329,6 +329,12 @@ class Desk:
             process.wait()
         subprocess.run(["pkill", "-9", "-f", "chromium|gtkapp|xterm|foot"], capture_output=True)
         until(lambda: not clients(), "windows to close")
+        # An XTEST key or button outlives a killed client, and would spoil what follows.
+        for code in json.loads(keys_down()):
+            output("xdotool", "keyup", str(code))
+        for button in range(1, 6):
+            if int(buttons_down()) >> (button - 1) & 1:
+                output("xdotool", "mouseup", str(button))
         for log in ("term", "mouse", "gtk", "foot", "cover"):
             if os.path.exists(f"/tmp/{log}.log"):
                 os.unlink(f"/tmp/{log}.log")
@@ -488,6 +494,109 @@ def clicks_xterm_where_asked(desk):
             raise AssertionError(f"wanted {want!r}, got {app.log()[-40:]!r}; {stream.error()}")
 
 
+def send_to_devices(*lines):
+    """Input on the desktop's own keyboard and mouse."""
+    with open("/tmp/keys", "w") as devices:
+        devices.write("".join(f"{line}\n" for line in lines))
+
+
+def move_mouse(app, point):
+    """Move the desktop's mouse to a point of the window, as a hand would."""
+    origin = geometry(app.xid)[:2]
+    target = [origin[n] + point[n] for n in (0, 1)]
+
+    def there():
+        at = [int(v) for v in hyprctl("cursorpos").split(",")]
+        if at == target:
+            return True
+        send_to_devices(*[f"move {n} {max(-4, min(4, target[n] - at[n]))}" for n in (0, 1) if at[n] != target[n]])
+
+    until(there, f"the pointer to reach {target}, it is at {hyprctl('cursorpos')}", 15)
+
+
+def mouse_drag(app, start, end):
+    move_mouse(app, start)
+    time.sleep(0.2)
+    send_to_devices("button 272 1")
+    time.sleep(0.2)
+    move_mouse(app, ((start[0] + end[0]) // 2, start[1]))
+    move_mouse(app, end)
+    time.sleep(0.2)
+    send_to_devices("button 272 0")
+
+
+def xtest_drag(app, start, end):
+    origin = geometry(app.xid)[:2]
+    at = lambda p: [str(origin[n] + p[n]) for n in (0, 1)]
+    output("xdotool", "mousemove", *at(start), "sleep", "0.2", "mousedown", "1", "sleep", "0.2",
+           "mousemove", *at(((start[0] + end[0]) // 2, start[1])), "sleep", "0.2", "mousemove", *at(end),
+           "sleep", "0.2", "mouseup", "1")
+
+
+def selection():
+    return steady(lambda: output("xclip", "-o", "-selection", "primary"), "the selection", 0.5)
+
+
+def clear_selection():
+    subprocess.run("printf cleared | xclip -selection primary", shell=True, timeout=5,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def xterm_span(app):
+    """The ends of a drag over the word BRAVO."""
+    cell = app.cell(1, 0)[0] - app.cell(0, 0)[0]
+    left, row = app.cell(6, 0)
+    after, _ = app.cell(11, 0)
+    return (left - cell // 2 + 1, row), (after - cell // 2 + 1, row)
+
+
+def compare_drags(desk, entry, span, selected):
+    """The same drag from the desktop's mouse, from XTEST and from the agent."""
+    print("     " + output("pacman", "-Q", "xorg-xwayland"))
+    found = {}
+    for way in ("the desktop's mouse", "XTEST", "the agent"):
+        app = desk.open(entry)
+        stream = app.attach()
+        focus(app.client)
+        start, end = span(app, stream)
+        clear_selection()
+        if way == "the agent":
+            stream.drag(start, end)
+        else:
+            stream.eof()
+            (xtest_drag if way == "XTEST" else mouse_drag)(app, start, end)
+        found[way] = selected(app)
+        print(f"     {way}: selected {found[way]!r}")
+        if "gtk" in entry:
+            print("       the entry saw", [(r["event"], r["x"], r["state"]) for r in app.records("entrypointer")][-8:])
+        desk.close()
+    return found
+
+
+@check
+def drag_selection_compared_in_xterm(desk):
+    found = compare_drags(desk, "xterm-test.desktop", lambda app, stream: xterm_span(app), lambda app: selection())
+    assert set(found.values()) == {"BRAVO"}, found
+
+
+@check
+def drag_selection_compared_in_gtk(desk):
+    def span(app, stream):
+        x, y = app.layout()["entry"]
+        stream.click(x, y)
+        stream.type("selectme")
+        until(lambda: app.records("entry") and app.records("entry")[-1]["text"] == "selectme", "the text", 4)
+        time.sleep(0.6)  # past the double-click time
+        return (x - 110, y), (x + 100, y)
+
+    def selected(app):
+        steady(lambda: app.records("entry"), "the selection", 0.5)
+        return app.records("entry")[-1]["selected"]
+
+    found = compare_drags(desk, "gtktest.desktop", span, selected)
+    assert set(found.values()) == {"selectme"}, found
+
+
 @everywhere
 def drags_select_in_xterm(desk):
     subprocess.run("printf cleared | xclip -selection primary", shell=True, timeout=5,
@@ -495,10 +604,7 @@ def drags_select_in_xterm(desk):
     app = desk.open("xterm-test.desktop")
     stream = app.attach()
     focus(app.client)
-    left, row = app.cell(6, 0)
-    right, _ = app.cell(10, 0)
-    cell = app.cell(1, 0)[0] - app.cell(0, 0)[0]
-    stream.drag((left - cell // 2 + 1, row), (right + cell // 2 - 1, row))
+    stream.drag(*xterm_span(app))
     selected = steady(lambda: output("xclip", "-o", "-selection", "primary"), "the selection", 0.5)
     assert selected == "BRAVO", (selected, stream.error())
 
@@ -515,7 +621,7 @@ def drags_select_in_gtk(desk):
     stream.drag((x - 116, y), (x + 100, y))
     steady(lambda: app.records("entry"), "the selection")
     entry = app.records("entry")[-1]
-    assert entry["selected"] == "selectme", entry
+    assert entry["selected"] == "selectme", (entry, app.records("entrypointer")[-8:])
     before = len(app.records("motion"))
     releases_before = len(app.records("release"))
     stream.drag(app.area(-100, -40), app.area(80, 50))
@@ -866,7 +972,10 @@ def frozen(desk, server, end):
         print(f"    ended in {time.monotonic() - began:.1f} s")
     finally:
         os.kill(pid, signal.SIGCONT)
-    until(lambda: keys_down() == "[]" and buttons_down() == "0", f"release; {keys_down()} {buttons_down()}", 5)
+    # A frozen X server drops what an agent that has left wrote to it, so held
+    # input stays down, as when the agent is killed.
+    if server == "Hyprland":
+        until(lambda: keys_down() == "[]" and buttons_down() == "0", f"release; {keys_down()} {buttons_down()}", 5)
 
 
 def end_input(stream):

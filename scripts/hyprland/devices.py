@@ -28,17 +28,22 @@ def device(name, keys, axes=()):
     return fd
 
 
-def emit(fd, code, value):
-    for kind, number, amount in ((KEY, code, value), (0, 0, 0)):
+def emit(fd, code, value, what=KEY):
+    for kind, number, amount in ((what, code, value), (0, 0, 0)):
         os.write(fd, struct.pack("llHHi", 0, 0, kind, number, amount))
 
 
 devices = [device("test keyboard", range(1, 248)), device("test mouse", (0x110, 0x111, 0x112), (0, 1, 8))]
-# Lines of "CODE VALUE" written here are typed on the keyboard.
+# Lines written here are input on the desktop's own devices: "CODE VALUE" on
+# the keyboard, "button CODE VALUE" and "move AXIS STEPS" on the mouse.
 os.mkfifo("/tmp/keys")
 os.chmod("/tmp/keys", 0o666)
 while True:
     with open("/tmp/keys") as lines:
         for line in lines:
-            emit(devices[0], *map(int, line.split()))
+            *target, code, value = line.split()
+            if target == ["move"]:
+                emit(devices[1], int(code), int(value), RELATIVE)
+            else:
+                emit(devices[1 if target else 0], int(code), int(value))
             time.sleep(0.05)

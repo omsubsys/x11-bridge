@@ -44,6 +44,8 @@ def entry_changed(*_):
 
 
 entry.connect("changed", entry_changed)
+for name in ("button-press-event", "motion-notify-event", "button-release-event"):
+    entry.connect(name, lambda _, e, kind=name: record("entrypointer", event=kind[0], x=int(e.x), state=int(e.state)) or False)
 entry.connect("notify::cursor-position", entry_changed)
 entry.connect("notify::selection-bound", entry_changed)
 
