@@ -1969,6 +1969,31 @@ def check_launching(env, work):
     assert bus.finish()[0] == 0
     print("a closed D-Bus application is reaped")
 
+    # Stand-ins that hang. gio's also starts an application, which must survive.
+    def stand_in(name, body):
+        path = tools / name
+        path.write_text(f"#!/bin/sh\necho $$ > {home}/{name}.pid\n{body}exec sleep 600\n")
+        path.chmod(0o755)
+
+    stand_in("systemd-run", "")
+    stand_in("gio", f"sleep 600 >/dev/null 2>&1 &\necho $! > {home}/app.pid\n")
+    env = dict(env, PATH=f"{tools}:{env['PATH']}")
+    remote = dict(env)
+    del remote["DISPLAY"]
+    for helper, session, args, limit in (("systemd-run", remote, ["list"], 10),
+                                         ("gio", env, ["launch", token, "stuck.desktop"], 30)):
+        began = time.monotonic()
+        result = subprocess.run([BLOOD_AGENT, "--desktop", *args], env=session, stdin=subprocess.PIPE,
+                                capture_output=True, timeout=limit + 15)
+        took = time.monotonic() - began
+        assert result.returncode == 1 and helper.encode() in result.stderr and b"seconds" in result.stderr, result
+        assert limit - 1 < took < limit + 5, (helper, took)
+        assert not Path(f"/proc/{(home / (helper + '.pid')).read_text().strip()}").exists(), f"{helper} was left"
+    application = int((home / "app.pid").read_text())
+    assert alive(application), "the launched application was killed with gio"
+    os.kill(application, signal.SIGKILL)
+    print("hung launch helpers are stopped, and what they started is not")
+
 
 def spawn_logged(env, command, path):
     with open(path, "wb") as output:

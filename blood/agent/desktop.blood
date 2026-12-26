@@ -6,6 +6,9 @@ const STRUCTURE_NOTIFY: u32 = 0x20000
 const POLL_MS: i32 = 250
 const FIRST_WINDOW_NS: u64 = 20_000_000_000
 const LAST_WINDOW_NS: u64 = 3_000_000_000
+const SESSION_NS: u64 = 10_000_000_000
+// Longer than the 25 seconds D-Bus allows an activated application to start.
+const LAUNCH_NS: u64 = 30_000_000_000
 const EINTR: i32 = 4
 // waitid: one process, only if it has already exited.
 const P_PID: i32 = 1
@@ -51,11 +54,15 @@ priv fn import_session(mut env: Vec<str>, output: std.bytes.Bytes) -> bool {
 
 /// SSH logins often lack the graphical session's environment. Take the desktop
 /// variables from the user's systemd manager and start again with them.
-priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } fails { stream.Stopped } {
+priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc } fails { stream.Stopped } {
     if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() { return }
     let env = spawn.environment()
     let query: Vec<str> = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
-    let output = spawn.capture(query, env, 0) catch { std.sys.IoError { .. } => .None }
+    let began = std.sys.Clock.now()
+    let output = spawn.capture(query, env, SESSION_NS) catch { std.sys.IoError { .. } => .None }
+    if output.is_none() && std.sys.Clock.now() >= began + SESSION_NS {
+        fail stream.Stopped { reason: "systemd-run did not answer within 10 seconds, so the desktop session's environment is unknown." }
+    }
     let ready = if output is .Some(text) { import_session(mut env, text) } else { false }
     if !ready {
         fail stream.Stopped { reason: "No authenticated desktop DISPLAY. Import DISPLAY and XAUTHORITY into the graphical user's systemd environment, or configure the agent's login environment." }
@@ -74,7 +81,7 @@ priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails
 
 /// Start an application so that it opens X11 windows this launch can recognise.
 /// Returns the process left running, if any, which this one has to reap.
-priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process } fails { stream.Stopped } {
+priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
     let env = spawn.environment()
     spawn.set(mut env, MARKER, token)
     if owner.browser() is .Some(argv) {
@@ -100,8 +107,11 @@ priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Opti
             return .Some(pid)
         }
     }
-    let started = spawn.run(["gio", "launch", app.path.clone()], env) catch {
+    let launch = spawn.run(["gio", "launch", app.path.clone()], env, LAUNCH_NS) catch {
         std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
+    }
+    let .Some(started) = launch else {
+        fail stream.Stopped { reason: "gio launch did not finish within 30 seconds and was stopped. The application may still be starting." }
     }
     if !started { fail stream.Stopped { reason: "GIO could not launch the desktop entry." } }
     .None
