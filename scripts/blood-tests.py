@@ -3063,7 +3063,9 @@ while True:
     lines = open(sys.argv[1]).read().splitlines()
     for line in lines[done:]:
         verb, what = line.split()
-        if verb == "hide":
+        if verb == "unfocus":
+            x.XSetInputFocus(d, c.c_ulong(int(what)), 0, c.c_ulong(0))
+        elif verb == "hide":
             x.XUnmapWindow(d, made[int(what)])
         elif verb == "show":
             x.XMapRaised(d, made[int(what)])
@@ -3201,9 +3203,34 @@ def check_hintless_popups(env, work, home, entry, app):
         accepted(moved, "where the popup appeared, however soon the focus left")
         focus(main)
         early, _ = attach(popup("MENU", "focused-popup"))
-        refused(early, "where the focus went just before the popup appeared")
+        accepted(early, "where the focus went just before the popup appeared")
         focus(main)
         refused(early, "where the focus was before it moved")
+
+        # A click on an unfocused window focuses it and opens its menu at once,
+        # from no focus at all or from the root.
+        top = int(server_query(env, "print(x.XDefaultRootWindow(d))"))
+        for nowhere in (0, top):
+            command(f"unfocus {nowhere}")
+            time.sleep(0.5)
+            clicked, _ = attach(popup("MENU", "focused-popup"))
+            accepted(clicked, f"just after the focus came from {nowhere:#x}")
+
+        # Another application's watcher leaves this one's records alone, both
+        # when it starts and when it is slow to see a popup go and come back.
+        elsewhere = Watch(env, "watch", "6b" * 16)
+        time.sleep(1)
+        accepted(clicked, "once another application's watcher had started")
+        elsewhere.process.send_signal(signal.SIGSTOP)
+        focus(second)
+        command("hide 6")
+        time.sleep(0.5)
+        command("show 6")
+        time.sleep(0.5)
+        elsewhere.process.send_signal(signal.SIGCONT)
+        time.sleep(0.5)
+        accepted(clicked, "once a slower watcher of another application had caught up")
+        assert elsewhere.finish()[0] == 0
 
         # A watcher that finds the popup open cannot know where the focus was,
         # whatever an earlier one recorded.

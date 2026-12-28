@@ -7,10 +7,13 @@ const LOCAL_CLIENT_PID: u32 = 2
 const ATOM_ATOM: u32 = 4
 const SUBSTRUCTURE_NOTIFY: u32 = 0x80000
 const FOCUS_CHANGE: u32 = 0x200000
+const EVENT_FOCUS_IN: u8 = 9
 const EVENT_FOCUS_OUT: u8 = 10
 const EVENT_UNMAP: u8 = 18
 const EVENT_MAP: u8 = 19
 const NOTIFY_INFERIOR: u8 = 2
+// This detail and the two above it are PointerRoot and None.
+const NOTIFY_POINTER: u8 = 5
 const NOTIFY_GRAB: u8 = 1
 const NOTIFY_UNGRAB: u8 = 2
 const WM_TRANSIENT_FOR: u32 = 68
@@ -134,17 +137,29 @@ pub struct Popped {
     pub focus: u32
 }
 
-/// Follows popups and the focus in the order the server changed them. One
-/// window is watched at a time, the one with the focus: from the reply that
-/// confirms it until its FocusOut, it is what has the focus.
+/// Follows popups and the focus in the order the server changed them. The
+/// windows on screen are watched ahead of time, so that where the focus goes is
+/// read in turn with what appears: from a window's FocusIn, or the reply that
+/// confirms it, until a FocusOut.
 pub struct Sightings {
     priv held: u32
+    priv watched: Vec<u32>
 }
 
 /// Report every override-redirect window that appears or goes from now on.
 pub fn watch_popups(mut d: Display) -> Sightings needs { std.os.Libc } fails { Unavailable } {
     if checked(mut d, select_events(d.root, SUBSTRUCTURE_NOTIFY))? != 0 { fail Unavailable {} }
-    Sightings { held: 0 }
+    Sightings { held: 0, watched: Vec.new<u32>() }
+}
+
+/// Watch the focus on every one of `windows`, and no longer count the others.
+pub fn Sightings.watch(mut s: Sightings, mut d: Display, windows: Vec<u32>) needs { std.os.Libc } fails { Unavailable } {
+    let now = Vec.new<u32>()
+    for window in windows.view_of() {
+        // One may have gone already.
+        if s.watched.contains(window) || checked(mut d, select_events(window, FOCUS_CHANGE))? == 0 { now.push(window) }
+    }
+    s.watched = move now
 }
 
 /// Add what has happened since the last call to `seen`, and watch the focus
@@ -172,10 +187,15 @@ priv fn Sightings.read(mut s: Sightings, mut d: Display, mut seen: Vec<Popped>) 
     for event in take_events(mut d) {
         let view = event.view_of()
         let kind = event_kind(view)
-        if kind == EVENT_FOCUS_OUT {
+        // Focus that only follows the pointer is on no window of its own.
+        if kind == EVENT_FOCUS_IN {
+            let moved = view[1] < NOTIFY_POINTER && view[8] != NOTIFY_GRAB && view[8] != NOTIFY_UNGRAB
+            if moved { s.held = view.load_u32_le(4) }
+        } else if kind == EVENT_FOCUS_OUT {
             // A keyboard grab, or focus moving to a child, leaves it inside.
-            let moved = view[1] != NOTIFY_INFERIOR && view[8] != NOTIFY_GRAB && view[8] != NOTIFY_UNGRAB
-            if moved && view.load_u32_le(4) == s.held { s.held = 0 }
+            let moved = view[1] != NOTIFY_INFERIOR && view[1] != NOTIFY_POINTER &&
+                view[8] != NOTIFY_GRAB && view[8] != NOTIFY_UNGRAB
+            if moved { s.held = 0 }
         } else if kind == EVENT_MAP && view[12] != 0u8 {
             seen.push(Popped { window: view.load_u32_le(8), mapped: true, focus: s.held })
         } else if kind == EVENT_UNMAP {

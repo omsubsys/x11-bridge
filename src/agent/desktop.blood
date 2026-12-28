@@ -462,9 +462,14 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
     // is open already has no record, whatever an earlier watcher left on it.
     let sightings = x11.watch_popups(mut d)?
     let seen = Vec.new<x11.Popped>()
-    for window in x11.top_level_windows(mut d)? {
+    let present = x11.top_level_windows(mut d)?
+    sightings.watch(mut d, present)?
+    for window in present {
         if x11.get_window_attributes(mut d, window)? is .Some(attrs) {
-            if attrs.override_redirect != 0u8 && attrs.map_state == VIEWABLE { x11.drop_opener(mut d, window)? }
+            if attrs.override_redirect == 0u8 || attrs.map_state != VIEWABLE { continue }
+            let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
+            // Another application's records are its own watcher's to keep.
+            if belongs_to_launch(mut d, window, pid, token, owners, owner)? { x11.drop_opener(mut d, window)? }
         }
     }
     let appeared = known.len() > 0
@@ -477,15 +482,17 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
         let listed = x11.top_level_windows(mut d)?
         // After listing and before announcing, so that a popup announced here
         // has its record. A popup's stream starts later and reads it there.
+        sightings.watch(mut d, listed)?
         sightings.catch_up(mut d, mut seen)?
         for popup in seen.view_of() {
-            if !popup.mapped {
-                x11.drop_opener(mut d, popup.window)?
-                continue
-            }
+            // A window already destroyed has no process, and no record left.
             let .Some(pid) = x11.owner_pid(mut d, res, popup.window)? else { continue }
             if !belongs_to_launch(mut d, popup.window, pid, token, owners, owner)? { continue }
-            x11.record_opener(mut d, res, popup.window, popup.focus)?
+            if popup.mapped {
+                x11.record_opener(mut d, res, popup.window, popup.focus)?
+            } else {
+                x11.drop_opener(mut d, popup.window)?
+            }
         }
         seen.clear()
         for window in listed {
