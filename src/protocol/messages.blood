@@ -6,6 +6,11 @@ pub const CAP_RESIZE: u32 = 4
 pub const CAP_CLIPBOARD: u32 = 8
 /// The agent says where the window belongs, with `Place`.
 pub const CAP_PLACE: u32 = 16
+/// What `Place` says the window is: an ordinary one, a menu or another popup
+/// like one, or a tooltip, notification or drag image.
+pub const PLACE_WINDOW: u8 = 0
+pub const PLACE_MENU: u8 = 1
+pub const PLACE_TOOLTIP: u8 = 2
 pub const MAX_TEXT: u64 = 4096
 /// Plain-text clipboard limit, in UTF-8 bytes.
 pub const MAX_CLIPBOARD: u64 = 1048576
@@ -37,11 +42,11 @@ pub enum Message {
     Error(str)
     /// Plain UTF-8 text on the clipboard. Either side may send it.
     Clipboard(str)
-    /// Where the window sits, from the agent. `popup` is X11's
-    /// override-redirect: a menu or the like. `x` and `y` are its content's
+    /// Where the window sits, from the agent. `kind` is one of the PLACE_
+    /// values. `x` and `y` are its content's
     /// origin relative to that of `parent`, a window identity the agent's
     /// desktop operations print, or to the screen's when `parent` is 0.
-    Place { popup: bool, x: i32, y: i32, parent: u32 }
+    Place { kind: u8, x: i32, y: i32, parent: u32 }
 }
 
 priv fn utf8(data: [u8]) -> str fails { Error } {
@@ -110,8 +115,8 @@ pub fn Message.decode(p: Packet) -> Message fails { Error } {
         .Error if data.len() <= MAX_TEXT => .Error(utf8(data)?)
         .Clipboard if data.len() <= MAX_CLIPBOARD => .Clipboard(utf8(data)?)
         .Input => .Input(decode_input(data)?)
-        .Place if data.len() == 13 && data[0] <= 1 => .Place {
-            popup: data[0] == 1
+        .Place if data.len() == 13 && data[0] <= PLACE_TOOLTIP => .Place {
+            kind: data[0]
             x: data.load_u32_le(1).to_i32()
             y: data.load_u32_le(5).to_i32()
             parent: data.load_u32_le(9)
@@ -166,8 +171,8 @@ pub fn Message.packet(move m: Message, generation: u64, window: u64) -> Packet f
             payload.push_bytes(text)
             .Clipboard
         }
-        .Place { popup, x, y, parent } => {
-            payload.push(if popup { 1u8 } else { 0u8 })
+        .Place { kind, x, y, parent } => {
+            payload.push(kind)
             payload.push_u32_le(x.to_u32())
             payload.push_u32_le(y.to_u32())
             payload.push_u32_le(parent)

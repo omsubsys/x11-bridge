@@ -3035,6 +3035,156 @@ def offset(env, xid, parent):
     return tuple(a - b for a, b in zip(origin(env, xid), origin(env, parent)))
 
 
+# Popups as Chromium makes them: override-redirect, with no hint of whose they
+# are. It maps one for each "NAME TYPE" line added to the file it is given.
+HINTLESS = """
+import ctypes as c, sys, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = x.XInternAtom.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+
+def window(width, height, left, top):
+    return c.c_ulong(x.XCreateSimpleWindow(d, root, left, top, width, height, 0, c.c_ulong(0), c.c_ulong(0)))
+
+def show(w):
+    x.XMapRaised(d, w)
+    x.XSync(d, 0)
+
+for name, left in (("blood-hintless", 10), ("blood-hintless-second", 330)):
+    w = window(300, 200, left, 40)
+    x.XStoreName(d, w, name.encode())
+    show(w)
+done, left = 0, 20
+while True:
+    lines = open(sys.argv[1]).read().splitlines()
+    for line in lines[done:]:
+        kind = line.split()[1]
+        w = window(80, 60, left, 60)
+        left += 90
+        attributes = (c.c_long * 15)()
+        attributes[11] = 1
+        x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+        atom = c.c_ulong(x.XInternAtom(d, f"_NET_WM_WINDOW_TYPE_{kind}".encode(), 0))
+        x.XChangeProperty(d, w, c.c_ulong(x.XInternAtom(d, b"_NET_WM_WINDOW_TYPE", 0)), c.c_ulong(4), 32, 0,
+                          c.byref(atom), 1)
+        show(w)
+    done = len(lines)
+    time.sleep(0.05)
+"""
+
+
+def check_hintless_popups(env, work, home, entry, app):
+    """A popup without WM_TRANSIENT_FOR types only into the window that had the
+    focus when it appeared."""
+    token = "5e" * 16
+    script, commands = Path(work, "hintless.py"), Path(work, "hintless.commands")
+    script.write_text(HINTLESS)
+    commands.write_text("")
+    entry(home, "hintless.desktop", app + f"Name=Hintless\nExec={sys.executable} {script} {commands}\n")
+    watch = Watch(env, "launch", token, "hintless.desktop")
+    ids = {wait_for_title(env, name): name for name in ("blood-hintless", "blood-hintless-second")}
+    assert {watch.window() for _ in ids} == set(ids)
+    main, second = (next(w for w, n in ids.items() if n == name)
+                    for name in ("blood-hintless", "blood-hintless-second"))
+    stranger = Events(env, work, "blood-hintless-stranger", "150x100+850+10")
+    streams = []
+
+    def focus(xid):
+        settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, timeout=5,
+                                      stderr=subprocess.DEVNULL).returncode == 0, "could not focus")
+
+    def popup(kind):
+        commands.write_text(commands.read_text() + f"popup {kind}\n")
+        xid = watch.window()
+        assert xid, f"the {kind} popup was not announced"
+        return xid
+
+    def attach(xid):
+        stream = Stream(env, xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach-app", token, str(xid), "hintless.desktop"])
+        streams.append(stream)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+        where = stream.read()
+        assert where[0] == PLACE_MESSAGE, where[0]
+        stream.frame()
+        return stream, placement(where)
+
+    def down():
+        return keys_down(env) != "[]"
+
+    def accepted(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        settle(down, f"no key {why}")
+        stream.send(INPUT, payload=key(0x61, 0))
+        settle(lambda: not down(), "the key stayed down")
+
+    def refused(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        time.sleep(0.5)
+        assert not down(), f"a key was typed {why}"
+        assert stream.process.poll() is None, f"the stream ended {why}"
+        stream.send(INPUT, payload=key(0x61, 0))
+
+    def pointer():
+        found = subprocess.check_output(["xdotool", "getmouselocation"], env=env, text=True, timeout=5)
+        return tuple(int(part.split(":")[1]) for part in found.split()[:2])
+
+    try:
+        focus(main)
+        xid = popup("MENU")
+        menu, where = attach(xid)
+        assert where == (1, *offset(env, xid, main), main), (where, offset(env, xid, main))
+        accepted(menu, "with the focus where the popup appeared")
+        menu.send(INPUT, payload=motion(30, 20))
+        left, top = origin(env, xid)
+        settle(lambda: pointer() == (left + 30, top + 20), "the pointer did not hover")
+        focus(second)
+        refused(menu, "into a second window of the same process")
+        focus(stranger.xid)
+        refused(menu, "into another process")
+        focus(main)
+        accepted(menu, "with the focus back")
+        menu.send(INPUT, payload=key(0x61, 1))
+        settle(down, "the key was not pressed")
+        focus(second)
+        settle(lambda: not down(), "focus moving did not release the key")
+
+        focus(main)
+        tooltip, where = attach(popup("TOOLTIP"))
+        assert where[0] == 2 and where[3] == main, where
+        refused(tooltip, "from a tooltip")
+
+        focus(stranger.xid)
+        orphan, _ = attach(popup("MENU"))
+        refused(orphan, "from a popup that appeared under another process's focus")
+        focus(main)
+        refused(orphan, "from a popup that appeared under another process's focus, with it gone")
+
+        # A watcher that finds the popup open cannot know where the focus was.
+        subprocess.run(["xprop", "-id", str(xid), "-remove", "_X11_BRIDGE_OPENER"], env=env, check=True, timeout=5)
+        later = Watch(env, "watch", token)
+        seen = set()
+        while xid not in seen:
+            found = later.window()
+            assert found, f"the open popup was not announced, only {seen}"
+            seen.add(found)
+        reopened, _ = attach(xid)
+        refused(reopened, "from a popup already open when it was found")
+        assert later.finish()[0] == 0
+        print("a popup without WM_TRANSIENT_FOR types only where the focus was when it appeared")
+        for stream in streams:
+            assert stream.close() == 0
+    finally:
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.process.kill()
+        subprocess.run(["pkill", "-f", str(script)], check=False)
+        watch.process.kill()
+        stranger.stop()
+
+
 def check_menu_keys(env, work, home, entry, app, token):
     """A GTK menu and submenu take keys on their own streams and are placed."""
     script, log = Path(work, "menus.py"), Path(work, "menus.log")
@@ -3370,6 +3520,7 @@ def check_desktop(env, spawn, work):
     print("open reuses a running application")
 
     check_menu_keys(env, work, home, entry, app, token)
+    check_hintless_popups(env, work, home, entry, app)
 
     # xterm's Ctrl+click menu is override-redirect: no client list has it.
     first = Watch(env, "launch", token, "term.desktop")

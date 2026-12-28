@@ -9,7 +9,8 @@ const MAX_DEPTH: u64 = 64
 
 @derive(Copy, Eq)
 pub struct Place {
-    pub popup: bool
+    /// As the protocol's PLACE_ values.
+    pub kind: u8
     pub x: i32
     pub y: i32
     pub parent: u32
@@ -22,10 +23,10 @@ priv fn is_sibling(mut d: x11.Display, res: u8, window: u32, parent: u32, pid: u
     attrs.class == INPUT_OUTPUT && attrs.map_state == VIEWABLE && x11.owner_pid(mut d, res, parent)? == .Some(pid)
 }
 
-/// The top-level window holding the keyboard focus, or 0.
-priv fn focused(mut d: x11.Display) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
-    let at = x11.get_input_focus(mut d)?
+/// The top-level window that `at` is or is in, or 0.
+priv fn top_level(mut d: x11.Display, window: u32) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
     let listed = x11.client_windows(mut d)?
+    let at = window
     for _ in 0..MAX_DEPTH {
         if at <= 1 || at == d.root || listed.contains(at) { return at }
         let .Some(parent) = x11.parent_window(mut d, at)? else { return 0 }
@@ -35,15 +36,24 @@ priv fn focused(mut d: x11.Display) -> u32 needs { std.os.Libc } fails { x11.Una
     0
 }
 
+/// The top-level window holding the keyboard focus, or 0.
+priv fn focused(mut d: x11.Display) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
+    let at = x11.get_input_focus(mut d)?
+    top_level(mut d, at)?
+}
+
 /// WM_TRANSIENT_FOR when it names a window of this application. A popup without
-/// one belongs to the window it had before, or else the focused one. A hint that
+/// one belongs to the window that had the focus when it appeared, or else the
+/// one it had before, or the focused one. A hint that
 /// goes in circles names none.
 priv fn parent_of(mut d: x11.Display, res: u8, window: u32, popup: bool, before: u32) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
     let .Some(pid) = x11.owner_pid(mut d, res, window)? else { return 0 }
     let named = x11.transient_for(mut d, window)?
     if is_sibling(mut d, res, window, named, pid)? && !x11.loops_back(mut d, named, window)? { return named }
     if !popup { return 0 }
-    for candidate in [before, focused(mut d)?] {
+    let opener = x11.opener(mut d, res, window)?
+    let top = if opener == 0 { 0u32 } else { top_level(mut d, opener)? }
+    for candidate in [top, before, focused(mut d)?] {
         if is_sibling(mut d, res, window, candidate, pid)? && !x11.loops_back(mut d, candidate, window)? { return candidate }
     }
     0
@@ -71,5 +81,12 @@ pub fn place(mut d: x11.Display, res: u8, window: u32, before: u32) -> Option<Pl
             parent = 0
         }
     }
-    .Some(Place { popup: popup, x: x, y: y, parent: parent })
+    let kind = if !popup {
+        protocol.PLACE_WINDOW
+    } else if x11.is_tooltip(mut d, window)? {
+        protocol.PLACE_TOOLTIP
+    } else {
+        protocol.PLACE_MENU
+    }
+    .Some(Place { kind: kind, x: x, y: y, parent: parent })
 }

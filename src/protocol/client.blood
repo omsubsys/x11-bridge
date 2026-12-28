@@ -24,7 +24,7 @@ pub enum Event {
     /// Plain text another X11 client copied. Requires CAP_CLIPBOARD.
     Clipboard(str)
     /// As `Message.Place`. Requires CAP_PLACE.
-    Place { popup: bool, x: i32, y: i32, parent: u32 }
+    Place { kind: u8, x: i32, y: i32, parent: u32 }
 }
 
 /// Read an entire one-shot catalogue. The transport must end at EOF.
@@ -198,7 +198,7 @@ priv fn receive(mut s: Session) -> Option<Event> fails { Error } {
             }
             .Error(_) => fail .Invalid
             .Clipboard(text) => return .Some(.Clipboard(text))
-            .Place { popup, x, y, parent } => return .Some(.Place { popup: popup, x: x, y: y, parent: parent })
+            .Place { kind, x, y, parent } => return .Some(.Place { kind: kind, x: x, y: y, parent: parent })
             _ => fail .Invalid
         }
     }

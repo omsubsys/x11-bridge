@@ -114,7 +114,7 @@ priv fn Session.locate(mut s: Session, mut d: x11.Display, window: u32) needs { 
     let .Some(found) = place(mut d, s.res, window, before)? else { return }
     if s.placed == .Some(found) { return }
     s.placed = .Some(found)
-    s.send(protocol.Message.Place { popup: found.popup, x: found.x, y: found.y, parent: found.parent })?
+    s.send(protocol.Message.Place { kind: found.kind, x: found.x, y: found.y, parent: found.parent })?
 }
 
 /// Apply one consumer packet. Anything unexpected ends the transport.

@@ -34,7 +34,7 @@ NATIVE_CONTROL = 1 | 2 | 4  # the Wayland agent has no clipboard
 PLACE, PLACE_MESSAGE = 16, 11
 BLUE, BROWN = (0x33, 0x66, 0x99), (0x99, 0x66, 0x33)
 SHIFT, CONTROL_L, RETURN = 0xFFE1, 0xFFE3, 0xFF0D
-UP, ESCAPE = 0xFF52, 0xFF1B
+UP, ESCAPE, F7, F8 = 0xFF52, 0xFF1B, 0xFFC4, 0xFFC5
 
 CHECKS, MATRIX = [], []
 
@@ -239,7 +239,7 @@ class Stream:
                 self.offered = struct.unpack("<I", payload)[0]
                 self.generation = generation
             elif kind == PLACE_MESSAGE:
-                # Popup, x, y, parent.
+                # Kind, x, y, parent.
                 self.places.append(struct.unpack("<BiiI", payload))
             elif kind == WINDOW:
                 self.titles.append(payload[8:].decode())
@@ -842,8 +842,12 @@ def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
         return item[0] - x, item[1] - y
 
     xid, menu = open_menu()
+    # A hand moves in steps; GTK may ignore a single jump into a new menu.
+    for name in ("first", "first"):
+        menu.motion(*inside(menu, name), pause=0.2)
     picture = menu.frame[2]
-    menu.motion(*inside(menu, "third"))
+    for name in ("second", "third"):
+        menu.motion(*inside(menu, name), pause=0.2)
     until(lambda: menu.frame[2] != picture, "hovering to highlight an item", 4)
     menu.tap(UP)
     menu.tap(RETURN)
@@ -867,15 +871,71 @@ def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
     assert b"z" not in typed, f"a menu's keys reached another application: {typed!r}"
 
 
+@everywhere
+def chromium_shaped_popup_takes_hover_and_keys(desk):
+    other = desk.open("xterm-test.desktop")
+    app = desk.open("gtktest.desktop")
+    stream = app.attach()
+    # Hyprland lists a popup too, so the window is looked up before one opens.
+    client = app.client
+    focus(client)
+
+    def popup(keysym):
+        count = len(app.announced)
+        stream.tap(keysym)
+        xid = until(lambda: app.announced[count:], "the popup to be announced", 4)[0]
+        for name in ("WM_TRANSIENT_FOR", "WM_CLASS", "WM_CLIENT_LEADER"):
+            found = output("xprop", "-id", str(xid), name)
+            assert "not found" in found, f"the popup is not Chromium-shaped: {found}"
+        menu = app.attach(xid, place=True)
+        offset = tuple(a - b for a, b in zip(geometry(xid)[:2], geometry(app.xid)[:2]))
+        kind = 1 if keysym == F7 else 2
+        until(lambda: menu.places and menu.places[-1] == (kind, *offset, app.xid),
+              f"kind {kind} at {offset} of {app.xid}, got {menu.places}", 4)
+        return xid, menu
+
+    def keys():
+        return [r["keyval"] for r in app.records("keypress")]
+
+    xid, menu = popup(F7)
+    before = len(app.records("popuphover"))
+    for x in (30, 40, 60):
+        menu.motion(x, 40)
+    until(lambda: len(app.records("popuphover")) > before, f"hover in the popup; X focus {x_focus()!r}", 4)
+    menu.tap(UP)
+    until(lambda: UP in keys(), f"a key typed in the popup; X focus {x_focus()!r}; {menu.error()}", 4)
+
+    focus(other.client)
+    before = keys()
+    menu.type("z")
+    menu.alive()
+    time.sleep(0.3)  # nothing should arrive, so there is nothing to wait for
+    assert keys() == before and b"z" not in other.log().split(b"\n", 1)[1], (keys()[-3:], other.log())
+
+    focus(client)
+    menu.tap(ESCAPE)
+    until(lambda: not viewable(xid), "the popup to close", 4)
+
+    _, tooltip = popup(F8)
+    before = keys()
+    tooltip.type("z")
+    tooltip.alive()
+    time.sleep(0.3)
+    assert keys() == before, f"a tooltip typed: {keys()[-3:]}"
+    stream.tap(ESCAPE)
+
+
 @check
 def a_consumer_without_placement_sees_none(desk):
     app = desk.open("gtktest.desktop")
     stream = app.attach()
-    focus(app.client)
+    # Hyprland lists the menu too, so the window is looked up before it opens.
+    client = app.client
+    focus(client)
     stream.click(*app.layout()["menu"])
     xid = until(lambda: app.announced[1:], "the menu window to be announced", 4)[0]
     menu = app.attach(xid)
-    window_action("float", app.client, ", action = 'set'")
+    window_action("float", client, ", action = 'set'")
     time.sleep(0.5)
     for consumer in (stream, menu):
         assert PLACE_MESSAGE not in consumer.kinds, consumer.kinds

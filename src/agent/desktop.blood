@@ -467,6 +467,13 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             if attrs.override_redirect != 0u8 { open_menus.push(window) }
         }
     }
+    // Nothing is known of the focus when a popup already open here appeared.
+    let unseen = Vec.new<u32>()
+    for window in x11.top_level_windows(mut d)? {
+        if x11.get_window_attributes(mut d, window)? is .Some(attrs) {
+            if attrs.override_redirect != 0u8 && attrs.map_state == VIEWABLE { unseen.push(window) }
+        }
+    }
     let appeared = known.len() > 0
     let shown = Vec.new<u32>()
     let latest = Vec.new<native.Window>()
@@ -477,6 +484,14 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
         for window in x11.top_level_windows(mut d)? {
             let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
             if attrs.class != INPUT_OUTPUT { continue }
+            if attrs.map_state != VIEWABLE {
+                for n in 0..unseen.len() {
+                    if unseen[n] == window {
+                        let _ = unseen.remove(n) ?? window
+                        break
+                    }
+                }
+            }
             if (!known.contains(window) || open_menus.contains(window)) && attrs.map_state != VIEWABLE {
                 for n in 0..open_menus.len() {
                     if open_menus[n] == window {
@@ -489,7 +504,11 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
             if !belongs_to_launch(mut d, window, pid, token, owners, owner)? { continue }
             current.push(window)
-            if !known.contains(window) { announce(window)? }
+            if !known.contains(window) {
+                // A popup's stream starts later, so the focus is read now.
+                if attrs.override_redirect != 0u8 && !unseen.contains(window) { x11.record_opener(mut d, res, window)? }
+                announce(window)?
+            }
         }
         known = move current
         // After the X11 windows, so a slow hyprctl never holds those back. When

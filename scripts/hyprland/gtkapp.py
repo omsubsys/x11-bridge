@@ -1,12 +1,14 @@
 """A GTK 3 window that records what reaches it. Usage: gtkapp.py LOG"""
 
 import json
+import subprocess
 import sys
 
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gdk, GdkX11, GLib, Gtk  # GdkX11 for get_xid
 
 log = open(sys.argv[1], "w", buffering=1)
 
@@ -117,7 +119,40 @@ def menu_shown(*_):
 
 
 menu.connect("map", menu_shown)
-window.connect("key-press-event", lambda _, e: record("keypress", keyval=e.keyval, state=int(e.state), code=e.hardware_keycode) or False)
+
+popups = []
+
+
+def chromium_popup(hint):
+    """A popup as Chromium makes one: override-redirect and with nothing that
+    says whose it is, while the keyboard stays with this window."""
+    popup = Gtk.Window(type=Gtk.WindowType.POPUP)
+    popup.set_type_hint(hint)
+    popup.set_default_size(120, 80)
+    x, y = origin(window)
+    popup.move(x + 40, y + 60)
+    popup.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+    popup.connect("motion-notify-event", lambda *_: record("popuphover"))
+    popup.realize()
+    for name in ("WM_CLASS", "WM_CLIENT_LEADER"):
+        subprocess.run(["xprop", "-id", str(popup.get_window().get_xid()), "-remove", name], check=True)
+    popup.show_all()
+    popups.append(popup)
+
+
+def pressed(_, event):
+    record("keypress", keyval=event.keyval, state=int(event.state), code=event.hardware_keycode)
+    if event.keyval == Gdk.KEY_F7:
+        chromium_popup(Gdk.WindowTypeHint.MENU)
+    elif event.keyval == Gdk.KEY_F8:
+        chromium_popup(Gdk.WindowTypeHint.TOOLTIP)
+    elif event.keyval == Gdk.KEY_Escape:
+        while popups:
+            popups.pop().destroy()
+    return False
+
+
+window.connect("key-press-event", pressed)
 window.connect("key-release-event", lambda _, e: record("keyrelease", keyval=e.keyval) or False)
 window.connect("destroy", Gtk.main_quit)
 window.show_all()

@@ -4,7 +4,11 @@ namespace x11
 
 const ATOM_WM_CLASS: u32 = 67
 const LOCAL_CLIENT_PID: u32 = 2
+const ATOM_ATOM: u32 = 4
 const WM_TRANSIENT_FOR: u32 = 68
+/// What had the focus when a popup was first seen, kept on the popup so that
+/// the stream, a later process, can read it.
+const OPENER: str = "_X11_BRIDGE_OPENER"
 // A chain of menus is short.
 const MAX_CHAIN: u64 = 32
 
@@ -111,6 +115,43 @@ pub fn owner_chain(mut d: Display, res: u8, window: u32) -> Vec<u32> needs { std
     }
     chain.clear()
     chain
+}
+
+/// Call when a popup is first seen on screen. Keeps the window that has the
+/// focus if the popup's process made it, and otherwise 0, over any older one.
+pub fn record_opener(mut d: Display, res: u8, popup: u32) needs { std.os.Libc } fails { Unavailable } {
+    let focus = get_input_focus(mut d)?
+    let pid = owner_pid(mut d, res, popup)?
+    let ours = focus > 1 && focus != d.root && pid.is_some() && owner_pid(mut d, res, focus)? == pid
+    let value = std.bytes.Bytes.with_capacity(4)
+    value.push_u32_le(if ours { focus } else { 0u32 })
+    let atom = intern_atom(mut d, OPENER)?
+    let _ = set_property(mut d, popup, atom, ATOM_WINDOW, 32, value.view_of())?
+}
+
+/// The window recorded for a popup, or 0. Only one of the popup's own process.
+pub fn opener(mut d: Display, res: u8, popup: u32) -> u32 needs { std.os.Libc } fails { Unavailable } {
+    let atom = intern_atom(mut d, OPENER)?
+    let .Some(kept) = get_property(mut d, popup, atom, ATOM_WINDOW, 1, false)? else { return 0 }
+    if kept.format != 32u8 || kept.value.len() < 4 { return 0 }
+    let window = std.bytes.load_u32_le(kept.value.view_of(), 0)
+    if window <= 1 || window == popup || window == d.root { return 0 }
+    let pid = owner_pid(mut d, res, popup)?
+    if pid.is_none() || owner_pid(mut d, res, window)? != pid { return 0 }
+    window
+}
+
+/// A tooltip, notification or drag image: a popup that is no menu. Without a
+/// type, an override-redirect window counts as a menu.
+pub fn is_tooltip(mut d: Display, window: u32) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let property = intern_atom(mut d, "_NET_WM_WINDOW_TYPE")?
+    let .Some(types) = get_property(mut d, window, property, ATOM_ATOM, 1, false)? else { return false }
+    if types.format != 32u8 || types.value.len() < 4 { return false }
+    let first = std.bytes.load_u32_le(types.value.view_of(), 0)
+    for name in ["_NET_WM_WINDOW_TYPE_TOOLTIP", "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_WINDOW_TYPE_DND"] {
+        if first == intern_atom(mut d, name)? { return true }
+    }
+    false
 }
 
 /// The instance half of WM_CLASS.

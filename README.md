@@ -69,23 +69,36 @@ payload is 13 bytes, little-endian:
 
 | Offset | Type | Field |
 | --- | --- | --- |
-| 0 | u8 | 1 for an override-redirect window, such as a menu, else 0 |
+| 0 | u8 | Kind: 0 ordinary window, 1 menu or similar popup, 2 tooltip |
 | 1 | i32 | x of the content's origin, relative to the parent's |
 | 5 | i32 | y, likewise |
 | 9 | u32 | XID of the parent, as desktop operations print it, or 0 |
 
+Kinds 1 and 2 are override-redirect windows. Kind 2 is one whose
+`_NET_WM_WINDOW_TYPE` is tooltip, notification or drag image; without a type a
+popup is kind 1. Decoders refuse other values.
+
 The parent is `WM_TRANSIENT_FOR` when that names a window on screen of the same
-process without going in circles, and otherwise for a popup the focused window
-of its process. With
-parent 0, `x` and `y` are relative to the screen.
+process without going in circles. Otherwise, for a popup, it is the window that
+had the focus when the popup appeared, and failing that the focused window of
+its process. With parent 0, `x` and `y` are relative to the screen.
 
 A popup leaves the focus where it was. Its stream takes keys only while the
-focus is in a window that `WM_TRANSIENT_FOR` leads to from the popup: the menus
-it came from and the first ordinary window, all on screen and made by the same
-process, as the X server reports it. A popup without that hint, or on a server
-without XRes 1.2, takes no keys. A focus loss is noticed within about 10 ms, by
-asking. The pointer hovers over a popup under the same rule as its keys, and only
-at a point of it that nothing covers. A `Resize` of a popup is ignored.
+focus is in a window it belongs to, all as the X server reports processes:
+
+- With `WM_TRANSIENT_FOR`: a window the hint leads to from the popup, that is
+  the menus it came from and the first ordinary window, all on screen and of the
+  popup's process.
+- Without it, as Chromium's menus are: the window that had the focus when the
+  popup appeared, if of the popup's process. The desktop operation that
+  announces the popup records that window, looking every 250 ms. A popup already
+  open when that operation started, or streamed with `--window` and never
+  announced, has no record and takes no keys.
+
+A tooltip takes no keys, and neither does any popup on a server without XRes
+1.2. A focus loss is noticed within about 10 ms, by asking. The pointer hovers
+over a popup under the same rule as its keys, and only at a point of it that
+nothing covers. A `Resize` of a popup is ignored.
 
 ### Input limitations
 
