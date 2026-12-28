@@ -3183,6 +3183,7 @@ def check_hintless_popups(env, work, home, entry, app):
         subprocess.run(["pkill", "-f", str(script)], check=False)
         watch.process.kill()
         stranger.stop()
+        Path(home, "applications", "hintless.desktop").unlink()
 
 
 def check_menu_keys(env, work, home, entry, app, token):

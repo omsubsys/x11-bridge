@@ -846,8 +846,15 @@ def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
     for name in ("first", "first"):
         menu.motion(*inside(menu, name), pause=0.2)
     picture = menu.frame[2]
+    seen = []
     for name in ("second", "third"):
         menu.motion(*inside(menu, name), pause=0.2)
+        selected = app.records("select")[-1:]
+        seen.append((name, "aimed", app.records("items")[-1][name], "place", menu.places[-1][1:3],
+                     "window", geometry(app.xid), "menu", geometry(xid), "X pointer",
+                     output("xdotool", "getmouselocation").split()[:2], "cursor", hyprctl("cursorpos"),
+                     "selected", selected and selected[0]["item"]))
+    assert seen[-1][-1] == "third", f"hovering the third item: {seen}"
     until(lambda: menu.frame[2] != picture, "hovering to highlight an item", 4)
     menu.tap(UP)
     menu.tap(RETURN)
