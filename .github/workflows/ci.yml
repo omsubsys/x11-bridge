@@ -35,6 +35,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       # A virtual display and virtual input devices for the compositor.
       - run: sudo modprobe -a vkms uinput
-      - run: sh scripts/test-hyprland.sh gtk_menu_is_placed odd_sized chromium_shaped a_consumer_without
+      - run: sh scripts/test-hyprland.sh
         env:
           XWAYLAND: ${{ matrix.xwayland }}
