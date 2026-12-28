@@ -8,6 +8,8 @@ drives them over the bridge protocol and judges by what the applications saw.
 """
 
 import glob
+import base64
+import zlib
 import json
 import os
 import re
@@ -854,6 +856,12 @@ def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
                      "window", geometry(app.xid), "menu", geometry(xid), "X pointer",
                      output("xdotool", "getmouselocation").split()[:2], "cursor", hyprctl("cursorpos"),
                      "selected", selected and selected[0]["item"]))
+    if seen[-1][-1] != "third":
+        picture = base64.b64encode(zlib.compress(menu.frame[2])).decode()
+        print("     workarea", output("xprop", "-root", "_NET_WORKAREA", "_NET_DESKTOP_GEOMETRY"))
+        print("     root", geometry(int(server_query("print(x.XDefaultRootWindow(d))"))), "monitors", hyprctl("-j", "monitors"))
+        print("     menu layout", app.records("menulayout"), "selections", app.records("select"))
+        print("     frame", menu.frame[0], menu.frame[1], picture)
     assert seen[-1][-1] == "third", f"hovering the third item: {seen}"
     until(lambda: menu.frame[2] != picture, "hovering to highlight an item", 4)
     menu.tap(UP)
@@ -920,8 +928,10 @@ def chromium_shaped_popup_takes_hover_and_keys(desk):
     assert keys() == before and b"z" not in other.log().split(b"\n", 1)[1], (keys()[-3:], other.log())
 
     focus(client)
-    menu.tap(ESCAPE)
+    # The popup closes on the press, ending its stream, which lets the key go.
+    menu.key(ESCAPE, True)
     until(lambda: not viewable(xid), "the popup to close", 4)
+    until(lambda: keys_down() == "[]", "the key to be released", 4)
 
     _, tooltip = popup(F8)
     before = keys()

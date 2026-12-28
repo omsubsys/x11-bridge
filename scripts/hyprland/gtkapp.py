@@ -115,7 +115,12 @@ def report(*_):
 
 
 def menu_shown(*_):
-    GLib.timeout_add(200, lambda: record("items", **{n: centre(i) for n, i in items}))
+    def measured():
+        record("items", **{n: centre(i) for n, i in items})
+        rows = {n: (i.get_allocation().y, i.get_allocation().height) for n, i in items}
+        record("menulayout", rows=rows, window=list(origin(menu)) + [menu.get_window().get_height()])
+
+    GLib.timeout_add(200, measured)
 
 
 menu.connect("map", menu_shown)
