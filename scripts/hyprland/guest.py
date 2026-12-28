@@ -8,8 +8,6 @@ drives them over the bridge protocol and judges by what the applications saw.
 """
 
 import glob
-import base64
-import zlib
 import json
 import os
 import re
@@ -810,6 +808,28 @@ def viewable(xid):
     return "IsViewable" in output("xwininfo", "-id", str(xid))
 
 
+# An override-redirect window of an odd size, with no agent anywhere near it.
+ODD = (
+    "import ctypes as c, time; x=c.CDLL('libX11.so.6'); x.XOpenDisplay.restype=c.c_void_p; "
+    "x.XDefaultRootWindow.restype=x.XCreateSimpleWindow.restype=c.c_ulong; d=c.c_void_p(x.XOpenDisplay(None)); "
+    "w=c.c_ulong(x.XCreateSimpleWindow(d,c.c_ulong(x.XDefaultRootWindow(d)),101,81,115,81,0,c.c_ulong(0),c.c_ulong(0))); "
+    "a=(c.c_long*15)(); a[11]=1; x.XChangeWindowAttributes(d,w,c.c_ulong(512),a); x.XMapRaised(d,w); "
+    "x.XSync(d,0); print(w.value,flush=True); time.sleep(60)"
+)
+
+
+@everywhere
+def odd_sized_popup_known_behaviour(desk):
+    """What Hyprland makes of a popup's size and place. With XWayland unscaled
+    at scale 2 it cuts them to even numbers, which leaves a GTK menu a pixel
+    short, so that it shows scroll arrows over its items."""
+    process = subprocess.Popen([sys.executable, "-I", "-c", ODD], stdout=subprocess.PIPE, text=True)
+    desk.processes.append(process)
+    xid = int(process.stdout.readline())
+    time.sleep(1)  # the compositor answers after the window is mapped
+    print(f"     asked for [101, 81, 115, 81], got {geometry(xid)}")
+
+
 @everywhere
 def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
     other = desk.open("xterm-test.desktop")
@@ -848,10 +868,6 @@ def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
     for name in ("first", "first"):
         menu.motion(*inside(menu, name), pause=0.2)
     picture = menu.frame[2]
-    time.sleep(1)
-    print("     DIAG layout", app.records("menulayout")[-1], "items", app.records("items")[-1], "menu", geometry(xid),
-          "window", geometry(app.xid), "frame", menu.frame[0], menu.frame[1],
-          base64.b64encode(zlib.compress(menu.frame[2])).decode(), flush=True)
     seen = []
     for name in ("second", "third"):
         menu.motion(*inside(menu, name), pause=0.2)
@@ -860,12 +876,6 @@ def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
                      "window", geometry(app.xid), "menu", geometry(xid), "X pointer",
                      output("xdotool", "getmouselocation").split()[:2], "cursor", hyprctl("cursorpos"),
                      "selected", selected and selected[0]["item"]))
-    if seen[-1][-1] != "third":
-        picture = base64.b64encode(zlib.compress(menu.frame[2])).decode()
-        print("     workarea", output("xprop", "-root", "_NET_WORKAREA", "_NET_DESKTOP_GEOMETRY"))
-        print("     root", geometry(int(server_query("print(x.XDefaultRootWindow(d))"))), "monitors", hyprctl("-j", "monitors"))
-        print("     menu layout", app.records("menulayout"), "selections", app.records("select"))
-        print("     frame", menu.frame[0], menu.frame[1], picture)
     assert seen[-1][-1] == "third", f"hovering the third item: {seen}"
     until(lambda: menu.frame[2] != picture, "hovering to highlight an item", 4)
     menu.tap(UP)

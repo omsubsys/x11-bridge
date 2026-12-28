@@ -87,6 +87,12 @@ fixed.put(area, 10, 100)
 
 bar = Gtk.MenuBar()
 top = Gtk.MenuItem.new_with_mnemonic("_Menu")
+# Three items make this menu 81 pixels high. Hyprland cuts a popup to an even
+# size at scale 2 with XWayland unscaled, and GTK then scrolls it, so it is
+# made 82. odd_sized_popup_known_behaviour records the cutting itself.
+style = Gtk.CssProvider()
+style.load_from_data(b"menu { padding-bottom: 1px; }")
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 menu = Gtk.Menu()
 items = []
 for name in ("first", "second", "third"):
@@ -115,19 +121,7 @@ def report(*_):
 
 
 def menu_shown(*_):
-    def measured():
-        record("items", **{n: centre(i) for n, i in items})
-        rows = {n: (i.get_allocation().y, i.get_allocation().height) for n, i in items}
-        _, natural = menu.get_preferred_size()
-        screen = menu.get_screen()
-        area = screen.get_display().get_monitor_at_window(menu.get_window()).get_workarea()
-        settings = Gtk.Settings.get_default()
-        record("menulayout", rows=rows, window=list(origin(menu)) + [menu.get_window().get_height()],
-               natural=[natural.width, natural.height], bin=[list(origin(items[0][1])), items[0][1].get_window().get_height()],
-               workarea=[area.x, area.y, area.width, area.height], scale=menu.get_scale_factor(),
-               dpi=settings.props.gtk_xft_dpi, font=settings.props.gtk_font_name)
-
-    GLib.timeout_add(200, measured)
+    GLib.timeout_add(200, lambda: record("items", **{n: centre(i) for n, i in items}))
 
 
 menu.connect("map", menu_shown)
