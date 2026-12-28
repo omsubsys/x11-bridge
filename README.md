@@ -59,6 +59,30 @@ UTF-8 of up to 1 MiB, with no images, rich text or INCR transfers. Text from the
 consumer makes the agent own the X11 `CLIPBOARD` selection, and text another X11
 client copies is sent to the consumer.
 
+### Placement and popups
+
+The agent offers `CAP_PLACE` (16) on a server with XRes 1.2. A consumer that
+accepts it is sent `Place`, kind 11, before the first frame and again whenever
+any field changes, within about 100 ms of the window or its parent moving. Other
+consumers and older agents are unaffected. The header names window 1 and the
+payload is 13 bytes, little-endian:
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | u8 | 1 for an override-redirect window, such as a menu, else 0 |
+| 1 | i32 | x of the content's origin, relative to the parent's |
+| 5 | i32 | y, likewise |
+| 9 | u32 | XID of the parent, as desktop operations print it, or 0 |
+
+The parent is `WM_TRANSIENT_FOR` when that names a window on screen of the same
+process, and otherwise for a popup the focused window of its process. With
+parent 0, `x` and `y` are relative to the screen.
+
+A popup leaves the focus where it was, so its stream takes keys while the focus
+is in any window of the same process, as the X server reports it. A focus loss
+there is noticed within about 10 ms, not from an event. A `Resize` of a popup is
+ignored.
+
 ### Input limitations
 
 XTEST input is global, so **do not allow input while the desktop may be

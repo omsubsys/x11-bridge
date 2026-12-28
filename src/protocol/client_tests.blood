@@ -296,3 +296,33 @@ test "catalogue checks generation identity direction and limits" {
     }
     assert catalogue_rejects(out.view_of())
 }
+// The offers of agents before and since CAP_PLACE, and the capabilities a
+// client from before it asks for.
+const OLD_OFFER: u32 = 15
+const NEW_OFFER: u32 = 31
+const OLD_CLIENT: u32 = 12
+
+priv fn place() -> (u64, u64, Message) {
+    (7, 1, .Place { popup: true, x: -3, y: 40, parent: 0x1400001 })
+}
+
+test "a client asking for placement gets it only from an agent that offers it" {
+    let required = CAP_CAPTURE | CAP_INPUT
+    let asked = CAP_RESIZE | CAP_CLIPBOARD | CAP_PLACE
+    let old = Session.connect(wire([hello(OLD_OFFER)])?, required, asked)?
+    assert old.info().capabilities == OLD_OFFER
+    let new = Session.connect(wire([hello(NEW_OFFER), place()])?, required, asked)?
+    assert new.info().capabilities == NEW_OFFER
+    assert new.next_event()? == .Some(.Place { popup: true, x: -3, y: 40, parent: 0x1400001 })
+    // A client that did not ask is answered as before, and must not be sent one.
+    let unasked = Session.connect(wire([hello(NEW_OFFER), place()])?, required, OLD_CLIENT)?
+    assert unasked.info().capabilities == OLD_OFFER
+    assert next_event_rejects(mut unasked)
+}
+
+test "a placement is thirteen bytes" {
+    let bytes = wire([place()])?
+    assert bytes.len() == 45
+    assert bytes[6] == 11
+    assert bytes[32..] == [1u8, 0xfd, 0xff, 0xff, 0xff, 40, 0, 0, 0, 1, 0, 0x40, 1]
+}

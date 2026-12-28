@@ -81,6 +81,11 @@ pub struct Injector {
     /// Where the consumer's pointer is. Only desktop transports keep it.
     priv at: Option<Point>
     pub compositor: hyprland.Compositor
+    /// The window is override-redirect, such as a menu: it never takes focus.
+    priv popup: bool
+    /// XRes's opcode and the popup's process, or zeros for other windows.
+    priv res: u8
+    priv pid: u32
     /// Until then a press does not wait for focus.
     priv no_wait_until: u64
     /// Until then an ignored press is not reported again.
@@ -89,7 +94,7 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), popup: false, res: 0, pid: 0, no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
@@ -100,7 +105,14 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     let names = x11.recover_input(mut d, xtest, owner)?
     let xwayland = x11.is_xwayland(mut d)
     if xwayland { x11.spend_first_key(mut d, xtest)? }
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+    let popup = if x11.get_window_attributes(mut d, window)? is .Some(attrs) { attrs.override_redirect != 0u8 } else { false }
+    let res: u8 = 0
+    let pid: u32 = 0
+    if popup {
+        res = x11.start_res(mut d)?
+        pid = x11.owner_pid(mut d, res, window)? ?? 0
+    }
+    Injector { window: window, popup: popup, res: res, pid: pid, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -168,7 +180,7 @@ pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.
     // Focus that was only slow is waited for again. Its event wakes the caller.
     if i.no_wait_until != 0 && i.has_focus(mut d)? { i.no_wait_until = 0 }
     let needed = if i.desktop { i.keys.len() > 0 } else { i.holding() }
-    if needed && !i.has_focus(mut d)? {
+    if needed && !i.may_type(mut d)? {
         i.lose_focus(mut d)?
     }
 }
@@ -188,13 +200,25 @@ priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.
     true
 }
 
+/// Keys reach the window. A popup leaves the focus on the window that opened
+/// it, so for one the focus may be anywhere in its own process, as the server
+/// reports it. An ordinary window needs the focus itself, or typing in one
+/// document could reach another.
+priv fn Injector.may_type(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    if i.has_focus(mut d)? { return true }
+    if i.pid == 0 { return false }
+    let at = x11.get_input_focus(mut d)?
+    at > 1 && at != d.root && x11.owner_pid(mut d, i.res, at)? == .Some(i.pid)
+}
+
 /// What has to happen before the server grab. False when nothing is left to do.
 pub fn Injector.prepare(mut i: Injector, mut d: x11.Display, input: protocol.Input) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     if input is .ReleaseAll {
         i.release(mut d)?
         return false
     }
-    if i.desktop && i.buttons.is_empty() && i.compositor.present() {
+    // Raising or focusing a popup would close it.
+    if i.desktop && !i.popup && i.buttons.is_empty() && i.compositor.present() {
         if input is .Button { button, pressed } {
             // Buttons 4 and 5 scroll.
             if pressed && button <= 3 { i.present(mut d)? }
@@ -241,7 +265,8 @@ priv fn pause(ms: i32) needs { std.os.Libc } {
 /// before it. Closing the connection drops the grab.
 pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     let focused = i.has_focus(mut d)?
-    if !focused && (!i.desktop || input is .Key { .. }) {
+    let refused = if input is .Key { .. } { !focused && !i.may_type(mut d)? } else { !focused && !i.desktop }
+    if refused {
         i.lose_focus(mut d)?
         return
     }

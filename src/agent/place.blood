@@ -1,0 +1,70 @@
+namespace stream
+
+// Where a window belongs, for a consumer that draws menus beside their owner.
+
+const WM_TRANSIENT_FOR: u32 = 68
+const WINDOW_TYPE: u32 = 33
+const VIEWABLE: u8 = 2
+const INPUT_OUTPUT: u16 = 1
+// Window trees are shallow.
+const MAX_DEPTH: u64 = 64
+
+@derive(Copy, Eq)
+pub struct Place {
+    pub popup: bool
+    pub x: i32
+    pub y: i32
+    pub parent: u32
+}
+
+/// `parent` is a window on screen that the same process made.
+priv fn is_sibling(mut d: x11.Display, res: u8, window: u32, parent: u32, pid: u32) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    if parent <= 1 || parent == window || parent == d.root { return false }
+    let .Some(attrs) = x11.get_window_attributes(mut d, parent)? else { return false }
+    attrs.class == INPUT_OUTPUT && attrs.map_state == VIEWABLE && x11.owner_pid(mut d, res, parent)? == .Some(pid)
+}
+
+/// The top-level window holding the keyboard focus, or 0.
+priv fn focused(mut d: x11.Display) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
+    let at = x11.get_input_focus(mut d)?
+    let listed = x11.client_windows(mut d)?
+    for _ in 0..MAX_DEPTH {
+        if at <= 1 || at == d.root || listed.contains(at) { return at }
+        let .Some(parent) = x11.parent_window(mut d, at)? else { return 0 }
+        if parent == d.root { return at }
+        at = parent
+    }
+    0
+}
+
+/// WM_TRANSIENT_FOR when it names a window of this application. A popup without
+/// one belongs to the window it had before, or else the focused one.
+priv fn parent_of(mut d: x11.Display, res: u8, window: u32, popup: bool, before: u32) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(pid) = x11.owner_pid(mut d, res, window)? else { return 0 }
+    let .Some(hint) = x11.get_property(mut d, window, WM_TRANSIENT_FOR, WINDOW_TYPE, 1, false)? else { return 0 }
+    if hint.format == 32u8 && hint.value.len() >= 4 {
+        let named = std.bytes.load_u32_le(hint.value.view_of(), 0)
+        if is_sibling(mut d, res, window, named, pid)? { return named }
+    }
+    if !popup { return 0 }
+    if is_sibling(mut d, res, window, before, pid)? { return before }
+    let now = focused(mut d)?
+    if is_sibling(mut d, res, window, now, pid)? { now } else { 0 }
+}
+
+/// `.None` when the window is not on screen.
+pub fn place(mut d: x11.Display, res: u8, window: u32, before: u32) -> Option<Place> needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { return .None }
+    if attrs.map_state != VIEWABLE { return .None }
+    let popup = attrs.override_redirect != 0u8
+    let parent = parent_of(mut d, res, window, popup, before)?
+    let at = x11.translate_to_root(mut d, window, 0, 0)?
+    let x = at.x.to_i32()
+    let y = at.y.to_i32()
+    if parent != 0 {
+        let origin = x11.translate_to_root(mut d, parent, 0, 0)?
+        x -= origin.x.to_i32()
+        y -= origin.y.to_i32()
+    }
+    .Some(Place { popup: popup, x: x, y: y, parent: parent })
+}

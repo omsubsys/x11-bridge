@@ -27,6 +27,7 @@ pub enum Kind {
     Error
     Resize
     Clipboard
+    Place
 }
 
 pub fn Kind.wire(k: Kind) -> u16 {
@@ -41,6 +42,7 @@ pub fn Kind.wire(k: Kind) -> u16 {
         .Error => 8
         .Resize => 9
         .Clipboard => 10
+        .Place => 11
     }
 }
 
@@ -56,6 +58,7 @@ pub fn Kind.from_wire(v: u16) -> Option<Kind> {
         8 => .Some(.Error)
         9 => .Some(.Resize)
         10 => .Some(.Clipboard)
+        11 => .Some(.Place)
         _ => .None
     }
 }
@@ -77,7 +80,7 @@ pub struct Packet {
 }
 
 priv fn valid(h: Header) -> bool {
-    if h.kind < 1 || h.kind > 10 || h.generation == 0 || h.size > MAX_PAYLOAD {
+    if h.kind < 1 || h.kind > 11 || h.generation == 0 || h.size > MAX_PAYLOAD {
         return false
     }
     // Only Hello and Error may omit window identity.

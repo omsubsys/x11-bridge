@@ -460,6 +460,13 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             }
         }
     }
+    // A menu open at the start is new the next time it is opened.
+    let open_menus = Vec.new<u32>()
+    for window in known.view_of() {
+        if x11.get_window_attributes(mut d, window)? is .Some(attrs) {
+            if attrs.override_redirect != 0u8 { open_menus.push(window) }
+        }
+    }
     let appeared = known.len() > 0
     let shown = Vec.new<u32>()
     let latest = Vec.new<native.Window>()
@@ -470,7 +477,15 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
         for window in x11.top_level_windows(mut d)? {
             let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
             if attrs.class != INPUT_OUTPUT { continue }
-            if !known.contains(window) && attrs.map_state != VIEWABLE { continue }
+            if (!known.contains(window) || open_menus.contains(window)) && attrs.map_state != VIEWABLE {
+                for n in 0..open_menus.len() {
+                    if open_menus[n] == window {
+                        let _ = open_menus.remove(n) ?? window
+                        break
+                    }
+                }
+                continue
+            }
             let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
             if !belongs_to_launch(mut d, window, pid, token, owners, owner)? { continue }
             current.push(window)

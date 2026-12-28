@@ -23,6 +23,8 @@ pub enum Event {
     Destroyed
     /// Plain text another X11 client copied. Requires CAP_CLIPBOARD.
     Clipboard(str)
+    /// As `Message.Place`. Requires CAP_PLACE.
+    Place { popup: bool, x: i32, y: i32, parent: u32 }
 }
 
 /// Read an entire one-shot catalogue. The transport must end at EOF.
@@ -90,7 +92,7 @@ pub fn Session.connect(move input: Vec<u8>, required: u32, optional: u32) -> Ses
 /// packet (`scan(input, false, 4)` reports when it does); any later bytes are
 /// kept.
 pub fn Session.connect_live(move input: Vec<u8>, required: u32, optional: u32) -> Session fails { Error } {
-    let known = CAP_CAPTURE | CAP_INPUT | CAP_RESIZE | CAP_CLIPBOARD
+    let known = CAP_CAPTURE | CAP_INPUT | CAP_RESIZE | CAP_CLIPBOARD | CAP_PLACE
     if required & CAP_CAPTURE == 0 || (required | optional) & known != (required | optional) {
         fail .Invalid
     }
@@ -167,7 +169,8 @@ priv fn receive(mut s: Session) -> Option<Event> fails { Error } {
             fail .Invalid
         }
         if !(packet.kind is .Window | .Frame | .Pause | .Destroy | .Error) &&
-            !(packet.kind is .Clipboard && s.capabilities & CAP_CLIPBOARD != 0) {
+            !(packet.kind is .Clipboard && s.capabilities & CAP_CLIPBOARD != 0) &&
+            !(packet.kind is .Place && s.capabilities & CAP_PLACE != 0) {
             fail .Invalid
         }
         let message = Message.from_packet(move packet)?
@@ -195,6 +198,7 @@ priv fn receive(mut s: Session) -> Option<Event> fails { Error } {
             }
             .Error(_) => fail .Invalid
             .Clipboard(text) => return .Some(.Clipboard(text))
+            .Place { popup, x, y, parent } => return .Some(.Place { popup: popup, x: x, y: y, parent: parent })
             _ => fail .Invalid
         }
     }

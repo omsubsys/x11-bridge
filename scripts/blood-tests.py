@@ -241,6 +241,8 @@ def wait_for_title(env, title, timeout=30):
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
 CLIPBOARD = 10
 VIEW, CONTROL = 1, 1 | 2 | 4 | 8
+# Offered with either; a consumer that does not ask is never sent a Place.
+PLACE, PLACE_MESSAGE = 16, 11
 
 
 def packet(kind, generation, window, payload=b""):
@@ -258,7 +260,7 @@ class Stream:
         )
         self.pending = b""
         kind, self.generation, window, payload = self.read()
-        offered = struct.pack("<I", CONTROL if allow_input else VIEW)
+        offered = struct.pack("<I", (CONTROL if allow_input else VIEW) | PLACE)
         assert (kind, window, payload) == (HELLO, 0, offered), "bad stream handshake"
 
     def send(self, kind, window=1, payload=b"", generation=None):
@@ -2782,6 +2784,158 @@ class Watch:
         return status, error
 
 
+# A window with a menu and a submenu, a dialog of it, and an unrelated second
+# window. It writes down what it is given.
+MENUS = """
+import sys, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+log = open(sys.argv[1], "a", buffering=1)
+
+def window(title, width):
+    w = Gtk.Window(title=title)
+    w.set_default_size(width, 200)
+    # False leaves the key to GTK.
+    w.connect("key-press-event", lambda _, e: log.write(f"key {title} {e.keyval}\\n") and False)
+    return w
+
+def item(label, submenu=None):
+    found = Gtk.MenuItem.new_with_mnemonic(label)
+    if submenu:
+        found.set_submenu(submenu)
+    else:
+        found.connect("activate", lambda _: log.write(f"chose {label}\\n"))
+    return found
+
+def menu(*items):
+    found = Gtk.Menu()
+    for entry in items:
+        found.append(entry)
+    # show_all on a window does not reach its submenus.
+    found.show_all()
+    return found
+
+first, other = window("blood-menus", 300), window("blood-other-document", 250)
+bar = Gtk.MenuBar()
+bar.append(item("_File", menu(item("One"), item("More", menu(item("Deep"), item("Deeper"))))))
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+box.pack_start(bar, False, False, 0)
+first.add(box)
+dialog = window("blood-dialog", 120)
+dialog.set_transient_for(first)
+for w in (other, first, dialog):
+    w.show_all()
+Gtk.main()
+"""
+
+
+def placement(packet):
+    popup, x, y, parent = struct.unpack("<BiiI", packet[3])
+    return popup, x, y, parent
+
+
+def origin(env, xid):
+    found = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+    return tuple(int(re.search(rf"Absolute upper-left {axis}:\s+(-?\d+)", found).group(1)) for axis in "XY")
+
+
+def offset(env, xid, parent):
+    return tuple(a - b for a, b in zip(origin(env, xid), origin(env, parent)))
+
+
+def check_menu_keys(env, work, home, entry, app, token):
+    """A GTK menu and submenu take keys on their own streams and are placed."""
+    script, log = Path(work, "menus.py"), Path(work, "menus.log")
+    script.write_text(MENUS)
+    log.write_text("")
+    entry(home, "menus.desktop", app + f"Name=Menus\nExec={sys.executable} {script} {log}\n")
+    watch = Watch(env, "launch", token, "menus.desktop")
+    ids = {wait_for_title(env, name): name for name in ("blood-menus", "blood-other-document", "blood-dialog")}
+    assert {watch.window() for _ in ids} == set(ids)
+    main, other, dialog = (next(w for w, n in ids.items() if n == name)
+                           for name in ("blood-menus", "blood-other-document", "blood-dialog"))
+    streams = []
+
+    def attach(xid):
+        stream = Stream(env, xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach-app", token, str(xid), "menus.desktop"])
+        streams.append(stream)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+        first = stream.read()
+        assert first[0] == PLACE_MESSAGE, f"no Place before the first frame: {first[0]}"
+        _, size, _ = stream.frame()
+        return stream, placement(first), size
+
+    def placed(stream):
+        return stream.until(lambda p: p[0] == PLACE_MESSAGE and placement(p))
+
+    def tap(stream, keysym):
+        stream.send(INPUT, payload=key(keysym, 1))
+        stream.send(INPUT, payload=key(keysym, 0))
+
+    def logged(line):
+        settle(lambda: line in log.read_text().splitlines(), f"not logged: {line}\n{log.read_text()}")
+
+    def focus(xid):
+        subprocess.run(["xdotool", "windowactivate", "--sync", str(xid)], env=env, check=True, timeout=5)
+        subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, check=True, timeout=5)
+
+    try:
+        focus(main)
+        document, where, _ = attach(main)
+        assert where == (0, *origin(env, main), 0), (where, origin(env, main))
+        subprocess.run(["xdotool", "windowmove", "--sync", str(main), "300", "250"], env=env, check=True, timeout=5)
+        settle(lambda: placed(document) == (0, *origin(env, main), 0), "a moved window was not placed again")
+        box, where, _ = attach(dialog)
+        assert where == (0, *offset(env, dialog, main), main), where
+        subprocess.run(["xdotool", "windowmove", "--sync", str(main), "260", "220"], env=env, check=True, timeout=5)
+        settle(lambda: placed(box) == (0, *offset(env, dialog, main), main), "a parent's move went unnoticed")
+        print("windows are placed, and again when they or their parent move")
+
+        # The same process's other document has the focus: nothing crosses over.
+        focus(main)
+        stray, _, _ = attach(other)
+        tap(stray, 0x71)
+        stray.send(PAUSE)
+        time.sleep(0.5)
+        assert "key " not in log.read_text(), log.read_text()
+        print("keys for one document do not reach another")
+
+        focus(main)
+        # F10 opens the menu bar's first menu.
+        tap(document, 0xffc7)
+        menu = watch.window()
+        assert menu, "the menu was not announced"
+        popup, where, size = attach(menu)
+        assert where == (1, *offset(env, menu, main), main), (where, offset(env, menu, main))
+        popup.send(RESIZE, payload=struct.pack("<II", size[0] + 40, size[1] + 40))
+        tap(popup, 0xff54)
+        tap(popup, 0xff54)
+        tap(popup, 0xff53)
+        submenu = watch.window()
+        assert submenu, "the submenu was not announced"
+        deeper, where, _ = attach(submenu)
+        assert where[0] == 1 and where[3] in (menu, main), where
+        assert where[1:3] == offset(env, submenu, where[3]), where
+        now = subprocess.check_output(["xwininfo", "-id", str(menu)], env=env, text=True, timeout=5)
+        assert f"Width: {size[0]}\n" in now, f"a client resized a menu\n{now}"
+        print("the submenu's parent is", "the menu" if where[3] == menu else "the window")
+        tap(deeper, 0xff54)
+        tap(deeper, 0xff0d)
+        logged("chose Deeper")
+        print("a GTK menu and submenu are placed, keep their size and take keys")
+        for stream in streams:
+            stream.close()
+    finally:
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.process.kill()
+        watch.process.kill()
+        for xid in ids:
+            subprocess.run(["xkill", "-id", str(xid)], env=env, timeout=5, capture_output=True)
+        Path(home, "applications", "menus.desktop").unlink()
+
+
 def check_desktop(env, spawn, work):
     """List, launch, attach to and reconnect with desktop entries."""
     home, system = os.path.join(work, "data"), os.path.join(work, "system")
@@ -2971,6 +3125,8 @@ def check_desktop(env, spawn, work):
     child.terminate()
     print("open reuses a running application")
 
+    check_menu_keys(env, work, home, entry, app, token)
+
     # xterm's Ctrl+click menu is override-redirect: no client list has it.
     first = Watch(env, "launch", token, "term.desktop")
     main = first.window()
@@ -3006,6 +3162,22 @@ def check_desktop(env, spawn, work):
     stranger.kill()
     stranger.wait(timeout=5)
     print("another process's popup is refused")
+
+    # A menu that is open as open starts is new the next time.
+    xdotool("windowactivate", "--sync", str(main))
+    xdotool("mousemove", "--window", str(main), "40", "40", "keydown", "ctrl", "mousedown", "1")
+    settle(lambda: subprocess.run(["xwininfo", "-id", str(menu)], env=env, capture_output=True,
+                                  text=True, timeout=5).stdout.count("IsViewable"), "the menu did not reopen")
+    third = Watch(env, "open", "a" * 32, "term.desktop")
+    assert third.window(), "the running xterm was not reused"
+    assert third.window(timeout=1) is None, "an open menu was announced"
+    xdotool("mouseup", "1", "keyup", "ctrl")
+    time.sleep(0.5)
+    xdotool("mousemove", "--window", str(main), "40", "40", "keydown", "ctrl", "mousedown", "1")
+    assert third.window() == menu, "a reopened menu was not announced"
+    xdotool("mouseup", "1", "keyup", "ctrl")
+    assert third.finish()[0] == 0
+    print("a menu open at the start is announced when it opens again")
     assert second.finish()[0] == 0 and first.finish()[0] == 0
     subprocess.run(["xkill", "-id", str(main)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
 

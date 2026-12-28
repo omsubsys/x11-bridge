@@ -41,7 +41,7 @@ test "identity, control and payload bounds" {
     }
     h.size = 0
     assert encode(h).is_some()
-    h.kind = 11
+    h.kind = 12
     assert encode(h).is_none()
     h.kind = 1
     h.generation = 0
