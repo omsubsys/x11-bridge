@@ -827,7 +827,16 @@ def odd_sized_popup_known_behaviour(desk):
     desk.processes.append(process)
     xid = int(process.stdout.readline())
     time.sleep(1)  # the compositor answers after the window is mapped
-    print(f"     asked for [101, 81, 115, 81], got {geometry(xid)}")
+    # Where Hyprland differs from what was asked: with XWayland unscaled.
+    size = {(1.5, True): [116, 81], (2, True): [114, 80]}.get(tuple(LAYOUT), [115, 81])
+    x, y, *got = geometry(xid)
+    print(f"     asked for [101, 81, 115, 81], got {[x, y, *got]}")
+    assert got == size, f"a popup of 115 by 81 became {got}, not {size}"
+    assert y == (82 if tuple(LAYOUT) == (2, True) else 81), f"a popup asked for at y 81 is at {y}"
+    # Across, a second monitor moves it.
+    if len(json.loads(hyprctl("-j", "monitors"))) == 1:
+        across = {(1.5, True): 100, (2, True): 102}.get(tuple(LAYOUT), 101)
+        assert x == across, f"a popup asked for at x 101 is at {x}"
 
 
 @everywhere
@@ -1845,9 +1854,12 @@ def a_native_stream_leaves_no_key_held(desk):
 # The compositor.
 
 MODE = "1920x1080@60"
+# The scale, and whether XWayland is left unscaled.
+LAYOUT = [1, False]
 
 
 def display(scale, forced):
+    LAYOUT[:] = scale, forced
     lua(f"hl.monitor({{output = '', mode = '{MODE}', position = 'auto', scale = {scale}}})")
     lua(f"hl.config({{xwayland = {{force_zero_scaling = {'true' if forced else 'false'}}}}})")
     until(lambda: all(abs(m["scale"] - scale) < 0.01 for m in json.loads(hyprctl("-j", "monitors"))), f"scale {scale}")

@@ -3052,24 +3052,38 @@ def show(w):
     x.XMapRaised(d, w)
     x.XSync(d, 0)
 
+ordinary = []
 for name, left in (("blood-hintless", 10), ("blood-hintless-second", 330)):
     w = window(300, 200, left, 40)
+    ordinary.append(w)
     x.XStoreName(d, w, name.encode())
     show(w)
-done, left = 0, 20
+done, left, made = 0, 20, []
 while True:
     lines = open(sys.argv[1]).read().splitlines()
     for line in lines[done:]:
-        kind = line.split()[1]
-        w = window(80, 60, left, 60)
-        left += 90
-        attributes = (c.c_long * 15)()
-        attributes[11] = 1
-        x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
-        atom = c.c_ulong(x.XInternAtom(d, f"_NET_WM_WINDOW_TYPE_{kind}".encode(), 0))
-        x.XChangeProperty(d, w, c.c_ulong(x.XInternAtom(d, b"_NET_WM_WINDOW_TYPE", 0)), c.c_ulong(4), 32, 0,
-                          c.byref(atom), 1)
-        show(w)
+        verb, what = line.split()
+        if verb == "hide":
+            x.XUnmapWindow(d, made[int(what)])
+        elif verb == "show":
+            x.XMapRaised(d, made[int(what)])
+        else:
+            w = window(80, 60, left, 60)
+            made.append(w)
+            left += 90
+            attributes = (c.c_long * 15)()
+            attributes[11] = 1
+            x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+            atom = c.c_ulong(x.XInternAtom(d, f"_NET_WM_WINDOW_TYPE_{what}".encode(), 0))
+            x.XChangeProperty(d, w, c.c_ulong(x.XInternAtom(d, b"_NET_WM_WINDOW_TYPE", 0)), c.c_ulong(4), 32, 0,
+                              c.byref(atom), 1)
+            # The focus moves in the same write as the map, before or after it.
+            if verb == "focused-popup":
+                x.XSetInputFocus(d, ordinary[1], 2, c.c_ulong(0))
+            x.XMapRaised(d, w)
+            if verb == "popup-focusing":
+                x.XSetInputFocus(d, ordinary[1], 2, c.c_ulong(0))
+        x.XSync(d, 0)
     done = len(lines)
     time.sleep(0.05)
 """
@@ -3095,8 +3109,11 @@ def check_hintless_popups(env, work, home, entry, app):
         settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, timeout=5,
                                       stderr=subprocess.DEVNULL).returncode == 0, "could not focus")
 
-    def popup(kind):
-        commands.write_text(commands.read_text() + f"popup {kind}\n")
+    def command(line):
+        commands.write_text(commands.read_text() + line + "\n")
+
+    def popup(kind, verb="popup"):
+        command(f"{verb} {kind}")
         xid = watch.window()
         assert xid, f"the {kind} popup was not announced"
         return xid
@@ -3162,8 +3179,35 @@ def check_hintless_popups(env, work, home, entry, app):
         focus(main)
         refused(orphan, "from a popup that appeared under another process's focus, with it gone")
 
-        # A watcher that finds the popup open cannot know where the focus was.
-        subprocess.run(["xprop", "-id", str(xid), "-remove", "_X11_BRIDGE_OPENER"], env=env, check=True, timeout=5)
+        # One window, shown over one document and then over the other.
+        command("hide 0")
+        settle(lambda: "IsViewable" not in subprocess.check_output(
+            ["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5), "the popup stayed")
+        time.sleep(0.5)  # a watcher that only looks now and then has to see it gone
+        focus(second)
+        command("show 0")
+        settle(lambda: "IsViewable" in subprocess.check_output(
+            ["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5), "the popup did not come back")
+        time.sleep(0.5)
+        accepted(menu, "where the popup appeared again")
+        focus(main)
+        refused(menu, "where the popup appeared the time before")
+
+        # The focus moves just after the popup appears, and just before it.
+        focus(main)
+        moved, _ = attach(popup("MENU", "popup-focusing"))
+        refused(moved, "into what took the focus after the popup appeared")
+        focus(main)
+        accepted(moved, "where the popup appeared, however soon the focus left")
+        focus(main)
+        early, _ = attach(popup("MENU", "focused-popup"))
+        refused(early, "where the focus went just before the popup appeared")
+        focus(main)
+        refused(early, "where the focus was before it moved")
+
+        # A watcher that finds the popup open cannot know where the focus was,
+        # whatever an earlier one recorded.
+        focus(second)
         later = Watch(env, "watch", token)
         seen = set()
         while xid not in seen:

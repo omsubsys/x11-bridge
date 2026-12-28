@@ -91,9 +91,11 @@ focus is in a window it belongs to, all as the X server reports processes:
   popup's process.
 - Without it, as Chromium's menus are: the window that had the focus when the
   popup appeared, if of the popup's process. The desktop operation that
-  announces the popup records that window, looking every 250 ms. A popup already
-  open when that operation started, or streamed with `--window` and never
-  announced, has no record and takes no keys.
+  announces the popup follows the server's focus and map events, and records
+  that window each time the popup appears, taking it away when it goes. Where
+  the order of events cannot settle it, such as a popup that appears just after
+  the focus moved, nothing is recorded. A popup already open when that operation
+  started, or streamed with `--window` and never announced, takes no keys.
 
 A tooltip takes no keys, and neither does any popup on a server without XRes
 1.2. A focus loss is noticed within about 10 ms, by asking. The pointer hovers

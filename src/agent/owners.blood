@@ -5,6 +5,14 @@ namespace x11
 const ATOM_WM_CLASS: u32 = 67
 const LOCAL_CLIENT_PID: u32 = 2
 const ATOM_ATOM: u32 = 4
+const SUBSTRUCTURE_NOTIFY: u32 = 0x80000
+const FOCUS_CHANGE: u32 = 0x200000
+const EVENT_FOCUS_OUT: u8 = 10
+const EVENT_UNMAP: u8 = 18
+const EVENT_MAP: u8 = 19
+const NOTIFY_INFERIOR: u8 = 2
+const NOTIFY_GRAB: u8 = 1
+const NOTIFY_UNGRAB: u8 = 2
 const WM_TRANSIENT_FOR: u32 = 68
 /// What had the focus when a popup was first seen, kept on the popup so that
 /// the stream, a later process, can read it.
@@ -117,16 +125,82 @@ pub fn owner_chain(mut d: Display, res: u8, window: u32) -> Vec<u32> needs { std
     chain
 }
 
-/// Call when a popup is first seen on screen. Keeps the window that has the
-/// focus if the popup's process made it, and otherwise 0, over any older one.
-pub fn record_opener(mut d: Display, res: u8, popup: u32) needs { std.os.Libc } fails { Unavailable } {
-    let focus = get_input_focus(mut d)?
+/// A popup that appeared or went, and what had the focus when it appeared, 0
+/// when that is not certain.
+@derive(Copy)
+pub struct Popped {
+    pub window: u32
+    pub mapped: bool
+    pub focus: u32
+}
+
+/// Follows popups and the focus in the order the server changed them. One
+/// window is watched at a time, the one with the focus: from the reply that
+/// confirms it until its FocusOut, it is what has the focus.
+pub struct Sightings {
+    priv held: u32
+}
+
+/// Report every override-redirect window that appears or goes from now on.
+pub fn watch_popups(mut d: Display) -> Sightings needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, select_events(d.root, SUBSTRUCTURE_NOTIFY))? != 0 { fail Unavailable {} }
+    Sightings { held: 0 }
+}
+
+/// Add what has happened since the last call to `seen`, and watch the focus
+/// again if it moved.
+pub fn Sightings.catch_up(mut s: Sightings, mut d: Display, mut seen: Vec<Popped>) needs { std.os.Libc } fails { Unavailable } {
+    let _ = poll_events(mut d)?
+    s.read(mut d, mut seen)
+    while s.held == 0 {
+        let focus = get_input_focus(mut d)?
+        if focus <= 1 || focus == d.root { return }
+        // It may have gone already.
+        if checked(mut d, select_events(focus, FOCUS_CHANGE))? != 0 { return }
+        let confirmed = get_input_focus(mut d)? == focus
+        // What is queued happened before that reply, so before we were sure.
+        s.read(mut d, mut seen)
+        if confirmed { s.held = focus }
+        // Read what came after the reply, so that nothing is left waiting.
+        let _ = poll_events(mut d)?
+        s.read(mut d, mut seen)
+        if !confirmed { return }
+    }
+}
+
+priv fn Sightings.read(mut s: Sightings, mut d: Display, mut seen: Vec<Popped>) {
+    for event in take_events(mut d) {
+        let view = event.view_of()
+        let kind = event_kind(view)
+        if kind == EVENT_FOCUS_OUT {
+            // A keyboard grab, or focus moving to a child, leaves it inside.
+            let moved = view[1] != NOTIFY_INFERIOR && view[8] != NOTIFY_GRAB && view[8] != NOTIFY_UNGRAB
+            if moved && view.load_u32_le(4) == s.held { s.held = 0 }
+        } else if kind == EVENT_MAP && view[12] != 0u8 {
+            seen.push(Popped { window: view.load_u32_le(8), mapped: true, focus: s.held })
+        } else if kind == EVENT_UNMAP {
+            seen.push(Popped { window: view.load_u32_le(8), mapped: false, focus: 0 })
+        }
+    }
+}
+
+/// Keep on a popup what had the focus when it appeared, if the popup's process
+/// made it, and otherwise 0, over any older record.
+pub fn record_opener(mut d: Display, res: u8, popup: u32, focus: u32) needs { std.os.Libc } fails { Unavailable } {
     let pid = owner_pid(mut d, res, popup)?
-    let ours = focus > 1 && focus != d.root && pid.is_some() && owner_pid(mut d, res, focus)? == pid
+    let ours = focus != 0 && pid.is_some() && owner_pid(mut d, res, focus)? == pid
     let value = std.bytes.Bytes.with_capacity(4)
     value.push_u32_le(if ours { focus } else { 0u32 })
     let atom = intern_atom(mut d, OPENER)?
     let _ = set_property(mut d, popup, atom, ATOM_WINDOW, 32, value.view_of())?
+}
+
+/// Forget a record, where there is one.
+pub fn drop_opener(mut d: Display, popup: u32) needs { std.os.Libc } fails { Unavailable } {
+    let atom = intern_atom(mut d, OPENER)?
+    if get_property(mut d, popup, atom, ATOM_WINDOW, 1, false)?.is_none() { return }
+    let none = std.bytes.Bytes.zeroed(4)
+    let _ = set_property(mut d, popup, atom, ATOM_WINDOW, 32, none.view_of())?
 }
 
 /// The window recorded for a popup, or 0. Only one of the popup's own process.

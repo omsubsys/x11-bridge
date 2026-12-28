@@ -418,15 +418,6 @@ priv fn opened_elsewhere(wayland: Native, latest: Vec<native.Window>, token: str
     false
 }
 
-/// Wait up to one poll interval. True once the consumer writes or hangs up.
-priv fn consumer_left() -> bool needs { std.os.Libc } {
-    let fds = std.os.poll_batch(0, 1)
-    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), POLL_MS) catch {
-        std.os.Errno { code } => return code != EINTR
-    }
-    fds.items[0].revents != 0
-}
-
 priv fn owners_of(mut d: x11.Display, res: u8, windows: Vec<u32>) -> Vec<u32> needs { std.os.Libc } fails { x11.Unavailable } {
     let owners = Vec.new<u32>()
     for window in windows {
@@ -467,11 +458,13 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             if attrs.override_redirect != 0u8 { open_menus.push(window) }
         }
     }
-    // Nothing is known of the focus when a popup already open here appeared.
-    let unseen = Vec.new<u32>()
+    // Subscribed before looking, so that no popup appears unnoticed. One that
+    // is open already has no record, whatever an earlier watcher left on it.
+    let sightings = x11.watch_popups(mut d)?
+    let seen = Vec.new<x11.Popped>()
     for window in x11.top_level_windows(mut d)? {
         if x11.get_window_attributes(mut d, window)? is .Some(attrs) {
-            if attrs.override_redirect != 0u8 && attrs.map_state == VIEWABLE { unseen.push(window) }
+            if attrs.override_redirect != 0u8 && attrs.map_state == VIEWABLE { x11.drop_opener(mut d, window)? }
         }
     }
     let appeared = known.len() > 0
@@ -481,17 +474,23 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
     loop {
         if launched is .Some(pid) { reap(pid) }
         let current = Vec.new<u32>()
-        for window in x11.top_level_windows(mut d)? {
+        let listed = x11.top_level_windows(mut d)?
+        // After listing and before announcing, so that a popup announced here
+        // has its record. A popup's stream starts later and reads it there.
+        sightings.catch_up(mut d, mut seen)?
+        for popup in seen.view_of() {
+            if !popup.mapped {
+                x11.drop_opener(mut d, popup.window)?
+                continue
+            }
+            let .Some(pid) = x11.owner_pid(mut d, res, popup.window)? else { continue }
+            if !belongs_to_launch(mut d, popup.window, pid, token, owners, owner)? { continue }
+            x11.record_opener(mut d, res, popup.window, popup.focus)?
+        }
+        seen.clear()
+        for window in listed {
             let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { continue }
             if attrs.class != INPUT_OUTPUT { continue }
-            if attrs.map_state != VIEWABLE {
-                for n in 0..unseen.len() {
-                    if unseen[n] == window {
-                        let _ = unseen.remove(n) ?? window
-                        break
-                    }
-                }
-            }
             if (!known.contains(window) || open_menus.contains(window)) && attrs.map_state != VIEWABLE {
                 for n in 0..open_menus.len() {
                     if open_menus[n] == window {
@@ -504,11 +503,7 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
             if !belongs_to_launch(mut d, window, pid, token, owners, owner)? { continue }
             current.push(window)
-            if !known.contains(window) {
-                // A popup's stream starts later, so the focus is read now.
-                if attrs.override_redirect != 0u8 && !unseen.contains(window) { x11.record_opener(mut d, res, window)? }
-                announce(window)?
-            }
+            if !known.contains(window) { announce(window)? }
         }
         known = move current
         // After the X11 windows, so a slow hyprctl never holds those back. When
@@ -558,7 +553,26 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             }
             fail stream.Stopped { reason: "No launch-owned X11 window appeared. Native Wayland, sandboxed and existing single-instance processes may not expose an attachable window." }
         }
-        if consumer_left() { return }
+        if idle(mut d, mut sightings, mut seen)? { return }
+    }
+}
+
+/// Wait up to one poll interval, or until a popup appears or goes. The focus is
+/// followed meanwhile: it is only known if watched before a popup appears. True
+/// once the consumer writes or hangs up.
+priv fn idle(mut d: x11.Display, mut sightings: x11.Sightings, mut seen: Vec<x11.Popped>) -> bool needs { std.sys.Clock, std.os.Libc } fails { x11.Unavailable } {
+    let deadline = std.sys.Clock.now() + POLL_MS.to_u64() * 1000000
+    loop {
+        sightings.catch_up(mut d, mut seen)?
+        let now = std.sys.Clock.now()
+        if !seen.is_empty() || now >= deadline { return false }
+        let fds = std.os.poll_batch(0, 1)
+        fds.items[1] = std.os.PollFd { fd: d.socket(), events: 1, revents: 0 }
+        let timeout = if d.has_events() { 0i32 } else { ((deadline - now) / 1000000 + 1).to_i32() }
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout) catch {
+            std.os.Errno { code } => return code != EINTR
+        }
+        if fds.items[0].revents != 0 { return true }
     }
 }
 
