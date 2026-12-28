@@ -4,6 +4,9 @@ namespace x11
 
 const ATOM_WM_CLASS: u32 = 67
 const LOCAL_CLIENT_PID: u32 = 2
+const WM_TRANSIENT_FOR: u32 = 68
+// A chain of menus is short.
+const MAX_CHAIN: u64 = 32
 
 /// Negotiate XRes 1.2, the first version that reports client process IDs, and
 /// return its major opcode.
@@ -67,6 +70,47 @@ pub fn top_level_windows(mut d: Display) -> Vec<u32> needs { std.os.Libc } fails
         if !ids.contains(id) { ids.push(id) }
     }
     ids
+}
+
+/// The window that WM_TRANSIENT_FOR names, or 0. The client writes it, so it
+/// can name anything, itself included.
+pub fn transient_for(mut d: Display, window: u32) -> u32 needs { std.os.Libc } fails { Unavailable } {
+    let .Some(hint) = get_property(mut d, window, WM_TRANSIENT_FOR, ATOM_WINDOW, 1, false)? else { return 0 }
+    if hint.format != 32u8 || hint.value.len() < 4 { return 0 }
+    std.bytes.load_u32_le(hint.value.view_of(), 0)
+}
+
+/// Following WM_TRANSIENT_FOR from `from` reaches `window` or goes in circles.
+pub fn loops_back(mut d: Display, from: u32, window: u32) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let seen = Vec.new<u32>()
+    seen.push(window)
+    let at = from
+    while at > 1 && at != d.root {
+        if seen.contains(at) || seen.len() >= MAX_CHAIN { return true }
+        seen.push(at)
+        at = transient_for(mut d, at)?
+    }
+    false
+}
+
+/// What a popup belongs to: the windows WM_TRANSIENT_FOR leads through, popups
+/// first, ending at the first ordinary one. Each is on screen and made by the
+/// popup's process. Empty when no ordinary window is reached.
+pub fn owner_chain(mut d: Display, res: u8, window: u32) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
+    let chain = Vec.new<u32>()
+    let .Some(pid) = owner_pid(mut d, res, window)? else { return chain }
+    let at = window
+    while chain.len() < MAX_CHAIN {
+        at = transient_for(mut d, at)?
+        if at <= 1 || at == d.root || at == window || chain.contains(at) { break }
+        let .Some(attrs) = get_window_attributes(mut d, at)? else { break }
+        // InputOutput and viewable.
+        if attrs.class != 1u16 || attrs.map_state != 2u8 || owner_pid(mut d, res, at)? != .Some(pid) { break }
+        chain.push(at)
+        if attrs.override_redirect == 0u8 { return chain }
+    }
+    chain.clear()
+    chain
 }
 
 /// The instance half of WM_CLASS.

@@ -109,14 +109,22 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     let res: u8 = 0
     let pid: u32 = 0
     if popup {
-        res = x11.start_res(mut d)?
-        pid = x11.owner_pid(mut d, res, window)? ?? 0
+        // Without XRes 1.2 a popup belongs to no process and takes no keys.
+        res = x11.start_res(mut d) catch {
+            x11.Unavailable { .. } => 0u8
+        }
+        if res != 0 { pid = x11.owner_pid(mut d, res, window)? ?? 0 }
     }
     Injector { window: window, popup: popup, res: res, pid: pid, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
     i.keys.len() > 0 || i.buttons.len() > 0
+}
+
+/// A popup gets no FocusOut, so what it holds has to be looked after by asking.
+pub fn Injector.holding_popup(i: Injector) -> bool {
+    i.popup && i.holding()
 }
 
 pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
@@ -185,12 +193,31 @@ pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.
     }
 }
 
-/// Keyboard focus is on the window or inside it: toolkits such as GTK focus a
-/// child of their window. A window that vanishes during the walk does not count.
+/// Keyboard focus is on the window or inside it.
 priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let windows = Vec.new<u32>()
+    windows.push(i.window)
+    focus_within(mut d, windows)?
+}
+
+/// Keys reach the window. A popup leaves the focus on the window that opened
+/// it, so for one the focus may be in what WM_TRANSIENT_FOR says it belongs to:
+/// the menus it came from and their ordinary window. Another window of the same
+/// process, such as a password dialog, is not typed into.
+priv fn Injector.may_type(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    if i.has_focus(mut d)? { return true }
+    if i.pid == 0 { return false }
+    let chain = x11.owner_chain(mut d, i.res, i.window)?
+    !chain.is_empty() && focus_within(mut d, chain)?
+}
+
+/// Keyboard focus is on one of `windows` or inside it: toolkits such as GTK
+/// focus a child of their window. A window that vanishes during the walk does
+/// not count.
+priv fn focus_within(mut d: x11.Display, windows: Vec<u32>) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
     let at = x11.get_input_focus(mut d)?
     let depth: u64 = 0
-    while at != i.window {
+    while !windows.contains(at) {
         // 0 is None and 1 is PointerRoot.
         if at <= 1 || at == d.root || depth >= MAX_DEPTH { return false }
         let .Some(parent) = x11.parent_window(mut d, at)? else { return false }
@@ -198,17 +225,6 @@ priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.
         depth += 1
     }
     true
-}
-
-/// Keys reach the window. A popup leaves the focus on the window that opened
-/// it, so for one the focus may be anywhere in its own process, as the server
-/// reports it. An ordinary window needs the focus itself, or typing in one
-/// document could reach another.
-priv fn Injector.may_type(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
-    if i.has_focus(mut d)? { return true }
-    if i.pid == 0 { return false }
-    let at = x11.get_input_focus(mut d)?
-    at > 1 && at != d.root && x11.owner_pid(mut d, i.res, at)? == .Some(i.pid)
 }
 
 /// What has to happen before the server grab. False when nothing is left to do.

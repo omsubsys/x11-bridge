@@ -386,6 +386,7 @@ priv fn focus_out(mut d: x11.Display, mut injector: inject.Injector, event: [u8]
 /// is drawing, and keys must not stay held until the last of those.
 priv fn heed_focus(mut d: x11.Display, mut injector: inject.Injector) needs { std.os.Libc } fails { x11.Unavailable } {
     if !injector.holding() { return }
+    if injector.holding_popup() { injector.check_focus(mut d)? }
     let _ = x11.poll_events(mut d)?
     let events = x11.take_events(mut d)
     for event in events.view_of() {
@@ -585,8 +586,9 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         }
         // Looking at the focus waits for the server, so not between the writes
         // of a frame: a large one takes hundreds. A consumer that has stopped
-        // reading must not stop the looking.
-        if !s.closing && (s.out.len() == 0 || now >= moved + STALL_NS) && now >= focus_due {
+        // reading must not stop the looking, and nor must a frame while a popup
+        // holds something, as no event tells of its focus.
+        if !s.closing && (s.out.len() == 0 || now >= moved + STALL_NS || injector.holding_popup()) && now >= focus_due {
             focus_due = now + FOCUS_NS
             injector.check_focus(mut d)?
         }

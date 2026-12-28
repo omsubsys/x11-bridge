@@ -260,6 +260,12 @@ pub fn translate_to_root(mut d: Display, window: u32, x: i16, y: i16) -> Locatio
 
 /// Translate coordinates from one window to another.
 pub fn translate(mut d: Display, window: u32, into: u32, x: i16, y: i16) -> Location needs { std.os.Libc } fails { Unavailable } {
+    let .Some(found) = try_translate(mut d, window, into, x, y)? else { fail Unavailable {} }
+    found
+}
+
+/// `translate`, with `.None` when the server refuses, as for a window that has gone.
+pub fn try_translate(mut d: Display, window: u32, into: u32, x: i16, y: i16) -> Option<Location> needs { std.os.Libc } fails { Unavailable } {
     let packet = std.bytes.Bytes.with_capacity(16)
     packet.push_byte(40)
     packet.push_byte(0)
@@ -268,17 +274,17 @@ pub fn translate(mut d: Display, window: u32, into: u32, x: i16, y: i16) -> Loca
     packet.push_u32_le(into)
     packet.push_u16_le(x.to_u16())
     packet.push_u16_le(y.to_u16())
-    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    let .Some(reply) = call(mut d, packet)? else { return .None }
     let view = reply.view_of()
     if view.len() < 32 {
         fail Unavailable {}
     }
-    Location {
+    .Some(Location {
         same_screen: view[1] != 0
         child: std.bytes.load_u32_le(view, 8)
         x: std.bytes.load_u16_le(view, 12).to_i16()
         y: std.bytes.load_u16_le(view, 14).to_i16()
-    }
+    })
 }
 
 /// What a key press needs to know about the keyboard.

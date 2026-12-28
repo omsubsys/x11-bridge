@@ -75,13 +75,16 @@ payload is 13 bytes, little-endian:
 | 9 | u32 | XID of the parent, as desktop operations print it, or 0 |
 
 The parent is `WM_TRANSIENT_FOR` when that names a window on screen of the same
-process, and otherwise for a popup the focused window of its process. With
+process without going in circles, and otherwise for a popup the focused window
+of its process. With
 parent 0, `x` and `y` are relative to the screen.
 
-A popup leaves the focus where it was, so its stream takes keys while the focus
-is in any window of the same process, as the X server reports it. A focus loss
-there is noticed within about 10 ms, not from an event. A `Resize` of a popup is
-ignored.
+A popup leaves the focus where it was. Its stream takes keys only while the
+focus is in a window that `WM_TRANSIENT_FOR` leads to from the popup: the menus
+it came from and the first ordinary window, all on screen and made by the same
+process, as the X server reports it. A popup without that hint, or on a server
+without XRes 1.2, takes no keys. A focus loss is noticed within about 10 ms, by
+asking. A `Resize` of a popup is ignored.
 
 ### Input limitations
 

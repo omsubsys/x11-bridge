@@ -252,7 +252,7 @@ def packet(kind, generation, window, payload=b""):
 class Stream:
     """A consumer driving the agent's selected-window transport."""
 
-    def __init__(self, env, xid, allow_input=False, command=None):
+    def __init__(self, env, xid, allow_input=False, command=None, place=PLACE):
         self.process = subprocess.Popen(
             command or [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)]
             + (["--allow-input"] if allow_input else []),
@@ -260,7 +260,7 @@ class Stream:
         )
         self.pending = b""
         kind, self.generation, window, payload = self.read()
-        offered = struct.pack("<I", (CONTROL if allow_input else VIEW) | PLACE)
+        offered = struct.pack("<I", (CONTROL if allow_input else VIEW) | place)
         assert (kind, window, payload) == (HELLO, 0, offered), "bad stream handshake"
 
     def send(self, kind, window=1, payload=b"", generation=None):
@@ -659,8 +659,10 @@ class GrabCounter:
     it has the extension XWayland names itself with. `before_grab` runs while a
     grab is on its way to the server. The requests are kept in `requests`."""
 
-    def __init__(self, env, number=98, xwayland=False, before_grab=None):
+    def __init__(self, env, number=98, xwayland=False, before_grab=None, hidden=None):
         self.xwayland = xwayland
+        # An extension the server is to seem to lack.
+        self.hidden = hidden
         # Run once, when the next image has been read but not yet delivered.
         self.after_image, self.image_asked = None, False
         self.before_grab = before_grab
@@ -718,6 +720,8 @@ class GrabCounter:
                     if self.before_grab:
                         self.before_grab()
                 pending = pending[size:]
+            if self.hidden:
+                data = data.replace(self.hidden, self.hidden[:-1] + b"?")
             if self.xwayland:
                 # Ask about an extension the server does have, at the same length.
                 data = data.replace(b"\x08\0\0\0XWAYLAND", b"\x06\0\0\0XFIXES\0\0")
@@ -876,6 +880,194 @@ def check_unmapped_keys(env, work):
     settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(last.xid)], env=env, timeout=5,
                                   stderr=subprocess.DEVNULL).returncode == 0, "the window manager did not catch up")
     last.stop()
+
+
+# One process: two ordinary windows, and popups that belong to the first in
+# various ways. It prints their ids.
+POPUPS = """
+import ctypes as c, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+made = {}
+
+def window(name, width, height, left, popup=False):
+    w = c.c_ulong(x.XCreateSimpleWindow(d, root, left, 40, width, height, 0, c.c_ulong(0), c.c_ulong(0)))
+    if popup:
+        attributes = (c.c_long * 15)()
+        attributes[11] = 1
+        x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+    x.XStoreName(d, w, name.encode())
+    made[name] = w
+
+def belongs(name, to):
+    x.XSetTransientForHint(d, made[name], made[to])
+
+window("parent", 300, 200, 10)
+window("sibling", 200, 200, 330)
+window("menu", 100, 80, 20, True)
+window("submenu", 100, 80, 130, True)
+window("orphan", 100, 80, 240, True)
+window("first", 100, 80, 350, True)
+window("second", 100, 80, 460, True)
+window("large", 900, 700, 50, True)
+window("doomed", 100, 80, 570, True)
+window("holder", 200, 100, 700)
+for name, to in (("menu", "parent"), ("submenu", "menu"), ("first", "second"), ("second", "first"),
+                 ("large", "parent"), ("doomed", "holder")):
+    belongs(name, to)
+for w in made.values():
+    x.XMapRaised(d, w)
+x.XSync(d, 0)
+print(" ".join(f"{name}={w.value}" for name, w in made.items()), flush=True)
+time.sleep(120)
+"""
+
+
+def check_popup_keys(env, work):
+    """A popup's stream types only into what the popup belongs to."""
+    app = subprocess.Popen([sys.executable, "-I", "-c", POPUPS], env=env, stdout=subprocess.PIPE, text=True)
+    ids = {name: int(xid) for name, xid in (part.split("=") for part in app.stdout.readline().split())}
+    stranger = Events(env, work, "blood-stranger", "150x100+850+10")
+    proxies, streams = [], []
+
+    def focus(xid):
+        settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, timeout=5,
+                                      stderr=subprocess.DEVNULL).returncode == 0, "could not focus")
+
+    def open_stream(name, proxy=None, place=PLACE):
+        stream = Stream(env, ids[name], allow_input=True, place=place, command=[
+            BLOOD_AGENT, "--display", proxy.display if proxy else DISPLAY,
+            "--window", str(ids[name]), "--allow-input"])
+        streams.append(stream)
+        return stream
+
+    def start(name, **options):
+        stream = open_stream(name, **options)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream
+
+    def down():
+        return keys_down(env) != "[]"
+
+    def accepted(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        settle(down, f"no key {why}")
+        stream.send(INPUT, payload=key(0x61, 0))
+        settle(lambda: not down(), "the key stayed down")
+
+    def refused(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        time.sleep(0.5)
+        assert not down(), f"a key was typed {why}"
+        assert stream.process.poll() is None, f"the stream ended {why}"
+        stream.send(INPUT, payload=key(0x61, 0))
+
+    def hold(stream):
+        focus(ids["parent"])
+        stream.send(INPUT, payload=key(0x61, 1))
+        settle(down, "the key was not pressed")
+
+    try:
+        menu, submenu = start("menu"), start("submenu")
+        focus(ids["parent"])
+        accepted(menu, "with the focus on the menu's window")
+        accepted(submenu, "through a submenu's chain")
+        focus(ids["sibling"])
+        refused(menu, "into another window of the same process")
+        refused(submenu, "from a submenu into another window")
+        focus(stranger.xid)
+        refused(menu, "into another process")
+        focus(ids["parent"])
+        for name, why in (("orphan", "from a popup with no parent"), ("first", "through a cycle of hints")):
+            refused(start(name), why)
+        print("a popup types only into the window it belongs to")
+
+        hold(menu)
+        focus(ids["sibling"])
+        settle(lambda: not down(), "focus loss did not release a popup's key")
+        hold(menu)
+        focus(stranger.xid)
+        settle(lambda: not down(), "focus on another process did not release a popup's key")
+        hold(submenu)
+        subprocess.run(["xdotool", "windowunmap", "--sync", str(ids["submenu"])], env=env, check=True, timeout=5)
+        settle(lambda: not down(), "unmapping did not release a popup's key")
+
+        large = start("large")
+        hold(large)
+        while not large.quiet():
+            large.read()
+        repaint(env, ids["large"], 0xff0000)
+        assert large.fill(32, time.monotonic() + 5), "no frame"
+        fd, size = large.process.stdout.fileno(), 900 * 700 * 4
+        probe = subprocess.Popen([sys.executable, "-I", "-c", (
+            "import ctypes as c, time; x=c.CDLL('libX11.so.6'); x.XOpenDisplay.restype=c.c_void_p; "
+            "d=c.c_void_p(x.XOpenDisplay(None)); k=(c.c_ubyte*32)(); print('ready', flush=True)\n"
+            "while x.XQueryKeymap(d,k) and any(k): time.sleep(0.005)\n"
+            "print('up', flush=True)")], env=env, stdout=subprocess.PIPE)
+
+        def read_until_line():
+            # Slowly enough to look, fast enough never to seem stalled, and
+            # without a pause in which it would.
+            deadline = time.monotonic() + 8
+            while not select.select([probe.stdout], [], [], 0.02)[0]:
+                assert time.monotonic() < deadline, "a popup's key stayed down during a frame"
+                if select.select([fd], [], [], 0)[0]:
+                    large.pending += os.read(fd, 32768)
+            return os.read(probe.stdout.fileno(), 64)
+
+        assert read_until_line().startswith(b"ready")
+        moving = subprocess.Popen(["xdotool", "windowfocus", str(ids["sibling"])], env=env)
+        assert read_until_line() == b"up\n"
+        assert moving.wait(timeout=5) == 0
+        probe.wait(timeout=5)
+        # Well short of the end: what the pipe holds is not yet read either.
+        assert len(large.pending) < size // 2, f"the key came up only after {len(large.pending)} of {size} bytes"
+        print("what a popup holds is released on unmap and focus loss, also during a frame")
+
+        # No XRes: the stream works, and takes no keys.
+        proxies.append(GrabCounter(env, 92, hidden=b"X-Resource"))
+        focus(ids["parent"])
+        refused(start("menu", proxy=proxies[-1], place=0), "without XRes")
+        print("a popup attaches without XRes")
+
+        # The parent goes between the checks and the measuring.
+        def destroy(name):
+            server_query(env, f"x.XDestroyWindow(d,c.c_ulong({ids[name]})); x.XSync(d,0)")
+
+        for name, gone in (("doomed", "holder"), ("orphan", "orphan")):
+            proxies.append(GrabCounter(env, 91 if name == "doomed" else 90))
+            proxy = proxies[-1]
+            stream = open_stream(name, proxy=proxy)
+            if gone == name:
+                proxy.hooks[40] = lambda: destroy(gone)
+                stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+                stream.until(lambda p: p[0] == DESTROY)
+                assert stream.process.wait(timeout=10) == 0, stream.process.stderr.read()
+            else:
+                proxy.hooks[40] = lambda: proxy.hooks.__setitem__(40, lambda: destroy(gone))
+                stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+                first = stream.read()
+                assert first[0] == PLACE_MESSAGE and placement(first)[3] == 0, first[:3]
+                stream.frame()
+        print("a window or parent that goes while it is placed ends nothing wrongly")
+
+        stream = open_stream("first")
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+        first = stream.read()
+        assert placement(first)[3] not in (ids["first"], ids["second"]), placement(first)
+    finally:
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.process.kill()
+        for proxy in proxies:
+            proxy.close()
+        stranger.stop()
+        app.kill()
+        app.wait(timeout=5)
 
 
 def check_release_paths(env, spawn, work):
@@ -4343,6 +4535,7 @@ def main():
         check_race_limit(env, spawn)
         check_slow_refusals(env, spawn)
         check_input(env, spawn, work)
+        check_popup_keys(env, work)
         check_unmapped_keys(env, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
