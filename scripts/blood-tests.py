@@ -3210,11 +3210,18 @@ def check_hintless_popups(env, work, home, entry, app):
         # A click on an unfocused window focuses it and opens its menu at once,
         # from no focus at all or from the root.
         top = int(server_query(env, "print(x.XDefaultRootWindow(d))"))
-        for nowhere in (0, top):
-            command(f"unfocus {nowhere}")
-            time.sleep(0.5)
-            clicked, _ = attach(popup("MENU", "focused-popup"))
-            accepted(clicked, f"just after the focus came from {nowhere:#x}")
+        # Openbox would give the focus back before the click could.
+        subprocess.run(["pkill", "-STOP", "-x", "openbox"], check=True, timeout=5)
+        try:
+            for nowhere in (0, top):
+                command(f"unfocus {nowhere}")
+                time.sleep(0.5)
+                assert int(server_query(env, "w=c.c_ulong(); r=c.c_int(); "
+                    "x.XGetInputFocus(d,c.byref(w),c.byref(r)); print(w.value)")) == nowhere
+                clicked, _ = attach(popup("MENU", "focused-popup"))
+                accepted(clicked, f"just after the focus came from {nowhere:#x}")
+        finally:
+            subprocess.run(["pkill", "-CONT", "-x", "openbox"], check=True, timeout=5)
 
         # Another application's watcher leaves this one's records alone, both
         # when it starts and when it is slow to see a popup go and come back.
