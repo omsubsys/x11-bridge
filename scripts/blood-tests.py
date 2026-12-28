@@ -3115,9 +3115,61 @@ def check_menu_keys(env, work, home, entry, app, token):
         tap(deeper, 0xff54)
         tap(deeper, 0xff0d)
         logged("chose Deeper")
+
+        def viewable(xid):
+            found = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+            return "IsViewable" in found
+
+        def shown(open_menu, open_submenu):
+            settle(lambda: (viewable(menu), viewable(submenu)) == (open_menu, open_submenu),
+                   f"expected the menus to be {open_menu}, {open_submenu}")
+
+        def pixels(stream):
+            return stream.until(lambda p: p[0] == FRAME and p[3][8:])
+
+        def hover(stream, part):
+            # A hand moves in steps; GTK may ignore a single jump.
+            for x in (size[0] // 4, size[0] // 3, size[0] // 2):
+                stream.send(INPUT, payload=motion(x, size[1] * part // 4))
+                time.sleep(0.1)
+
+        shown(False, False)
+        focus(main)
+        tap(document, 0xffc7)
+        shown(True, False)
+        before = pixels(popup)
+        # The second of two items has the submenu.
+        hover(popup, 3)
+        shown(True, True)
+        settle(lambda: pixels(popup) != before, "hovering highlighted nothing")
+        print("hovering highlights a menu item and opens a submenu")
+
+        # One Escape is one key press to the guest; GTK closes the whole chain.
+        tap(popup, 0xff53)
+        counter = GrabCounter(env, 89)
+        try:
+            escape = Stream(env, submenu, allow_input=True, command=[
+                BLOOD_AGENT, "--display", counter.display, "--window", str(submenu), "--allow-input"])
+            streams.append(escape)
+            escape.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            escape.frame()
+            tap(escape, 0xff1b)
+            shown(False, False)
+            assert escape.close() == 0
+        finally:
+            counter.close()
+        typed = [r[4] for r in counter.requests if len(r) == 36 and r[1] == 2 and r[4] in (2, 3)]
+        assert typed == [2, 3], f"one Escape went out as {typed}"
+        for name in ("F10", "Down", "Down", "Right"):
+            subprocess.run(["xdotool", "key", name], env=env, check=True, timeout=5)
+        shown(True, True)
+        subprocess.run(["xdotool", "key", "Escape"], env=env, check=True, timeout=5)
+        shown(False, False)
+        print("one Escape reaches the guest once, and GTK closes a submenu with its menu")
         print("a GTK menu and submenu are placed, keep their size and take keys")
         for stream in streams:
-            stream.close()
+            if stream.process.poll() is None:
+                stream.close()
     finally:
         for stream in streams:
             if stream.process.poll() is None:

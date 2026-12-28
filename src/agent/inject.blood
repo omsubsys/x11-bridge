@@ -281,7 +281,12 @@ priv fn pause(ms: i32) needs { std.os.Libc } {
 /// before it. Closing the connection drops the grab.
 pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     let focused = i.has_focus(mut d)?
-    let refused = if input is .Key { .. } { !focused && !i.may_type(mut d)? } else { !focused && !i.desktop }
+    // A popup's motion is judged below, by the same rule as its keys.
+    let refused = if input is .Key { .. } {
+        !focused && !i.may_type(mut d)?
+    } else {
+        !focused && !i.desktop && !(i.popup && input is .Motion { .. })
+    }
     if refused {
         i.lose_focus(mut d)?
         return
@@ -296,7 +301,13 @@ pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protoc
         return
     }
     match input {
-        .Motion { x, y } => if i.desktop {
+        .Motion { x, y } => if i.popup {
+            if i.desktop { i.at = .Some(Point { x: x, y: y }) }
+            // Menus highlight, and open submenus, under a pointer that hovers.
+            if (i.desktop && i.buttons.len() > 0) || i.may_type(mut d)? {
+                let _ = i.move_onto_window(mut d, geometry, Point { x: x, y: y })?
+            }
+        } else if i.desktop {
             i.at = .Some(Point { x: x, y: y })
             // Hovering must not move the real pointer over other windows.
             if focused || i.buttons.len() > 0 {

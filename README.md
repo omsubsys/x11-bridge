@@ -84,7 +84,8 @@ focus is in a window that `WM_TRANSIENT_FOR` leads to from the popup: the menus
 it came from and the first ordinary window, all on screen and made by the same
 process, as the X server reports it. A popup without that hint, or on a server
 without XRes 1.2, takes no keys. A focus loss is noticed within about 10 ms, by
-asking. A `Resize` of a popup is ignored.
+asking. The pointer hovers over a popup under the same rule as its keys, and only
+at a point of it that nothing covers. A `Resize` of a popup is ignored.
 
 ### Input limitations
 
