@@ -118,7 +118,14 @@ def menu_shown(*_):
     def measured():
         record("items", **{n: centre(i) for n, i in items})
         rows = {n: (i.get_allocation().y, i.get_allocation().height) for n, i in items}
-        record("menulayout", rows=rows, window=list(origin(menu)) + [menu.get_window().get_height()])
+        _, natural = menu.get_preferred_size()
+        screen = menu.get_screen()
+        area = screen.get_display().get_monitor_at_window(menu.get_window()).get_workarea()
+        settings = Gtk.Settings.get_default()
+        record("menulayout", rows=rows, window=list(origin(menu)) + [menu.get_window().get_height()],
+               natural=[natural.width, natural.height], bin=[list(origin(items[0][1])), items[0][1].get_window().get_height()],
+               workarea=[area.x, area.y, area.width, area.height], scale=menu.get_scale_factor(),
+               dpi=settings.props.gtk_xft_dpi, font=settings.props.gtk_font_name)
 
     GLib.timeout_add(200, measured)
 

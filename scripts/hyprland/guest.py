@@ -848,6 +848,10 @@ def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
     for name in ("first", "first"):
         menu.motion(*inside(menu, name), pause=0.2)
     picture = menu.frame[2]
+    time.sleep(1)
+    print("     DIAG layout", app.records("menulayout")[-1], "items", app.records("items")[-1], "menu", geometry(xid),
+          "window", geometry(app.xid), "frame", menu.frame[0], menu.frame[1],
+          base64.b64encode(zlib.compress(menu.frame[2])).decode(), flush=True)
     seen = []
     for name in ("second", "third"):
         menu.motion(*inside(menu, name), pause=0.2)
