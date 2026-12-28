@@ -30,8 +30,11 @@ DATA = os.environ["XDG_DATA_HOME"]
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
 CONTROL = 1 | 2 | 4 | 8
 NATIVE_CONTROL = 1 | 2 | 4  # the Wayland agent has no clipboard
+# The X11 agent also offers placement; a consumer that does not ask sees no Place.
+PLACE, PLACE_MESSAGE = 16, 11
 BLUE, BROWN = (0x33, 0x66, 0x99), (0x99, 0x66, 0x33)
 SHIFT, CONTROL_L, RETURN = 0xFFE1, 0xFFE3, 0xFF0D
+UP, ESCAPE = 0xFF52, 0xFF1B
 
 CHECKS, MATRIX = [], []
 
@@ -209,18 +212,20 @@ def install_entries():
 class Stream:
     """A consumer of the selected-window transport."""
 
-    def __init__(self, args, control=CONTROL, env=None):
+    def __init__(self, args, control=CONTROL, env=None, place=False):
         self.process = subprocess.Popen([AGENT, *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.kinds, self.titles, self.frame, self.generation, self.frames = [], [], None, None, 0
         self.said, self.native = [], control == NATIVE_CONTROL
+        self.places = []
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
         self.listener = threading.Thread(target=lambda: self.said.extend(self.process.stderr), daemon=True)
         self.listener.start()
         until(lambda: self.generation or self.process.poll() is not None, "the agent's hello")
         assert self.generation, self.error()
-        assert self.offered == control, f"offered capabilities {self.offered}"
-        self.send(HELLO, struct.pack("<I", control), window=0)
+        offered = control if self.native else control | PLACE
+        assert self.offered == offered, f"offered capabilities {self.offered}"
+        self.send(HELLO, struct.pack("<I", control | (PLACE if place else 0)), window=0)
         until(lambda: self.frame or self.process.poll() is not None, "a first frame")
         assert self.frame, self.error()
 
@@ -233,6 +238,9 @@ class Stream:
             if kind == HELLO:
                 self.offered = struct.unpack("<I", payload)[0]
                 self.generation = generation
+            elif kind == PLACE_MESSAGE:
+                # Popup, x, y, parent.
+                self.places.append(struct.unpack("<BiiI", payload))
             elif kind == WINDOW:
                 self.titles.append(payload[8:].decode())
             elif kind == FRAME:
@@ -400,8 +408,8 @@ class App:
     def size(self):
         return geometry(self.xid)[2:]
 
-    def attach(self, xid=None):
-        stream = Stream(["--desktop", "attach-app", self.token, str(xid or self.xid), self.entry])
+    def attach(self, xid=None, place=False):
+        stream = Stream(["--desktop", "attach-app", self.token, str(xid or self.xid), self.entry], place=place)
         self.desk.streams.append(stream)
         return stream
 
@@ -794,6 +802,83 @@ def menu_through_the_parent_window_known_behaviour(desk):
     stream.alive()
     time.sleep(0.3)  # nothing should be chosen, so there is nothing to wait for
     assert not app.records("menu"), f"chosen through the parent window after all: {app.records('menu')}"
+
+
+def viewable(xid):
+    return "IsViewable" in output("xwininfo", "-id", str(xid))
+
+
+@everywhere
+def gtk_menu_is_placed_and_takes_hover_and_keys(desk):
+    other = desk.open("xterm-test.desktop")
+    app = desk.open("gtktest.desktop")
+    stream = app.attach(place=True)
+    focus(app.client)
+    assert [(p[0], p[3]) for p in stream.places[:1]] == [(0, 0)], stream.places
+
+    def open_menu():
+        before = len(app.records("items"))
+        stream.click(*app.layout()["menu"])
+        until(lambda: len(app.records("items")) > before, "the menu to open", 4)
+        xid = until(lambda: app.announced[1:], "the menu window to be announced", 4)[0]
+        until(lambda: viewable(xid), "the menu to be shown", 4)
+        menu = app.attach(xid, place=True)
+        offset = tuple(a - b for a, b in zip(geometry(xid)[:2], geometry(app.xid)[:2]))
+        until(lambda: menu.places and menu.places[-1] == (1, *offset, app.xid),
+              f"the menu placed at {offset} of {app.xid}, got {menu.places}", 4)
+        return xid, menu
+
+    def closed_and_typing_returns(xid, letter):
+        until(lambda: not viewable(xid), "the menu to close", 4)
+        before = len(app.records("keypress"))
+        stream.tap(ord(letter))
+        until(lambda: any(r["keyval"] == ord(letter) for r in app.records("keypress")[before:]),
+              f"typing after the menu closed; X focus {x_focus()!r}", 4)
+
+    def inside(menu, name):
+        # Where the item is, by what Place says of the menu.
+        _, x, y, _ = menu.places[-1]
+        item = app.records("items")[-1][name]
+        return item[0] - x, item[1] - y
+
+    xid, menu = open_menu()
+    picture = menu.frame[2]
+    menu.motion(*inside(menu, "third"))
+    until(lambda: menu.frame[2] != picture, "hovering to highlight an item", 4)
+    menu.tap(UP)
+    menu.tap(RETURN)
+    chosen = until(lambda: app.records("menu"), f"Enter to choose; X focus {x_focus()!r}; {menu.error()}", 4)
+    assert chosen[-1]["item"] == "second", chosen
+    closed_and_typing_returns(xid, "k")
+
+    xid, menu = open_menu()
+    menu.tap(ESCAPE)
+    closed_and_typing_returns(xid, "j")
+
+    xid, menu = open_menu()
+    focus(other.client)
+    print(f"     the menu stays open as another application takes focus: {viewable(xid)}")
+    before = len(app.records("menu")), len(app.records("keypress"))
+    menu.type("zz\r")
+    menu.alive()
+    time.sleep(0.3)  # nothing should arrive, so there is nothing to wait for
+    assert (len(app.records("menu")), len(app.records("keypress"))) == before, app.records()[-4:]
+    typed = other.log().split(b"\n", 1)[1]
+    assert b"z" not in typed, f"a menu's keys reached another application: {typed!r}"
+
+
+@check
+def a_consumer_without_placement_sees_none(desk):
+    app = desk.open("gtktest.desktop")
+    stream = app.attach()
+    focus(app.client)
+    stream.click(*app.layout()["menu"])
+    xid = until(lambda: app.announced[1:], "the menu window to be announced", 4)[0]
+    menu = app.attach(xid)
+    window_action("float", app.client, ", action = 'set'")
+    time.sleep(0.5)
+    for consumer in (stream, menu):
+        assert PLACE_MESSAGE not in consumer.kinds, consumer.kinds
 
 
 def refuses_keys(desk, unrelated):
