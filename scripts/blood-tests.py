@@ -4257,6 +4257,72 @@ exec env -i DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \\
 """
 
 
+# Detaches, so that its parent is gone, then keeps none of its environment, as
+# Chromium's browser process does by overwriting it.
+DETACHED = """import os, sys
+if os.fork():
+    os._exit(0)
+keep = {name: os.environ[name] for name in ("DISPLAY", "XAUTHORITY")}
+os.execve("/usr/bin/xterm", ["xterm", "-title", sys.argv[1], "-e", "sleep", "600"], keep)
+"""
+
+
+def check_detached(env, work):
+    home = Path(work, "detached")
+    apps = home / "data/applications"
+    apps.mkdir(parents=True)
+    (home / "app.py").write_text(DETACHED)
+    for name in ("one", "two"):
+        (apps / f"{name}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName={name}\nExec=python3 {home / 'app.py'} detached-{name}\n")
+    env = dict(env, XDG_DATA_HOME=str(home / "data"), XDG_DATA_DIRS="/nowhere")
+    one, two = "4" * 32, "5" * 32
+
+    def attached(token, xid):
+        stream = Stream(env, xid, allow_input=True, command=[BLOOD_AGENT, "--desktop", "attach", token, str(xid)])
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream.close() == 0
+
+    def refused(token, xid):
+        return subprocess.run([BLOOD_AGENT, "--desktop", "attach", token, str(xid)],
+                              env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20).returncode != 0
+
+    def keepers():
+        found = []
+        for path in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                if b"\0--keep\0" in path.read_bytes():
+                    found.append(path.parent.name)
+            except OSError:
+                pass
+        return found
+
+    stranger = subprocess.Popen(["xterm", "-title", "unrelated", "-e", "sleep", "600"], env=env)
+    try:
+        first = Watch(env, "launch", one, "one.desktop")
+        xid = first.window()
+        assert xid and xid == wait_for_title(env, "detached-one"), "detached window not reported"
+        second = Watch(env, "launch", two, "two.desktop")
+        other = second.window()
+        assert other and other == wait_for_title(env, "detached-two"), "second launch not reported"
+        assert attached(one, xid)
+        assert refused(one, other), "another launch's window was attached"
+        assert refused(two, xid), "another launch's window was attached"
+        assert refused(one, wait_for_title(env, "unrelated")), "an unrelated window was attached"
+        assert first.window(timeout=1) is None, "an unrelated window was reported"
+        # Hanging up leaves the applications and their keepers running.
+        assert first.finish()[0] == 0 and second.finish()[0] == 0
+        assert len(keepers()) == 2 and attached(one, xid), keepers()
+        for window in (xid, other):
+            subprocess.run(["xkill", "-id", str(window)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
+        settle(lambda: not keepers(), "a keeper outlived its application")
+    finally:
+        stranger.terminate()
+        stranger.wait(timeout=5)
+    print("a detached application that drops its environment is still recognised")
+
+
 def check_app_owners(env, work):
     home = Path(work, "owners")
     tools, apps, real = home / "tools", home / "data/applications", home / "real"
@@ -4829,6 +4895,7 @@ def main():
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
         check_hyprland(env, work)
+        check_detached(env, work)
         check_app_owners(env, work)
         check_launching(env, work)
         check_wayland(env, work)

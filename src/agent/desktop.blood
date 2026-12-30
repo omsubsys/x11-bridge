@@ -8,7 +8,7 @@ const FIRST_WINDOW_NS: u64 = 20_000_000_000
 const LAST_WINDOW_NS: u64 = 3_000_000_000
 const SESSION_NS: u64 = 10_000_000_000
 // Longer than the 25 seconds D-Bus allows an activated application to start.
-const LAUNCH_NS: u64 = 30_000_000_000
+pub const LAUNCH_NS: u64 = 30_000_000_000
 const EINTR: i32 = 4
 const F_SETFD: i32 = 2
 // waitid: one process, only if it has already exited.
@@ -241,7 +241,7 @@ priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Opti
             return .Some(pid)
         }
     }
-    let launch = spawn.run(["gio", "launch", app.path.clone()], env, LAUNCH_NS) catch {
+    let launch = spawn.run_kept(["gio", "launch", app.path.clone()], env) catch {
         std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
     }
     let .Some(started) = launch else {
@@ -260,8 +260,48 @@ priv fn reap(pid: u32) needs { std.sys.ProcSys } {
     }
 }
 
-/// The process inherited this launch's marker.
+/// The process, or one it descends from, carries this launch's marker. A
+/// launch's keeper carries it, so whatever it started is found even after
+/// overwriting its own environment.
 priv fn has_marker(pid: u32, token: str) -> bool needs { std.sys.Fs } {
+    let at = pid
+    let .Some(seen) = lineage(at) else { return false }
+    for _ in 0..64 {
+        if environ_marked(at, token) {
+            // Still the process whose descent was followed.
+            return lineage(at) is .Some(now) && now.1 == seen.1
+        }
+        if seen.0 <= 1 { return false }
+        let .Some(above) = lineage(seen.0) else { return false }
+        // A parent is never younger than its child, and is still its parent. A
+        // process number used again would fail one or the other.
+        if above.1 > seen.1 { return false }
+        let .Some(now) = lineage(at) else { return false }
+        if now != seen { return false }
+        at = seen.0
+        seen = above
+    }
+    false
+}
+
+/// A process's parent and start time.
+priv fn lineage(pid: u32) -> Option<(u32, u64)> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("/proc/$pid/stat") catch { std.sys.IoError { .. } => return .None }
+    parse_stat(std.text.from_utf8_lossy(data.view_of()))
+}
+
+priv fn parse_stat(text: str) -> Option<(u32, u64)> {
+    // The program's name may hold spaces and brackets.
+    let close = std.text.rfind(text, ")") catch { std.NotFound { .. } => return .None }
+    let rest: str = text[close + 1..text.len()].clone()
+    let fields = std.text.split_whitespace(rest)
+    if fields.len() < 20 { return .None }
+    let parent = std.num.parse_u64(fields[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let start = std.num.parse_u64(fields[19]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((parent.to_u32(), start))
+}
+
+priv fn environ_marked(pid: u32, token: str) -> bool needs { std.sys.Fs } {
     let data = std.sys.Fs.read("/proc/$pid/environ") catch { std.sys.IoError { .. } => return false }
     contains_entry(data.view_of(), "$MARKER=$token")
 }
@@ -919,4 +959,10 @@ test "only what Wayland windows need is added to a session with a display" {
     let none = std.bytes.Bytes.new()
     none.push_str("DISPLAY=:0\0")
     assert !import_compositor(mut env, none)
+}
+
+test "a process's parent and start time follow its name" {
+    let line = "7 (a) b) S 3 7 7 0 -1 4 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0"
+    assert parse_stat(line) == .Some((3, 12345))
+    assert parse_stat("7 (a) S 3").is_none()
 }

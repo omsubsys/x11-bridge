@@ -1,0 +1,34 @@
+namespace keeper
+
+// A process that stays above one launch. Orphans of the launch become its
+// children, so they can still be traced to it, whatever they do to their own
+// environment. It carries the launch's mark, which it never overwrites.
+
+const PR_SET_CHILD_SUBREAPER: i32 = 36
+const P_ALL: i32 = 0
+const WEXITED: i32 = 4
+const EINTR: i32 = 4
+
+pub extern service Prctl {
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+}
+
+/// Run `argv`, report how it ended on standard output, then reap whatever it
+/// left behind until nothing is left.
+pub fn run(argv: Vec<str>, timeout_ns: u64) needs { Prctl, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    // Without this, orphans are lost as before; the launch still happens.
+    let _ = try Prctl.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    let ran = spawn.run(argv, spawn.environment(), timeout_ns)?
+    let report: str = if ran is .Some(ok) { if ok { "0" } else { "1" } } else { "t" }
+    std.sys.Stdio.write_out(report)?
+    std.os.close_quiet(move std.os.from_raw(1))
+    loop {
+        let info = std.sys.WaitSigInfo.zero()
+        let _ = std.sys.ProcSys.waitid(P_ALL, 0, mut info, WEXITED) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                return
+            }
+        }
+    }
+}

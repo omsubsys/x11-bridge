@@ -187,7 +187,11 @@ every operation behaves as above.
 `attach-app` replaces itself with the `wayland-bridge-agent` installed in the
 same folder. It needs one that accepts `--pid`.
 
-A window belongs to a launch when its process carries the launch's mark. `open`
+A window belongs to a launch when its process, or one it descends from, carries
+the launch's mark. An application can overwrite its own environment, as
+Chromium does, so an X11 entry started through `gio` runs under a second copy of
+the agent, which adopts what the application detaches and stays until all of it
+has exited. `open`
 also shows one already open window, the most recently focused, when its class is exactly the entry's
 `StartupWMClass` and, unless the class starts with `org.omarchy.`, its program is
 the entry's. An entry with `X-Omarchy-Dock-Click=new` always starts another, as

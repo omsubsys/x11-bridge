@@ -5,5 +5,5 @@ Package {
     deps: [
         Dep { name: "protocol" }
     ]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["prctl"] }
 }
