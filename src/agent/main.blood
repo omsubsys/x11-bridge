@@ -25,9 +25,8 @@ priv fn work() -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, keeper.
         spawn.relay()
         return 0
     }
-    if args.len() > 1 && args[0] == "--keep" {
-        keeper.run(args.slice(1, args.len()), desktop.LAUNCH_NS)?
-        return 0
+    if args.len() > 0 && args[0] == "--keep" {
+        return keeper.run(args.slice(1, args.len()), desktop.LAUNCH_NS)?
     }
     if args.len() > 0 && args[0] == "--desktop" {
         desktop.run(args.slice(1, args.len()))?

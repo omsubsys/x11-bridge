@@ -4475,6 +4475,47 @@ def children_of(pid):
     return found
 
 
+def keep(mode, argv, **options):
+    """Start a keeper as the agent does, with the command in a pipe."""
+    read, write = os.pipe()
+    keeper = subprocess.Popen([BLOOD_AGENT, "--keep", mode, str(read)], pass_fds=(read,), **options)
+    os.close(read)
+    os.write(write, b"".join(arg.encode() + b"\0" for arg in argv))
+    os.close(write)
+    return keeper
+
+
+def refuses_commands(env, home):
+    """--keep takes nothing from the command line or the standard three."""
+    made = home / "made"
+    line = f"touch\0{made}\0".encode()
+    (home / "command").write_bytes(line)
+
+    def refused(args, **options):
+        result = subprocess.run([BLOOD_AGENT, "--keep", *args], env=env, capture_output=True, timeout=10, **options)
+        assert result.returncode == 2 and b"agent's own use" in result.stderr and not result.stdout, (args, result)
+        assert not made.exists(), args
+
+    for args in ([], ["touch", str(made)], ["wait", "touch", str(made)], ["wait"], ["wait", str(home / "command")]):
+        refused(args, stdin=subprocess.DEVNULL)
+    for mode in ("wait", "detach"):
+        for where in ("0", "/proc/self/fd/0", "-1", "99"):
+            refused([mode, where], input=line)
+    for number in ("1", "2"):
+        refused(["wait", number], input=line)
+    # A file, and standard input again under another number.
+    with open(home / "command", "rb") as file:
+        refused(["wait", str(file.fileno())], pass_fds=(file.fileno(),), stdin=subprocess.DEVNULL)
+    read, write = os.pipe()
+    os.write(write, line)
+    os.close(write)
+    copy = os.dup(read)
+    refused(["wait", str(copy)], stdin=read, pass_fds=(copy,))
+    os.close(read)
+    os.close(copy)
+    print("--keep runs no command given to it from outside")
+
+
 def check_keeper(env, work):
     home = Path(work, "keeper")
     home.mkdir()
@@ -4491,9 +4532,10 @@ def check_keeper(env, work):
         if mode is None:
             assert subprocess.run(argv, stdout=subprocess.DEVNULL, timeout=20, **options).returncode == 0
             return None
-        keeper = subprocess.run([BLOOD_AGENT, "--keep", mode, *argv], stdout=subprocess.PIPE, timeout=20, **options)
-        return keeper.stdout
+        keeper = keep(mode, argv, stdout=subprocess.PIPE, **options)
+        return keeper.communicate(timeout=20)[0]
 
+    refuses_commands(env, home)
     seen = {}
     for mode in (None, "wait", "detach"):
         out, status = home / f"seen.{mode}", home / f"status.{mode}"
@@ -4514,8 +4556,8 @@ def check_keeper(env, work):
     assert run("wait", ["false"]) == b"y1"
     print("a kept program sees what a directly started one sees, but for its parent")
 
-    many = subprocess.Popen([BLOOD_AGENT, "--keep", "detach", "python3", "-c", MANY], env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
+    many = keep("detach", ["python3", "-c", MANY], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
     try:
         assert many.stdout.read(2) == b"y0"
         settle(lambda: len(children_of(many.pid)) > 100, "orphans were not adopted")
@@ -4756,17 +4798,28 @@ def check_launching(env, work):
         assert result.returncode == 1 and helper.encode() in result.stderr and b"seconds" in result.stderr, result
         assert limit - 1 < took < limit + 5, (helper, took)
         assert not Path(f"/proc/{(home / (helper + '.pid')).read_text().strip()}").exists(), f"{helper} was left"
-    stand_in("gio", "kill -STOP $PPID\n")
+    # The launcher has started something, then its keeper stops answering.
+    stand_in("gio", f"sleep 600 >/dev/null 2>&1 &\necho $! > {home}/started.pid\nkill -STOP $PPID\nsleep 600\n")
     began = time.monotonic()
     result = subprocess.run([BLOOD_AGENT, "--desktop", "launch", token, "stuck.desktop"], env=env,
                             stdin=subprocess.PIPE, capture_output=True, timeout=60)
     took = time.monotonic() - began
     assert result.returncode == 1 and b"did not answer within 35 seconds" in result.stderr, result
     assert 34 < took < 40, took
-    left = int((home / "gio.pid").read_text())
-    parent = int(Path(f"/proc/{left}/stat").read_text().rsplit(") ", 1)[1].split()[1])
-    assert b"--keep" not in Path(f"/proc/{parent}/cmdline").read_bytes(), "a hung keeper was left"
-    os.kill(left, signal.SIGKILL)
+    assert not alive(int((home / "gio.pid").read_text())), "the hung launcher was left"
+    started = int((home / "started.pid").read_text())
+    assert alive(started), "what the launcher had started was stopped"
+    os.kill(started, signal.SIGKILL)
+    # Neither gio that cannot be run nor a keeper that dies is a time limit.
+    missing = subprocess.run([BLOOD_AGENT, "--desktop", "launch", token, "stuck.desktop"],
+                             env=dict(env, PATH="/nowhere"), stdin=subprocess.PIPE, capture_output=True, timeout=20)
+    assert (missing.returncode, missing.stderr) == (1, b"x11-bridge-agent: cannot start gio\n"), missing
+    stand_in("gio", "kill -KILL $PPID\n")
+    crashed = subprocess.run([BLOOD_AGENT, "--desktop", "launch", token, "stuck.desktop"],
+                             env=env, stdin=subprocess.PIPE, capture_output=True, timeout=20)
+    assert crashed.returncode == 1 and b"ended before gio finished" in crashed.stderr, crashed
+    os.kill(int((home / "gio.pid").read_text()), signal.SIGKILL)
+    print("a hung or dead keeper and a missing gio are reported as such")
     application = int((home / "app.pid").read_text())
     assert alive(application), "the launched application was killed with gio"
     os.kill(application, signal.SIGKILL)

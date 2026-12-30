@@ -2,6 +2,8 @@ namespace spawn
 
 const MAX_OUTPUT: u64 = 1048576
 const SIGKILL: i32 = 9
+const F_SETFD: i32 = 2
+const O_CLOEXEC: i32 = 524288
 
 /// This process's environment as `KEY=VALUE` text. Entries that are not UTF-8
 /// cannot be passed on and are left out.
@@ -128,15 +130,89 @@ priv enum Kept {
     Done { pid: u32, status: u8 }
 }
 
+priv fn close(fd: i32) needs { std.os.Libc } {
+    std.os.close_quiet(move std.os.from_raw(fd))
+}
+
+/// Hand `argv` to a keeper. One that has gone takes nothing, and says so by
+/// reporting nothing.
+priv fn send(fd: i32, argv: Vec<str>) needs { std.os.Libc } {
+    let data = std.bytes.Bytes.new()
+    for arg in argv {
+        data.push_str(arg)
+        data.push_byte(0)
+    }
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.os.Libc.write(fd, data.view_range(at, data.len())) catch { std.os.Errno { .. } => break }
+        if n <= 0i64 { break }
+        at += n.to_u64()
+    }
+}
+
+/// Stop a `gio launch` that a hung keeper is still above: its direct child with
+/// those very arguments. What gio has already started is not touched.
+priv fn stop_launcher(keeper: u32, argv: Vec<str>) needs { std.sys.Fs, std.sys.ProcSys } {
+    if argv.len() != 3 || argv[0] != "gio" || argv[1] != "launch" { return }
+    let processes = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return }
+    for process in processes {
+        let pid = std.num.parse_u64(process.name) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let status = std.sys.Fs.read("/proc/$pid/status") catch { std.sys.IoError { .. } => continue }
+        if !std.text.from_utf8_lossy(status.view_of()).contains("\nPPid:\t$keeper\n") { continue }
+        let line = std.sys.Fs.read("/proc/$pid/cmdline") catch { std.sys.IoError { .. } => continue }
+        if launches(std.text.from_utf8_lossy(line.view_of()), argv[2]) {
+            let _ = std.sys.ProcSys.kill(pid.to_i32(), SIGKILL)
+        }
+    }
+}
+
+/// Whether a command line ends in `gio launch PATH`, behind an interpreter or not.
+priv fn launches(line: str, path: str) -> bool {
+    let words = Vec.new<str>()
+    for word in line.split("\0") { words.push(word.clone()) }
+    let n = words.len()
+    // The last argument is followed by a NUL, so the last word is empty.
+    n >= 4 && (std.path.file_name(words[n - 4]) ?? "") == "gio" && words[n - 3] == "launch" &&
+        words[n - 2] == path && words[n - 1].is_empty()
+}
+
+test "only gio launching the same entry is a hung launcher" {
+    assert launches("gio\0launch\0/a.desktop\0", "/a.desktop")
+    assert launches("/bin/sh\0/t/gio\0launch\0/a.desktop\0", "/a.desktop")
+    assert !launches("gio\0launch\0/b.desktop\0", "/a.desktop")
+    assert !launches("xterm\0launch\0/a.desktop\0", "/a.desktop")
+    assert !launches("app\0", "/a.desktop")
+}
+
 /// Start a keeper, a copy of this program that runs `argv` and stays for as long
 /// as anything from it is running. `env` carries the launch's mark, and standard
 /// error is appended to `errors`, if given.
-priv fn keep(mode: str, argv: Vec<str>, env: Vec<str>, errors: Option<str>, limit_ns: u64) -> Kept needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+priv fn keep(mode: str, argv: Vec<str>, launcher: Vec<str>, env: Vec<str>, errors: Option<str>, limit_ns: u64) -> Kept needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     let path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .Unstarted }
-    let kept: Vec<str> = [path, "--keep", mode.clone()]
-    for arg in argv { kept.push(arg.clone()) }
+    // The command goes to it through a pipe only its reading end of which it
+    // inherits. This process has nothing else to spawn meanwhile.
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut pipe, O_CLOEXEC) catch { std.os.Errno { .. } => return .Unstarted }
+    let inherited = (try std.os.Libc.fcntl(pipe.read, F_SETFD, 0)) is .Ok(_)
+    let descriptor = pipe.read
+    let kept: Vec<str> = [path, "--keep", mode.clone(), "$descriptor"]
     let stderr: std.sys.Stream = if errors is .Some(file) { .File { path: file.clone(), append: true } } else { .Null }
-    let child = start(kept, env, .Capture, move stderr, 0) catch { std.sys.IoError { .. } => return .Unstarted }
+    if !inherited {
+        close(pipe.read)
+        close(pipe.write)
+        return .Unstarted
+    }
+    let child = match try start(kept, env, .Capture, move stderr, 0) {
+        .Ok(started) => started
+        .Err(_) => {
+            close(pipe.read)
+            close(pipe.write)
+            return .Unstarted
+        }
+    }
+    close(pipe.read)
+    send(pipe.write, argv)
+    close(pipe.write)
     let report = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + limit_ns
     let hung = false
@@ -152,6 +228,9 @@ priv fn keep(mode: str, argv: Vec<str>, env: Vec<str>, errors: Option<str>, limi
     }
     let pid = std.sys.IoChild.pid(child)
     if hung || report.len() == 0 {
+        // Only a launcher that is waited for: a detached program is the
+        // application itself, or what it runs under, and is left alone.
+        if hung && mode == "wait" { stop_launcher(pid, launcher) }
         let _ = std.sys.ProcSys.kill(pid.to_i32(), SIGKILL)
         let _ = try std.sys.IoChild.wait(move child)
         return if hung { .Hung } else { .Unstarted }
@@ -177,9 +256,9 @@ pub enum Launched {
 
 /// Run a launcher to completion under a keeper, as `run` does, or `run_logged`
 /// when `errors` is given.
-pub fn run_kept(argv: Vec<str>, env: Vec<str>, timeout_ns: u64, errors: Option<str>) -> Launched needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_kept(argv: Vec<str>, env: Vec<str>, timeout_ns: u64, errors: Option<str>) -> Launched needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let command = if errors.is_some() { relayed(argv)? } else { argv.clone() }
-    match keep("wait", command, env, errors, timeout_ns + KEEPER_SLACK_NS) {
+    match keep("wait", command, argv, env, errors, timeout_ns + KEEPER_SLACK_NS) {
         .Unstarted => {
             std.sys.Stdio.eprintln(ALONE)
             let ran = if errors is .Some(file) { run_logged(argv, env, timeout_ns, file)? } else { run(argv, env, timeout_ns)? }
@@ -202,9 +281,9 @@ pub fn run_kept(argv: Vec<str>, env: Vec<str>, timeout_ns: u64, errors: Option<s
 
 /// Start a program that stays running under a keeper. Returns the process this
 /// one has to reap, or `.None` when the program did not start.
-pub fn detach_kept(argv: Vec<str>, env: Vec<str>, errors: Option<str>) -> Option<u32> needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn detach_kept(argv: Vec<str>, env: Vec<str>, errors: Option<str>) -> Option<u32> needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let command = if errors.is_some() { relayed(argv)? } else { argv.clone() }
-    match keep("detach", command, env, errors, KEEPER_SLACK_NS) {
+    match keep("detach", command, argv, env, errors, KEEPER_SLACK_NS) {
         .Unstarted => {
             std.sys.Stdio.eprintln(ALONE)
             .Some(if errors is .Some(file) { detach_logged(argv, env, file)? } else { detach(argv, env)? })
