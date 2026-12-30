@@ -11,8 +11,8 @@ const SESSION_NS: u64 = 10_000_000_000
 pub const LAUNCH_NS: u64 = 30_000_000_000
 const EINTR: i32 = 4
 const F_SETFD: i32 = 2
-// waitid: one process, only if it has already exited.
-const P_PID: i32 = 1
+// waitid: any child, only if it has already exited.
+const P_ALL: i32 = 0
 const WNOHANG: i32 = 1
 const WEXITED: i32 = 4
 /// Marks every process started by one launch, so its windows can be recognised.
@@ -183,37 +183,41 @@ priv fn explained(reason: str, log: Option<launcher.Log>) -> str needs { std.os.
     "$reason Last message: $line"
 }
 
+/// Fail unless the launcher of a desktop entry succeeded.
+priv fn check_launch(launch: spawn.Launched, log: Option<launcher.Log>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { stream.Stopped } {
+    let reason: str = match launch {
+        .Succeeded => return
+        .Failed => {
+            // Its message goes through the relay, which may still be copying it.
+            if log is .Some(kept) { kept.settle() }
+            fail stream.Stopped { reason: explained("GIO could not launch the desktop entry.", log) }
+        }
+        .TimedOut => "gio launch did not finish within 30 seconds and was stopped. The application may still be starting."
+        .NotRun => "cannot start gio"
+        .KeeperHung => "The process keeping this launch did not answer within 35 seconds and was stopped. The application may still be starting."
+        .KeeperLost => "The process keeping this launch ended before gio finished, so whether the application started is unknown."
+    }
+    fail stream.Stopped { reason: reason }
+}
+
 /// Start a terminal entry. It keeps the desktop's own toolkit settings, since a
 /// terminal is a Wayland window, and what it writes to standard error is kept to
 /// explain a missing window.
-priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { stream.Stopped } {
+priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { stream.Stopped } {
     let env = terminal_environment(token)
     let argv: Vec<str> = ["gio", "launch", app.path.clone()]
     wayland.log = launcher.Log.create(token)
-    let launch = if wayland.log is .Some(log) {
-        let ran = spawn.run_logged(argv, env, LAUNCH_NS, log.path) catch {
-            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
-        }
-        log.unlink()
-        ran
-    } else {
-        spawn.run(argv, env, LAUNCH_NS) catch {
-            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
-        }
+    let errors: Option<str> = if wayland.log is .Some(log) { .Some(log.path.clone()) } else { .None }
+    let launch = spawn.run_kept(argv, env, LAUNCH_NS, errors) catch {
+        std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
     }
-    let .Some(started) = launch else {
-        fail stream.Stopped { reason: "gio launch did not finish within 30 seconds and was stopped. The application may still be starting." }
-    }
-    if !started {
-        // Its message goes through the relay, which may still be copying it.
-        if wayland.log is .Some(log) { log.settle() }
-        fail stream.Stopped { reason: explained("GIO could not launch the desktop entry.", wayland.log) }
-    }
+    if wayland.log is .Some(log) { log.unlink() }
+    check_launch(launch, wayland.log)?
 }
 
 /// Start an application so that it opens X11 windows this launch can recognise.
 /// Returns the process left running, if any, which this one has to reap.
-priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
+priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { stream.Stopped } {
     let env = spawn.environment()
     env.retain { entry => !entry.starts_with("$WAYLAND=") }
     without_added(mut env)
@@ -235,41 +239,41 @@ priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Opti
             // of the application. A private bus keeps it in this launch.
             let argv: Vec<str> = ["dbus-run-session", "--"]
             for arg in command { argv.push(arg.clone()) }
-            let pid = spawn.detach(argv, env) catch {
-                std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start dbus-run-session" }
-            }
+            let started = spawn.detach_kept(argv, env, .None) catch { std.sys.IoError { .. } => .None }
+            let .Some(pid) = started else { fail stream.Stopped { reason: "cannot start dbus-run-session" } }
             return .Some(pid)
         }
     }
-    let launch = spawn.run_kept(["gio", "launch", app.path.clone()], env) catch {
+    let launch = spawn.run_kept(["gio", "launch", app.path.clone()], env, LAUNCH_NS, .None) catch {
         std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
     }
-    let .Some(started) = launch else {
-        fail stream.Stopped { reason: "gio launch did not finish within 30 seconds and was stopped. The application may still be starting." }
-    }
-    if !started { fail stream.Stopped { reason: "GIO could not launch the desktop entry." } }
+    check_launch(launch, .None)?
     .None
 }
 
-/// Collect a launched process that has exited, so that it does not stay a zombie.
-priv fn reap(pid: u32) needs { std.sys.ProcSys } {
-    let info = std.sys.WaitSigInfo.zero()
-    // Once it is collected, later calls find no such child.
-    let _ = std.sys.ProcSys.waitid(P_PID, pid, mut info, WEXITED | WNOHANG) catch {
-        std.os.Errno { .. } => return
+/// Collect children that have exited, keepers among them, so that none stays a
+/// zombie. Called between, never during, the commands this process waits for.
+priv fn reap_exited() needs { std.sys.ProcSys } {
+    for _ in 0..8 {
+        let info = std.sys.WaitSigInfo.zero()
+        let _ = std.sys.ProcSys.waitid(P_ALL, 0, mut info, WEXITED | WNOHANG) catch {
+            std.os.Errno { .. } => return
+        }
     }
 }
 
-/// The process, or one it descends from, carries this launch's marker. A
+/// The nearest mark on the process or those it descends from is this launch's. A
 /// launch's keeper carries it, so whatever it started is found even after
-/// overwriting its own environment.
+/// overwriting its own environment. A launch made from inside another keeps its
+/// windows to itself. Descent alone never reaches another user's process.
 priv fn has_marker(pid: u32, token: str) -> bool needs { std.sys.Fs } {
     let at = pid
     let .Some(seen) = lineage(at) else { return false }
     for _ in 0..64 {
-        if environ_marked(at, token) {
+        if mark_of(at) is .Some(mark) {
             // Still the process whose descent was followed.
-            return lineage(at) is .Some(now) && now.1 == seen.1
+            if mark != token || !(lineage(at) is .Some(now) && now.1 == seen.1) { return false }
+            return at == pid || same_user(pid)
         }
         if seen.0 <= 1 { return false }
         let .Some(above) = lineage(seen.0) else { return false }
@@ -282,6 +286,27 @@ priv fn has_marker(pid: u32, token: str) -> bool needs { std.sys.Fs } {
         seen = above
     }
     false
+}
+
+/// The process's real and effective user IDs are this process's.
+priv fn same_user(pid: u32) -> bool needs { std.sys.Fs } {
+    let .Some(mine) = users("self") else { return false }
+    users("$pid") == .Some(mine)
+}
+
+priv fn users(process: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("/proc/$process/status") catch { std.sys.IoError { .. } => return .None }
+    parse_users(std.text.from_utf8_lossy(data.view_of()))
+}
+
+priv fn parse_users(status: str) -> Option<(str, str)> {
+    for line in std.text.lines(status) {
+        let ids = std.text.strip_prefix(line, "Uid:") catch { std.NotFound { .. } => continue }
+        let words = std.text.split_whitespace(ids)
+        if words.len() < 2 { return .None }
+        return .Some((words[0].clone(), words[1].clone()))
+    }
+    .None
 }
 
 /// A process's parent and start time.
@@ -301,21 +326,23 @@ priv fn parse_stat(text: str) -> Option<(u32, u64)> {
     .Some((parent.to_u32(), start))
 }
 
-priv fn environ_marked(pid: u32, token: str) -> bool needs { std.sys.Fs } {
-    let data = std.sys.Fs.read("/proc/$pid/environ") catch { std.sys.IoError { .. } => return false }
-    contains_entry(data.view_of(), "$MARKER=$token")
+/// The launch whose mark the process carries, if any.
+priv fn mark_of(pid: u32) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("/proc/$pid/environ") catch { std.sys.IoError { .. } => return .None }
+    launch_mark(data.view_of())
 }
 
-/// Whether NUL-separated `data` has exactly this entry.
-priv fn contains_entry(data: [u8], entry: str) -> bool {
-    let wanted = std.bytes.of_str(entry)
+priv fn launch_mark(data: [u8]) -> Option<str> {
+    let prefix = std.bytes.of_str("$MARKER=")
     let start: u64 = 0
     for at in 0..=data.len() {
         if at < data.len() && data[at] != 0 { continue }
-        if std.bytes.eq(data[start..at], wanted.view_of()) { return true }
+        if at - start >= prefix.len() && std.bytes.eq(data[start..start + prefix.len()], prefix.view_of()) {
+            return .Some(std.text.from_utf8_lossy(data[start + prefix.len()..at]))
+        }
         start = at + 1
     }
-    false
+    .None
 }
 
 /// The program the desktop entry runs, with links resolved.
@@ -477,7 +504,7 @@ priv fn belongs_to_launch(mut d: x11.Display, window: u32, pid: u32, token: str,
 
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
-priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, launched: Option<u32>, mut wayland: Native) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, _launched: Option<u32>, mut wayland: Native) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let owners = owners_of(mut d, res, initial)?
     let known = Vec.new<u32>()
     // One process can own several unrelated documents. Those already open are
@@ -517,7 +544,7 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
     let latest = Vec.new<native.Window>()
     let empty_since = std.sys.Clock.now()
     loop {
-        if launched is .Some(pid) { reap(pid) }
+        reap_exited()
         let current = Vec.new<u32>()
         let listed = x11.top_level_windows(mut d)?
         // After listing and before announcing, so that a popup announced here
@@ -673,17 +700,10 @@ priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str)
         if wayland.compositor.look(native.PATIENT_NS) is .Some(windows) { wayland.before = .Some(ids(windows)) }
         wayland.log = launcher.Log.create(token)
     }
-    let pid: u32 = 0
-    if wayland.log is .Some(log) {
-        pid = spawn.detach_logged(argv, env, log.path) catch {
-            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start omarchy-default-agent" }
-        }
-        log.unlink()
-    } else {
-        pid = spawn.detach(argv, env) catch {
-            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start omarchy-default-agent" }
-        }
-    }
+    let errors: Option<str> = if wayland.log is .Some(log) { .Some(log.path.clone()) } else { .None }
+    let started = spawn.detach_kept(argv, env, errors) catch { std.sys.IoError { .. } => .None }
+    let .Some(pid) = started else { fail stream.Stopped { reason: "cannot start omarchy-default-agent" } }
+    if wayland.log is .Some(log) { log.unlink() }
     watch(mut d, res, token, Vec.new<u32>(), .None, .Some(pid), mut wayland)?
 }
 
@@ -888,12 +908,11 @@ test "launch identities are 32 hex digits" {
     assert !valid_token("0123456789abcdefABCDEF012345678g")
 }
 
-test "environment entries match exactly" {
-    let data = std.bytes.of_str("A=1\0X=ab\0B=2")
-    assert contains_entry(data.view_of(), "X=ab")
-    assert contains_entry(data.view_of(), "B=2")
-    assert !contains_entry(data.view_of(), "X=a")
-    assert !contains_entry(data.view_of(), "=ab")
+test "the mark is read from a whole environment entry" {
+    let data = std.bytes.of_str("A=1\0NOT_X11_BRIDGE_LAUNCH_ID=no\0X11_BRIDGE_LAUNCH_ID=ab\0B=2")
+    assert launch_mark(data.view_of()) == .Some("ab")
+    assert launch_mark(std.bytes.of_str("X11_BRIDGE_LAUNCH_ID").view_of()).is_none()
+    assert parse_users("Name:\tx\nUid:\t1\t2\t2\t2\n") == .Some(("1", "2"))
 }
 
 test "only session variables are imported" {

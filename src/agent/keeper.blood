@@ -13,15 +13,29 @@ pub extern service Prctl {
     fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
 }
 
-/// Run `argv`, report how it ended on standard output, then reap whatever it
-/// left behind until nothing is left.
-pub fn run(argv: Vec<str>, timeout_ns: u64) needs { Prctl, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
-    // Without this, orphans are lost as before; the launch still happens.
-    let _ = try Prctl.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
-    let ran = spawn.run(argv, spawn.environment(), timeout_ns)?
-    let report: str = if ran is .Some(ok) { if ok { "0" } else { "1" } } else { "t" }
-    std.sys.Stdio.write_out(report)?
+/// `args` is `wait` or `detach`, then a command. Says on standard output whether
+/// orphans will be adopted (`y` or `n`), then how the command ended (`0`, `1`,
+/// or `t` when stopped after `timeout_ns`) or, for `detach`, `0` once it has
+/// started. Then reaps whatever is left behind until nothing is.
+pub fn run(args: Vec<str>, timeout_ns: u64) needs { Prctl, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let adopting = (try Prctl.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) is .Ok(_)
+    let first: str = if adopting { "y" } else { "n" }
+    let _ = try std.sys.Stdio.write_out(first)
+    let argv = Vec.new<str>()
+    for n in 1..args.len() { argv.push(args[n].clone()) }
+    let report: str = "0"
+    if args[0] == "wait" {
+        report = match try spawn.run_inheriting(argv, spawn.environment(), timeout_ns) {
+            .Ok(ran) => if ran is .Some(ok) { if ok { "0" } else { "1" } } else { "t" }
+            .Err(_) => "x"
+        }
+    } else {
+        if (try spawn.start_inheriting(argv, spawn.environment())) is .Err(_) { report = "x" }
+    }
+    let _ = try std.sys.Stdio.write_out(report)
+    // Holding these would keep a log's writer, or the agent, waiting.
     std.os.close_quiet(move std.os.from_raw(1))
+    std.os.close_quiet(move std.os.from_raw(2))
     loop {
         let info = std.sys.WaitSigInfo.zero()
         let _ = std.sys.ProcSys.waitid(P_ALL, 0, mut info, WEXITED) catch {

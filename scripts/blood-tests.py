@@ -1,5 +1,6 @@
 """Check the Blood agent on authenticated Xvfb."""
 import json
+import ctypes
 import os
 import re
 import select
@@ -2942,10 +2943,10 @@ def check_stream_errors(env, spawn):
 class Watch:
     """A desktop operation that prints one window identity per line."""
 
-    def __init__(self, env, *args, blocked=(), **options):
+    def __init__(self, env, *args, blocked=(), preexec=None, **options):
         self.process = subprocess.Popen(
             [BLOOD_AGENT, "--desktop", *args], env=env,
-            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, blocked),
+            preexec_fn=lambda: (signal.pthread_sigmask(signal.SIG_BLOCK, blocked), preexec and preexec()),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.pending = b""
 
@@ -4277,6 +4278,7 @@ def check_detached(env, work):
             f"[Desktop Entry]\nType=Application\nName={name}\nExec=python3 {home / 'app.py'} detached-{name}\n")
     env = dict(env, XDG_DATA_HOME=str(home / "data"), XDG_DATA_DIRS="/nowhere")
     one, two = "4" * 32, "5" * 32
+    tokens = [digit * 32 for digit in "456789"]
 
     def attached(token, xid):
         stream = Stream(env, xid, allow_input=True, command=[BLOOD_AGENT, "--desktop", "attach", token, str(xid)])
@@ -4292,18 +4294,78 @@ def check_detached(env, work):
         found = []
         for path in Path("/proc").glob("[0-9]*/cmdline"):
             try:
-                if b"\0--keep\0" in path.read_bytes():
-                    found.append(path.parent.name)
+                if b"\0--keep\0" in path.read_bytes() and any(
+                        f"X11_BRIDGE_LAUNCH_ID={token}".encode() in (path.parent / "environ").read_bytes()
+                        for token in tokens):
+                    found.append(int(path.parent.name))
             except OSError:
                 pass
         return found
 
+    watches = []
+
+    def watching(*args, **options):
+        watches.append(Watch(env, *args, **options))
+        return watches[-1]
+
+    def stop_launches():
+        for keeper in keepers():
+            below = [keeper]
+            for pid in below:
+                below += [child for child, _ in children_of(pid)]
+            for pid in reversed(below):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for watch in watches:
+            if watch.process.poll() is None:
+                watch.process.kill()
+
+    def close(xid):
+        subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
+
+    def zombies(pid):
+        return [child for child, state in children_of(pid) if state == "Z"]
+
+    (apps / "test.bus.desktop").write_text(
+        f"[Desktop Entry]\nType=Application\nName=Bus\nDBusActivatable=true\nExec=python3 {home / 'app.py'} detached-bus\n")
+    (apps / "plain.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Plain\nExec=xterm -title kept-alone -e sleep 600\n")
+
     stranger = subprocess.Popen(["xterm", "-title", "unrelated", "-e", "sleep", "600"], env=env)
     try:
-        first = Watch(env, "launch", one, "one.desktop")
+        bus = watching("launch", "6" * 32, "test.bus.desktop")
+        xid = bus.window()
+        assert xid and xid == wait_for_title(env, "detached-bus"), "D-Bus activatable entry's window not reported"
+        close(xid)
+        settle(lambda: not keepers() and not zombies(bus.process.pid), "an exited keeper was left a zombie")
+        assert bus.finish()[0] == 0
+        settle(lambda: not keepers(), "a keeper outlived a D-Bus activatable entry")
+
+        pair = [watching("launch", token, "one.desktop") for token in (one, two)]
+        both = [watch.window() for watch in pair]
+        assert all(both) and both[0] != both[1], f"launches at once: {both}"
+        assert all(watch.window(timeout=1) is None for watch in pair), "a launch claimed the other's window"
+        assert refused(one, both[1]) and refused(two, both[0])
+        for watch, xid in zip(pair, both):
+            close(xid)
+            assert watch.finish()[0] == 0
+        settle(lambda: not keepers(), "a keeper outlived its application")
+
+        alone = watching("launch", one, "plain.desktop", preexec=deny_subreaper)
+        xid = alone.window()
+        assert xid and xid == wait_for_title(env, "kept-alone"), "not launched when prctl fails"
+        close(xid)
+        status, error = alone.finish()
+        assert status == 0 and error == ("x11-bridge-agent: cannot keep this launch together; "
+                                         "its windows are recognised by its mark alone\n"), error
+        settle(lambda: not keepers(), "a keeper that adopts nothing stayed")
+
+        first = watching("launch", one, "one.desktop")
         xid = first.window()
         assert xid and xid == wait_for_title(env, "detached-one"), "detached window not reported"
-        second = Watch(env, "launch", two, "two.desktop")
+        second = watching("launch", two, "two.desktop")
         other = second.window()
         assert other and other == wait_for_title(env, "detached-two"), "second launch not reported"
         assert attached(one, xid)
@@ -4317,10 +4379,173 @@ def check_detached(env, work):
         for window in (xid, other):
             subprocess.run(["xkill", "-id", str(window)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
         settle(lambda: not keepers(), "a keeper outlived its application")
+
+        # The agent dies while a slow launcher is still running.
+        (home / "bin").mkdir()
+        (home / "bin/gio").write_text(f"#!/bin/sh\nsleep 3\nexec {shutil.which('gio')} \"$@\"\n")
+        (home / "bin/gio").chmod(0o755)
+        dying = Watch(dict(env, PATH=f"{home / 'bin'}:{env['PATH']}"), "launch", "7" * 32, "one.desktop")
+        watches.append(dying)
+        time.sleep(1)
+        dying.process.kill()
+        dying.process.wait(timeout=5)
+        xid = wait_for_title(env, "detached-one")
+        later = watching("watch", "7" * 32)
+        assert later.window() == xid, "a launch whose agent died was lost"
+        close(xid)
+        assert later.finish()[0] == 0
+        settle(lambda: not keepers(), "a keeper outlived its application")
+
+        # A launch made from inside another keeps its windows.
+        (home / "nest.py").write_text(
+            "import subprocess, sys, time\n"
+            "inner = subprocess.Popen([sys.argv[1], '--desktop', 'launch', sys.argv[2], 'one.desktop'],\n"
+            "                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)\n"
+            "time.sleep(600)\n")
+        (apps / "nest.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Nest\nExec=python3 {home / 'nest.py'} {BLOOD_AGENT} {'9' * 32}\n")
+        outer = watching("launch", "8" * 32, "nest.desktop")
+        xid = wait_for_title(env, "detached-one")
+        assert outer.window(timeout=2) is None, "the outer launch claimed the inner launch's window"
+        assert refused("8" * 32, xid) and attached("9" * 32, xid)
+        close(xid)
+
+        # Descent does not reach another user's process.
+        if os.geteuid() == 0:
+            cookie = home / "cookie"
+            shutil.copy(env["XAUTHORITY"], cookie)
+            cookie.chmod(0o644)
+            for folder in (home, *home.parents):
+                if str(folder).startswith(str(work)):
+                    folder.chmod(0o711)
+            (home / "other.py").write_text(DETACHED.replace(
+                'os.execve(', 'keep["XAUTHORITY"] = sys.argv[2]\nos.setuid(65534)\nos.execve('))
+            (apps / "other.desktop").write_text(
+                f"[Desktop Entry]\nType=Application\nName=Other\nExec=python3 {home / 'other.py'} other-user {cookie}\n")
+            user = watching("launch", one, "other.desktop")
+            xid = wait_for_title(env, "other-user")
+            assert user.window(timeout=2) is None and refused(one, xid), "another user's window was accepted"
+            close(xid)
+        else:
+            print("SKIPPED: another user's window (not root)")
     finally:
+        stop_launches()
         stranger.terminate()
         stranger.wait(timeout=5)
     print("a detached application that drops its environment is still recognised")
+
+
+# What a launched program can see of how it was started.
+SEEN = """import json, os, sys
+def link(fd):
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}").split(":[")[0]
+    except OSError:
+        return None
+pid = os.getpid()
+json.dump({"env": open("/proc/self/environ", "rb").read().decode().split("\\0"), "argv": sys.argv[1:],
+           "cwd": os.getcwd(), "fds": {fd: link(fd) for fd in os.listdir("/proc/self/fd") if link(fd)},
+           "session leader": os.getsid(0) == pid, "group leader": os.getpgrp() == pid}, open(sys.argv[1], "w"))
+"""
+# Many detached processes that all exit at the same moment.
+MANY = """import os, time
+end = time.monotonic() + 2
+for _ in range(200):
+    child = os.fork()
+    if not child:
+        if os.fork():
+            os._exit(0)
+        time.sleep(max(0, end - time.monotonic()))
+        os._exit(0)
+    os.waitpid(child, 0)
+time.sleep(600)
+"""
+
+
+def children_of(pid):
+    """(process, state) for each child."""
+    found = []
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            state, parent = path.read_text().rsplit(") ", 1)[1].split()[:2]
+        except OSError:
+            continue
+        if int(parent) == pid:
+            found.append((int(path.parent.name), state))
+    return found
+
+
+def check_keeper(env, work):
+    home = Path(work, "keeper")
+    home.mkdir()
+    (home / "seen.py").write_text(SEEN)
+    env = dict(env, X11_BRIDGE_TEST="a b=c", EMPTY="")
+
+    def inherited():
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+
+    def run(mode, argv):
+        options = dict(env=env, cwd=home, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True, preexec_fn=inherited)
+        if mode is None:
+            assert subprocess.run(argv, stdout=subprocess.DEVNULL, timeout=20, **options).returncode == 0
+            return None
+        keeper = subprocess.run([BLOOD_AGENT, "--keep", mode, *argv], stdout=subprocess.PIPE, timeout=20, **options)
+        return keeper.stdout
+
+    seen = {}
+    for mode in (None, "wait", "detach"):
+        out, status = home / f"seen.{mode}", home / f"status.{mode}"
+        report = run(mode, ["python3", str(home / "seen.py"), str(out), "two words", ""])
+        assert report in (None, b"y0"), report
+        run(mode, ["cp", "/proc/self/status", str(status)])
+        data = json.loads(out.read_text())
+        data["argv"] = data["argv"][1:]
+        # Signals 32 and 33 are glibc's own. It leaves them ignored in whatever it
+        # spawns, as it did when the agent started applications itself.
+        data["signals"] = {name: int(value, 16) & ~(0b11 << 31) for name, value in (
+            line.split(":") for line in status.read_text().splitlines()
+            if line.startswith(("SigBlk", "SigIgn", "SigCgt")))}
+        seen[mode] = data
+    for mode in ("wait", "detach"):
+        for key, value in seen[None].items():
+            assert seen[mode][key] == value, (mode, key, value, seen[mode][key])
+    assert run("wait", ["false"]) == b"y1"
+    print("a kept program sees what a directly started one sees, but for its parent")
+
+    many = subprocess.Popen([BLOOD_AGENT, "--keep", "detach", "python3", "-c", MANY], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        assert many.stdout.read(2) == b"y0"
+        settle(lambda: len(children_of(many.pid)) > 100, "orphans were not adopted")
+        settle(lambda: len(children_of(many.pid)) == 1, f"left: {children_of(many.pid)[:5]}")
+        (left, state), = children_of(many.pid)
+        assert state != "Z"
+        os.kill(left, signal.SIGKILL)
+        assert many.wait(timeout=5) == 0
+    finally:
+        many.kill()
+        many.stdout.close()
+    print("a keeper reaps many processes that exit at once")
+
+
+def deny_subreaper():
+    """A seccomp filter under which prctl(PR_SET_CHILD_SUBREAPER) fails."""
+    number = {"x86_64": 157, "aarch64": 167}[os.uname().machine]
+
+    class Instruction(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte), ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+
+    class Program(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Instruction))]
+
+    code = (Instruction * 6)((0x20, 0, 0, 0), (0x15, 0, 3, number), (0x20, 0, 0, 16), (0x15, 0, 1, 36),
+                             (0x06, 0, 0, 0x50001), (0x06, 0, 0, 0x7fff0000))
+    libc = ctypes.CDLL(None, use_errno=True)
+    program = Program(6, code)
+    if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, ctypes.byref(program)):
+        os._exit(97)
 
 
 def check_app_owners(env, work):
@@ -4531,6 +4756,17 @@ def check_launching(env, work):
         assert result.returncode == 1 and helper.encode() in result.stderr and b"seconds" in result.stderr, result
         assert limit - 1 < took < limit + 5, (helper, took)
         assert not Path(f"/proc/{(home / (helper + '.pid')).read_text().strip()}").exists(), f"{helper} was left"
+    stand_in("gio", "kill -STOP $PPID\n")
+    began = time.monotonic()
+    result = subprocess.run([BLOOD_AGENT, "--desktop", "launch", token, "stuck.desktop"], env=env,
+                            stdin=subprocess.PIPE, capture_output=True, timeout=60)
+    took = time.monotonic() - began
+    assert result.returncode == 1 and b"did not answer within 35 seconds" in result.stderr, result
+    assert 34 < took < 40, took
+    left = int((home / "gio.pid").read_text())
+    parent = int(Path(f"/proc/{left}/stat").read_text().rsplit(") ", 1)[1].split()[1])
+    assert b"--keep" not in Path(f"/proc/{parent}/cmdline").read_bytes(), "a hung keeper was left"
+    os.kill(left, signal.SIGKILL)
     application = int((home / "app.pid").read_text())
     assert alive(application), "the launched application was killed with gio"
     os.kill(application, signal.SIGKILL)
@@ -4729,6 +4965,24 @@ def check_wayland(env, work):
         program(tools / "hyprctl", f"cat {listing}\n")
         print("a slow hyprctl neither duplicates nor loses a window")
 
+        # A terminal, and a chosen agent, that leave their parent and drop their environment.
+        program(tools / "wipes",
+                f"( env -i sh -c 'echo $$ > {home}/wiped.pid; exec /bin/sleep 600' >/dev/null 2>&1 & )\n")
+        program(tools / "omarchy-launch-tui", f"exec {tools}/wipes\n")
+        for number, args in ((11, ("open", token, "herdr.desktop")), (12, ("open-agent", token, "agent.desktop", "codex"))):
+            (home / "default").unlink(missing_ok=True)
+            (home / "wiped.pid").unlink(missing_ok=True)
+            show()
+            watch = Watch(opted, *args)
+            settle(lambda: (home / "wiped.pid").exists() and (home / "wiped.pid").read_text(), "nothing was launched")
+            wiped = int((home / "wiped.pid").read_text())
+            processes.append(wiped)
+            show(window(number, wiped, "herdr" if number == 11 else "agent"))
+            assert watch.line() == f"wl:{number}", args
+            assert watch.finish()[0] == 0
+            os.kill(wiped, signal.SIGKILL)
+        print("terminal entries and chosen agents are recognised after dropping their environment")
+
         # What a terminal writes is bounded, and never stops it.
         program(tools / "noisy",
                 f"head -c 3000000 /dev/zero >&2 && echo ok > {home}/survived\nexec sleep 600\n")
@@ -4895,6 +5149,7 @@ def main():
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
         check_hyprland(env, work)
+        check_keeper(env, work)
         check_detached(env, work)
         check_app_owners(env, work)
         check_launching(env, work)

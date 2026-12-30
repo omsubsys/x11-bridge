@@ -115,19 +115,114 @@ priv fn release(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } fa
     }
 }
 
-/// Like `run`, under a keeper: a copy of this program that stays for as long as
-/// anything `argv` started is running. `env` carries the launch's mark.
-pub fn run_kept(argv: Vec<str>, env: Vec<str>) -> Option<bool> needs { std.sys.Process } fails { std.sys.IoError } {
-    let kept: Vec<str> = [std.sys.Process.self_path()?, "--keep"]
+/// How much longer the agent waits for a keeper than the keeper for a command.
+const KEEPER_SLACK_NS: u64 = 5_000_000_000
+const ALONE: str = "x11-bridge-agent: cannot keep this launch together; its windows are recognised by its mark alone"
+
+priv enum Kept {
+    /// No keeper got as far as running the command.
+    Unstarted
+    /// It said nothing in time, and has been killed.
+    Hung
+    /// `status` is zero when the keeper ended without saying.
+    Done { pid: u32, status: u8 }
+}
+
+/// Start a keeper, a copy of this program that runs `argv` and stays for as long
+/// as anything from it is running. `env` carries the launch's mark, and standard
+/// error is appended to `errors`, if given.
+priv fn keep(mode: str, argv: Vec<str>, env: Vec<str>, errors: Option<str>, limit_ns: u64) -> Kept needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+    let path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .Unstarted }
+    let kept: Vec<str> = [path, "--keep", mode.clone()]
     for arg in argv { kept.push(arg.clone()) }
-    let child = start(kept, env, .Capture, .Null, 0)?
+    let stderr: std.sys.Stream = if errors is .Some(file) { .File { path: file.clone(), append: true } } else { .Null }
+    let child = start(kept, env, .Capture, move stderr, 0) catch { std.sys.IoError { .. } => return .Unstarted }
     let report = std.bytes.Bytes.new()
-    // The keeper limits how long this takes.
-    let read = try std.sys.IoChild.read_stdout_some(mut child, mut report)
+    let deadline = std.sys.Clock.now() + limit_ns
+    let hung = false
+    while report.len() < 2 {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            hung = true
+            break
+        }
+        let count = std.sys.IoChild.read_stdout_within(mut child, mut report, deadline - now) catch { std.sys.IoError { .. } => 0 }
+        // Nothing, well before the deadline, means it has gone.
+        if count == 0 && std.sys.Clock.now() + 50_000_000 < deadline { break }
+    }
+    let pid = std.sys.IoChild.pid(child)
+    if hung || report.len() == 0 {
+        let _ = std.sys.ProcSys.kill(pid.to_i32(), SIGKILL)
+        let _ = try std.sys.IoChild.wait(move child)
+        return if hung { .Hung } else { .Unstarted }
+    }
+    if report.byte(0) == 'n' { std.sys.Stdio.eprintln(ALONE) }
+    let _ = try release(move child)
+    .Done { pid: pid, status: if report.len() > 1 { report.byte(1) } else { 0u8 } }
+}
+
+/// How a launcher run under a keeper ended.
+pub enum Launched {
+    Succeeded
+    Failed
+    /// Stopped after its time limit.
+    TimedOut
+    /// It could not be started.
+    NotRun
+    /// The keeper did not answer in time, and has been killed.
+    KeeperHung
+    /// The keeper ended without saying how the launcher did.
+    KeeperLost
+}
+
+/// Run a launcher to completion under a keeper, as `run` does, or `run_logged`
+/// when `errors` is given.
+pub fn run_kept(argv: Vec<str>, env: Vec<str>, timeout_ns: u64, errors: Option<str>) -> Launched needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let command = if errors.is_some() { relayed(argv)? } else { argv.clone() }
+    match keep("wait", command, env, errors, timeout_ns + KEEPER_SLACK_NS) {
+        .Unstarted => {
+            std.sys.Stdio.eprintln(ALONE)
+            let ran = if errors is .Some(file) { run_logged(argv, env, timeout_ns, file)? } else { run(argv, env, timeout_ns)? }
+            if ran is .Some(ok) { if ok { .Succeeded } else { .Failed } } else { .TimedOut }
+        }
+        .Hung => .KeeperHung
+        .Done { status, .. } => if status == '0' {
+            .Succeeded
+        } else if status == '1' {
+            .Failed
+        } else if status == 't' {
+            .TimedOut
+        } else if status == 'x' {
+            .NotRun
+        } else {
+            .KeeperLost
+        }
+    }
+}
+
+/// Start a program that stays running under a keeper. Returns the process this
+/// one has to reap, or `.None` when the program did not start.
+pub fn detach_kept(argv: Vec<str>, env: Vec<str>, errors: Option<str>) -> Option<u32> needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let command = if errors.is_some() { relayed(argv)? } else { argv.clone() }
+    match keep("detach", command, env, errors, KEEPER_SLACK_NS) {
+        .Unstarted => {
+            std.sys.Stdio.eprintln(ALONE)
+            .Some(if errors is .Some(file) { detach_logged(argv, env, file)? } else { detach(argv, env)? })
+        }
+        .Hung => .None
+        .Done { pid, status } => if status == '0' { .Some(pid) } else { .None }
+    }
+}
+
+/// `run` and `detach` for a keeper, whose standard error is the program's.
+pub fn run_inheriting(argv: Vec<str>, env: Vec<str>, timeout_ns: u64) -> Option<bool> needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    let child = start(argv, env, .Null, .Inherit, 0)?
+    wait_for(move child, timeout_ns)?
+}
+
+pub fn start_inheriting(argv: Vec<str>, env: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = start(argv, env, .Null, .Inherit, 0)?
     let _ = release(move child)?
-    let _ = read?
-    if report.len() == 0 || report.byte(0) == 't' { return .None }
-    .Some(report.byte(0) == '0')
 }
 
 /// Run a program to completion. True when it exited with status zero; `.None`
