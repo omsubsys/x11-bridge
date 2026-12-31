@@ -1,0 +1,84 @@
+namespace keeper
+
+// A process that stays above one launch. Orphans of the launch become its
+// children, so they can still be traced to it, whatever they do to their own
+// environment. It carries the launch's mark, which it never overwrites.
+
+const PR_SET_CHILD_SUBREAPER: i32 = 36
+const P_ALL: i32 = 0
+const WEXITED: i32 = 4
+const EINTR: i32 = 4
+
+pub extern service Prctl {
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+}
+
+const MAX_COMMAND: u64 = 1048576
+const USAGE: str = "x11-bridge-agent: --keep is for the agent's own use"
+
+/// The command to run, NUL after each argument, from the pipe whose descriptor
+/// `args` names. It is never taken from the command line or standard input: an
+/// SSH session, one limited to running the agent included, can give this program
+/// only descriptors 0 to 2. The pipe is closed before anything is started.
+priv fn command(args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs, std.os.Libc } {
+    if args.len() != 2 || (args[0] != "wait" && args[0] != "detach") { return .None }
+    let fd = std.num.parse_u64(args[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if fd <= 2 || fd > MAX_COMMAND { return .None }
+    let pipe = std.sys.Fs.read_link("/proc/self/fd/$fd") catch { std.sys.IoError { .. } => return .None }
+    if !pipe.starts_with("pipe:") { return .None }
+    // Nor a copy of one of the standard three under another number.
+    for standard in 0..3 {
+        let other = std.sys.Fs.read_link("/proc/self/fd/$standard") catch { std.sys.IoError { .. } => continue }
+        if other == pipe { return .None }
+    }
+    let data = std.bytes.Bytes.new()
+    let room = std.bytes.Bytes.zeroed(4096)
+    while data.len() <= MAX_COMMAND {
+        let space = room.slice_mut(0, 4096)
+        let n = std.os.Libc.read(fd.to_i32(), mut space) catch { std.os.Errno { .. } => return .None }
+        if n <= 0i64 { break }
+        data.push_bytes(room.view_range(0, n.to_u64()))
+    }
+    std.os.close_quiet(move std.os.from_raw(fd.to_i32()))
+    if data.len() < 2 || data.len() > MAX_COMMAND || data.byte(data.len() - 1) != 0 { return .None }
+    let text = std.text.from_utf8_lossy(data.view_range(0, data.len() - 1))
+    let argv = Vec.new<str>()
+    for part in text.split("\0") { argv.push(part.clone()) }
+    .Some(argv)
+}
+
+/// `args` is `wait` or `detach`, then where `command` reads from. Says on standard output whether
+/// orphans will be adopted (`y` or `n`), then how the command ended (`0`, `1`,
+/// or `t` when stopped after `timeout_ns`) or, for `detach`, `0` once it has
+/// started. Then reaps whatever is left behind until nothing is.
+pub fn run(args: Vec<str>, timeout_ns: u64) -> u8 needs { Prctl, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(argv) = command(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let adopting = (try Prctl.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) is .Ok(_)
+    let first: str = if adopting { "y" } else { "n" }
+    let _ = try std.sys.Stdio.write_out(first)
+    let report: str = "0"
+    if args[0] == "wait" {
+        report = match try spawn.run_inheriting(argv, spawn.environment(), timeout_ns) {
+            .Ok(ran) => if ran is .Some(ok) { if ok { "0" } else { "1" } } else { "t" }
+            .Err(_) => "x"
+        }
+    } else {
+        if (try spawn.start_inheriting(argv, spawn.environment())) is .Err(_) { report = "x" }
+    }
+    let _ = try std.sys.Stdio.write_out(report)
+    // Holding these would keep a log's writer, or the agent, waiting.
+    std.os.close_quiet(move std.os.from_raw(1))
+    std.os.close_quiet(move std.os.from_raw(2))
+    loop {
+        let info = std.sys.WaitSigInfo.zero()
+        let _ = std.sys.ProcSys.waitid(P_ALL, 0, mut info, WEXITED) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                return 0
+            }
+        }
+    }
+}
