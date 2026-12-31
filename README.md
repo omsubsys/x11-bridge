@@ -167,6 +167,14 @@ Launching needs `gio`, and `dbus-run-session` for D-Bus activated entries. The X
 server needs XRes 1.2. A click may land on an unfocused
 window; keys need focus, on the window or one of its children.
 
+A consumer that switches between its windows, with Alt+Tab say, only starts
+typing into another stream. So where the focus is on a window that another
+stream of this kind has open, a new key press moves it to this stream's window:
+through `hyprctl` under Hyprland, and otherwise by asking the window manager
+with `_NET_ACTIVE_WINDOW`. A repeat, or a key held since before, does not. Focus
+on any other window, such as one picked on the guest itself or a native Wayland
+window, stays there, and keys are dropped until a click.
+
 Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
 window before a click, to focus an unfocused one that is clicked, which may switch
 workspace, and to move one that hangs off its monitor back onto it.

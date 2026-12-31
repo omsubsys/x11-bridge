@@ -215,6 +215,23 @@ priv fn fake_input_request(root: u32, xtest: u8, kind: u8, detail: u8, x: i16, y
     packet
 }
 
+/// The atom of `name`, or 0 where no client has interned it.
+pub fn existing_atom(mut d: Display, name: str) -> u32 needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, intern_atom_request(name, true))? else { fail Unavailable {} }
+    if reply.len() < 32 { fail Unavailable {} }
+    std.bytes.load_u32_le(reply.view_of(), 8)
+}
+
+/// Ask the window manager to focus and raise a window, as a task switcher does.
+/// One that does not take such requests leaves everything as it is.
+pub fn activate_window(mut d: Display, window: u32) needs { std.os.Libc } fails { Unavailable } {
+    let active = intern_atom(mut d, "_NET_ACTIVE_WINDOW")?
+    // SendEvent to the root, for substructure redirect and notify: a 32-bit
+    // ClientMessage from a pager, without a time.
+    let message: Vec<u32> = [d.root, 0x180000, 33 | (32u32 << 8), window, active, 2, 0, 0, 0, 0]
+    if checked(mut d, request(25, 0, message.view_of()))? != 0 { fail Unavailable {} }
+}
+
 pub fn grab_server(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
     if checked(mut d, request(36, 0, []))? != 0 {
         fail Unavailable {}

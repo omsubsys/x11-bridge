@@ -1012,6 +1012,30 @@ def refuses_keys_while_an_x11_window_has_focus(desk):
     refuses_keys(desk, lambda d: d.open("xterm-test.desktop").client)
 
 
+@check
+def typing_follows_a_switch_between_streamed_windows(desk):
+    """A consumer switching windows with Alt+Tab only starts typing into another
+    stream."""
+    gtk = desk.open("gtktest.desktop")
+    term = desk.open("xterm-test.desktop")
+    first, second = gtk.attach(), term.attach()
+    focus(gtk.client)
+    first.click(*gtk.layout()["entry"])
+    first.type("a")
+    until(lambda: gtk.records("keypress"), "a key in the first window", 4)
+    typed = lambda: term.log().split(b"\n", 1)[1]
+    second.type("Hi there\r")
+    until(lambda: typed().endswith(b"\r"), "the line in the other window", 4)
+    assert typed() == b"Hi there\r", typed()
+    assert active() == term.client["address"], "the typed window is not focused"
+    before = len(gtk.records("keypress"))
+    first.type("bc")
+    until(lambda: len(gtk.records("keypress")) >= before + 2, "keys back in the first window", 4)
+    keys = [r["keyval"] for r in gtk.records("keypress")[before:]]
+    assert keys == [ord("b"), ord("c")], keys
+    assert typed() == b"Hi there\r", typed()
+
+
 def then_types(app, stream):
     before = len(app.records("keypress"))
     stream.tap(ord("q"))

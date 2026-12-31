@@ -3315,12 +3315,15 @@ def check_menu_keys(env, work, home, entry, app, token):
         print("windows are placed, and again when they or their parent move")
 
         # The same process's other document has the focus: nothing crosses over.
+        # Typing moves the focus to the stream's own document, which alone hears it.
         focus(main)
         stray, _, _ = attach(other)
         tap(stray, 0x71)
+        logged("key blood-other-document 113")
         stray.send(PAUSE)
         time.sleep(0.5)
-        assert "key " not in log.read_text(), log.read_text()
+        keys = [line for line in log.read_text().splitlines() if line.startswith("key ")]
+        assert keys == ["key blood-other-document 113"], log.read_text()
         print("keys for one document do not reach another")
 
         focus(main)
@@ -3927,6 +3930,170 @@ def check_hyprland(env, work):
     cover.stop()
     target.stop()
     print("Hyprland resizes, raises and fits windows, with a fallback")
+
+
+# One application with a window for each title given. It says what each was typed.
+TYPED_WINDOWS = """
+import sys, gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gdk, Gtk
+
+def pressed(window, event):
+    print(window.get_title(), Gdk.keyval_name(event.keyval), flush=True)
+
+for title in sys.argv[1:]:
+    window = Gtk.Window(title=title)
+    window.set_default_size(200, 150)
+    window.connect('key-press-event', pressed)
+    window.show_all()
+Gtk.main()
+"""
+
+
+def check_keys_after_switch(env, work):
+    """A consumer switching between streamed windows without a click, as with
+    Alt+Tab, only starts sending keys to the other stream."""
+    log = Path(work, "typed.log")
+    log.write_bytes(b"")
+    apps, streams, windows = [], {}, {}
+
+    def launch(token, *titles):
+        with open(log, "ab") as output:
+            apps.append(subprocess.Popen(
+                [sys.executable, "-u", "-c", TYPED_WINDOWS, *titles],
+                env=dict(env, X11_BRIDGE_LAUNCH_ID=token), stdout=output, stderr=subprocess.DEVNULL))
+        for title in titles:
+            windows[title] = wait_for_title(env, title)
+        settle(lambda: {windows[t] for t in titles} <= set(client_list(env)), "windows are not managed")
+        for title in titles:
+            stream = Stream(env, windows[title], allow_input=True,
+                            command=[BLOOD_AGENT, "--desktop", "attach", token, str(windows[title])])
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            streams[title] = stream
+
+    def typed():
+        return [tuple(line.split()) for line in log.read_text().splitlines()]
+
+    def focused():
+        at = get_focus(env)
+        for title, xid in windows.items():
+            tree = subprocess.check_output(["xwininfo", "-children", "-id", str(xid)],
+                                           env=env, text=True, timeout=5)
+            if at == xid or f" 0x{at:x} " in tree:
+                return title
+
+    def send(title, *inputs):
+        """In one write, so that nothing waits between them."""
+        stream = streams[title]
+        stream.process.stdin.write(b"".join(packet(INPUT, stream.generation, 1, i) for i in inputs))
+        stream.process.stdin.flush()
+
+    def tap(title, letter):
+        send(title, key(ord(letter), 1), key(ord(letter), 0))
+
+    barriers = iter(range(1000))
+
+    def processed(title):
+        text = f"switch barrier {next(barriers)}"
+        streams[title].send(CLIPBOARD, payload=text.encode())
+        settle(lambda: subprocess.run(
+            ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+            env=env, capture_output=True, timeout=5).stdout == text.encode(),
+            "the agent stopped processing messages")
+
+    def click(title):
+        send(title, motion(50, 60), button(1, 1), button(1, 0))
+        settle(lambda: focused() == title, f"a click did not focus {title}")
+
+    def arrives(title, *names):
+        want = typed() + [(title, name) for name in names]
+        def check():
+            return len(typed()) >= len(want)
+        settle(check, f"{title} was not typed {names}: {typed()}, focus on {focused()}")
+        time.sleep(0.1)
+        assert typed() == want, (typed(), want)
+
+    other = None
+    try:
+        launch("1a" * 16, "one-first", "one-second")
+        launch("2b" * 16, "two-only")
+        click("one-first")
+        tap("one-first", "a")
+        arrives("one-first", "a")
+
+        for title, how in (("one-second", "of one application"), ("two-only", "of another")):
+            before = typed()
+            # The first key, and what follows right behind it.
+            send(title, *(key(ord(c), p) for c in "bcd" for p in (1, 0)))
+            settle(lambda: len(typed()) >= len(before) + 3, f"keys for {title} were dropped: {typed()}")
+            assert typed()[len(before):] == [(title, c) for c in "bcd"], typed()
+            assert focused() == title
+            print(f"typing follows a switch between windows {how}")
+
+        # A modifier is often the first key, and must still be held for the next.
+        before = typed()
+        send("one-first", key(0xffe1, 1), key(ord("E"), 1), key(ord("E"), 0), key(0xffe1, 0))
+        settle(lambda: len(typed()) >= len(before) + 2, f"a shortcut was lost: {typed()}")
+        assert typed()[len(before):] == [("one-first", "Shift_L"), ("one-first", "E")], typed()
+
+        # A key held since before the focus moved does not take it back.
+        send("one-first", key(ord("x"), 1))
+        arrives("one-first", "x")
+        set_focus(env, windows["two-only"])
+        processed("one-first")
+        before = typed()
+        send("one-first", key(ord("x"), 1), key(ord("x"), 1))
+        processed("one-first")
+        time.sleep(0.3)
+        assert focused() == "two-only" and typed() == before, (focused(), typed()[len(before):])
+        send("one-first", key(ord("x"), 0))
+        tap("one-first", "f")
+        arrives("one-first", "f")
+        print("only a new press takes the keyboard")
+
+        # A window nobody streams was focused on the guest itself.
+        other = Events(env, work, "blood-switch-unstreamed", "200x150+600+400")
+        settle(lambda: other.xid in client_list(env), "window is not managed")
+        set_focus(env, other.xid)
+        before = typed()
+        tap("one-second", "g")
+        processed("one-second")
+        time.sleep(0.3)
+        assert get_focus(env) == other.xid and typed() == before, (get_focus(env), typed()[len(before):])
+        assert not other.records("KeyPress"), "another window was typed into"
+        print("typing does not take the keyboard from a window that is not streamed")
+
+        # One that is not shown stays as a click would leave it.
+        click("one-first")
+        subprocess.run(["xdotool", "windowminimize", "--sync", str(windows["two-only"])],
+                       env=env, check=True, timeout=5)
+        before = typed()
+        tap("two-only", "h")
+        processed("two-only")
+        time.sleep(0.3)
+        assert focused() == "one-first" and typed() == before, (focused(), typed()[len(before):])
+        print("typing does not restore a minimised window")
+
+        # A stream that is gone, however it went, no longer counts.
+        streams["one-second"].process.kill()
+        streams.pop("one-second").process.wait(timeout=5)
+        set_focus(env, windows["one-second"])
+        before = typed()
+        tap("one-first", "i")
+        processed("one-first")
+        time.sleep(0.3)
+        assert focused() == "one-second" and typed() == before, (focused(), typed()[len(before):])
+        print("a window whose stream has ended keeps the keyboard")
+    finally:
+        for stream in streams.values():
+            stream.process.kill()
+            stream.process.wait(timeout=5)
+        for app in apps:
+            app.kill()
+            app.wait(timeout=5)
+        if other:
+            other.stop()
 
 
 # Openbox without mouse bindings. Like Hyprland, it then leaves the focus alone
@@ -5201,6 +5368,7 @@ def main():
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
+        check_keys_after_switch(env, work)
         check_hyprland(env, work)
         check_keeper(env, work)
         check_detached(env, work)
