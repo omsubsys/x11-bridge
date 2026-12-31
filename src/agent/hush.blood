@@ -174,10 +174,10 @@ priv fn undo_left(mut d: Display, xtest: u8, left: Vec<Left>) needs { std.os.Lib
             // XTEST ButtonRelease and KeyRelease.
             .Button => undo.input(d.root, xtest, 5, found.number, 0, 0)
             .Key => undo.input(d.root, xtest, 3, found.number, 0, 0)
-            .Hushed => undo.repeat(found.number, true)
+            .Hushed => Batch.repeat(mut undo, found.number, true)
             .Mapped => ()
         }
-        undo.forget(d.root, found.atom)
+        Batch.forget(mut undo, d.root, found.atom)
         let _ = undo.send(mut d)?
     }
     ungrab_server(mut d)?

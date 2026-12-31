@@ -7,13 +7,6 @@ const BAD_DRAWABLE: u8 = 9
 const MAP_STATE_VIEWABLE: u8 = 2
 const TRUE_COLOR: u8 = 4
 
-@derive(Copy)
-priv struct Extension {
-    major: u8
-    first_event: u8
-    first_error: u8
-}
-
 /// Composite redirection and Damage tracking for one window.
 @derive(Copy)
 pub struct Capture {
@@ -47,100 +40,6 @@ pub enum Shot<T> {
     TooLarge
     /// GetImage and NameWindowPixmap can race a resize or unmap.
     Raced
-}
-
-pub fn Display.socket(d: Display) -> i32 {
-    d.fd
-}
-
-pub fn Display.has_events(d: Display) -> bool {
-    d.events.len() > 0
-}
-
-/// Send a request that has no reply and wait until the server has processed
-/// it. Returns the X error code, or 0 on success.
-pub fn checked(mut d: Display, packet: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { Unavailable } {
-    let request = send_request(mut d, packet)?
-    let fence = send_request(mut d, get_input_focus_request())?
-    // A server that has stopped answering is still sent the releases.
-    if d.stuck { return 0 }
-    await_fence(mut d, request, 1, fence)?
-}
-
-/// `checked` for `count` requests that must reach the server in one write.
-priv fn checked_together(mut d: Display, mut requests: std.bytes.Bytes, count: u16) -> u8 needs { std.os.Libc } fails { Unavailable } {
-    let fence = get_input_focus_request()
-    requests.push_bytes(fence.view_of())
-    let first = bump_sequence(mut d)
-    for _ in 0..count { let _ = bump_sequence(mut d) }
-    let last = d.sequence
-    write_all_raw(mut d, requests.view_of())?
-    if d.stuck { return 0 }
-    await_fence(mut d, first, count, last)?
-}
-
-/// The first error among the `count` requests from `first`, once the reply to
-/// the request after them arrives.
-priv fn await_fence(mut d: Display, first: u16, count: u16, fence: u16) -> u8 needs { std.os.Libc } fails { Unavailable } {
-    let code: u8 = 0
-    loop {
-        let .Some(reply) = next_packet(mut d, true)? else { fail Unavailable {} }
-        let kind = reply.byte(0)
-        let sequence = std.bytes.load_u16_le(reply.view_of(), 2)
-        if kind == 0u8 {
-            if sequence == fence { fail Unavailable {} }
-            // Sequence numbers wrap.
-            let offset = if sequence >= first { sequence - first } else { 65535u16 - first + sequence + 1u16 }
-            if offset < count && code == 0 { code = reply.byte(1) }
-            continue
-        }
-        if kind == 1u8 {
-            if sequence == fence { return code }
-            continue
-        }
-        d.events.push(reply)
-    }
-}
-
-priv fn request(major: u8, minor: u8, words: [u32]) -> std.bytes.Bytes {
-    let packet = std.bytes.Bytes.with_capacity(4 + words.len() * 4)
-    packet.push_byte(major)
-    packet.push_byte(minor)
-    packet.push_u16_le((words.len() + 1).to_u16())
-    for word in words {
-        packet.push_u32_le(word)
-    }
-    packet
-}
-
-priv fn query_extension(mut d: Display, name: str) -> Extension needs { std.os.Libc } fails { Unavailable } {
-    let packet = std.bytes.Bytes.with_capacity(8 + name.len())
-    packet.push_byte(98)
-    packet.push_byte(0)
-    packet.push_u16_le(0)
-    packet.push_u16_le(name.len().to_u16())
-    packet.push_u16_le(0)
-    packet.push_str(name)
-    pad4(mut packet, name.len())
-    set_length(mut packet)
-    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
-    if reply.len() < 32 || reply.byte(8) == 0u8 {
-        fail Unavailable {}
-    }
-    Extension { major: reply.byte(9), first_event: reply.byte(10), first_error: reply.byte(11) }
-}
-
-/// Negotiate an extension version. Extensions stay disabled until queried.
-priv fn require_version(mut d: Display, major: u8, want_major: u32, want_minor: u32, min_major: u32, min_minor: u32) needs { std.os.Libc } fails { Unavailable } {
-    let .Some(reply) = call(mut d, request(major, 0, [want_major, want_minor]))? else { fail Unavailable {} }
-    if reply.len() < 32 {
-        fail Unavailable {}
-    }
-    let got_major = std.bytes.load_u32_le(reply.view_of(), 8)
-    let got_minor = std.bytes.load_u32_le(reply.view_of(), 12)
-    if got_major < min_major || (got_major == min_major && got_minor < min_minor) {
-        fail Unavailable {}
-    }
 }
 
 /// Redirect the window off screen and watch it for damage.
@@ -245,64 +144,6 @@ pub fn shoot(mut d: Display, c: Capture, view: View, mut out: std.bytes.Bytes) -
     if !received { return race_or_fail(code)? }
     if !pixels.convert(view.layout, view.width, view.height, mut out, start) { fail Unavailable {} }
     .Ready(())
-}
-
-/// Send a request and append the part of its reply after the first 32 bytes to
-/// `out`. An image is too large to copy through `inbuf` for every frame.
-/// Errors return false and set last_error.
-priv fn call_into(mut d: Display, packet: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { Unavailable } {
-    let sequence = send_request(mut d, packet)?
-    loop {
-        while d.inbuf.len() < 32 {
-            match read_onto(d.fd, mut d.inbuf, 4096)? {
-                .Some(count) => if count == 0 { fail Unavailable {} }
-                .None => wait_for(mut d, POLLIN)?
-            }
-        }
-        let kind = d.inbuf.byte(0)
-        if kind == 1u8 && std.bytes.load_u16_le(d.inbuf.view_of(), 2) == sequence { break }
-        let .Some(other) = next_packet(mut d, true)? else { fail Unavailable {} }
-        if kind == 0u8 {
-            if std.bytes.load_u16_le(other.view_of(), 2) == sequence {
-                d.last_error = other.byte(1)
-                return false
-            }
-        } else if kind != 1u8 {
-            d.events.push(other)
-        }
-    }
-    let words = std.bytes.load_u32_le(d.inbuf.view_of(), 4).to_u64()
-    if words > MAX_PACKET_BYTES / 4 { fail Unavailable {} }
-    let size = words * 4
-    let buffered = std.num.min(size, d.inbuf.len() - 32)
-    out.reserve(size)
-    out.push_bytes(d.inbuf.view_range(32, 32 + buffered))
-    d.inbuf.consume(32 + buffered)
-    let left = size - buffered
-    while left > 0 {
-        match read_onto(d.fd, mut out, left)? {
-            .Some(count) => {
-                if count == 0 { fail Unavailable {} }
-                left -= count
-            }
-            .None => wait_for(mut d, POLLIN)?
-        }
-    }
-    true
-}
-
-/// Append up to `limit` bytes from `fd`. Returns 0 at end of file, and `.None`
-/// when nothing is there yet.
-priv fn read_onto(fd: i32, mut out: std.bytes.Bytes, limit: u64) -> Option<u64> needs { std.os.Libc } fails { Unavailable } {
-    let socket = std.os.from_raw(fd)
-    defer { let _ = std.os.into_raw(move socket) }
-    let count = out.read_from_fd_upto(socket, limit) catch {
-        std.os.Errno { code } => {
-            if code != EAGAIN { fail Unavailable {} }
-            return .None
-        }
-    }
-    .Some(count)
 }
 
 priv fn gone_or_fail<T>(d: Display) -> Shot<T> fails { Unavailable } {

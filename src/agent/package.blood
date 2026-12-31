@@ -4,6 +4,7 @@ Package {
     entry: "agent.main"
     deps: [
         Dep { name: "protocol" }
+        Dep { name: "x11", allow_ffi: true }
     ]
     ffi: Ffi {}
 }

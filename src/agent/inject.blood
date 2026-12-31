@@ -135,7 +135,7 @@ pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc
     i.add_key_releases(mut releases, d.root)
     for button in i.buttons.view_of() {
         releases.input(d.root, i.xtest, BUTTON_RELEASE, button, 0, 0)
-        releases.forget(d.root, i.names.atom(.Button, button))
+        x11.Batch.forget(mut releases, d.root, i.names.atom(.Button, button))
     }
     let _ = releases.send(mut d)?
     i.keys.clear()
@@ -167,14 +167,14 @@ pub fn Injector.unmap(mut i: Injector, mut d: x11.Display) needs { std.os.Libc }
 priv fn Injector.add_key_releases(i: Injector, mut releases: x11.Batch, root: u32) {
     for held in i.keys.view_of() {
         releases.input(root, i.xtest, KEY_RELEASE, held.keycode, 0, 0)
-        releases.forget(root, i.names.atom(.Key, held.keycode))
+        x11.Batch.forget(mut releases, root, i.names.atom(.Key, held.keycode))
         if held.hushed { i.add_unhush(mut releases, root, held.keycode) }
     }
 }
 
 priv fn Injector.add_unhush(i: Injector, mut batch: x11.Batch, root: u32, keycode: u8) {
-    batch.repeat(keycode, true)
-    batch.forget(root, i.names.atom(.Hushed, keycode))
+    x11.Batch.repeat(mut batch, keycode, true)
+    x11.Batch.forget(mut batch, root, i.names.atom(.Hushed, keycode))
 }
 
 /// Release held input because the keyboard focus is elsewhere. Under Hyprland
@@ -464,8 +464,8 @@ priv fn Injector.modifiers_for(i: Injector, keyboard: x11.Keyboard, min_keycode:
 priv fn Injector.hush(mut i: Injector, mut d: x11.Display, mut off: x11.Batch, n: u64) needs { std.os.Libc } fails { x11.Unavailable } {
     let held = i.keys[n]
     if held.hushed || !x11.repeats(mut d, held.keycode)? { return }
-    off.record(d.root, i.owner, i.names.atom(.Hushed, held.keycode))
-    off.repeat(held.keycode, false)
+    x11.Batch.record(mut off, d.root, i.owner, i.names.atom(.Hushed, held.keycode))
+    x11.Batch.repeat(mut off, held.keycode, false)
     i.keys[n].hushed = true
 }
 
@@ -570,7 +570,7 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, raw: u32, pressed: boo
         let keycode = i.keys[n].keycode
         if !pressed {
             let after = x11.batch()
-            after.forget(d.root, i.names.atom(.Key, keycode))
+            x11.Batch.forget(mut after, d.root, i.names.atom(.Key, keycode))
             if i.keys[n].hushed { i.add_unhush(mut after, d.root, keycode) }
             let _ = i.send(mut d, KEY_RELEASE, keycode, 0, 0, mut x11.batch(), after)?
             let _ = i.keys.remove(n) ?? Held { keysym: keysym, keycode: keycode, modifiers: 0, hushed: false }
@@ -618,10 +618,10 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, raw: u32, pressed: boo
     let watch = modifiers != 0 && alone && !i.xwayland
     if map {
         // Recorded first, in the write that maps it, as for a held key.
-        before.record_mapped(d.root, i.owner, i.names.atom(.Mapped, keycode), keysym)
-        before.map(keycode, keysym)
+        x11.Batch.record_mapped(mut before, d.root, i.owner, i.names.atom(.Mapped, keycode), keysym)
+        x11.Batch.map(mut before, keycode, keysym)
     }
-    before.record(d.root, i.owner, i.names.atom(.Key, keycode))
+    x11.Batch.record(mut before, d.root, i.owner, i.names.atom(.Key, keycode))
     let after = x11.batch()
     if watch {
         before.state(i.xkb)
@@ -643,7 +643,7 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     if !pressed {
         let .Some(n) = found else { return }
         let after = x11.batch()
-        after.forget(d.root, i.names.atom(.Button, button))
+        x11.Batch.forget(mut after, d.root, i.names.atom(.Button, button))
         let _ = i.send(mut d, BUTTON_RELEASE, button, 0, 0, mut x11.batch(), after)?
         let _ = i.buttons.remove(n) ?? button
         return
@@ -678,7 +678,7 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
             return
         }
         i.buttons.push(button)
-        before.record(d.root, i.owner, i.names.atom(.Button, button))
+        x11.Batch.record(mut before, d.root, i.owner, i.names.atom(.Button, button))
     }
     let _ = i.send(mut d, BUTTON_PRESS, button, 0, 0, mut before, x11.batch())?
 }

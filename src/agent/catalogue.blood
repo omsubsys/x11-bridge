@@ -1,0 +1,86 @@
+namespace x11
+
+// The agent's own reading of the window list. The connection is in package `x11`.
+
+const ATOM_STRING: u32 = 31
+const ATOM_WINDOW: u32 = 33
+const ATOM_WM_NAME: u32 = 39
+const MAX_WINDOWS: u64 = 4096
+const TITLE_WORDS: u32 = 1024
+
+pub struct Window {
+    pub id: u32
+    pub width: u16
+    pub height: u16
+    pub title: str
+}
+
+priv fn fetch_ids(mut d: Display) -> Vec<u32> needs { std.os.Libc } fails { Unavailable } {
+    let clients = intern_atom(mut d, "_NET_CLIENT_LIST")?
+    let clients_request = get_property_request(d.root, clients, ATOM_WINDOW, MAX_WINDOWS.to_u32(), false)
+    let .Some(clients) = call(mut d, clients_request)? else { fail Unavailable {} }
+    if clients.len() < 32 {
+        fail Unavailable {}
+    }
+    let clients_view = clients.view_of()
+    if std.bytes.load_u32_le(clients_view, 12) != 0u32 {
+        fail Unavailable {}
+    }
+    if clients.byte(1) != 32u8 {
+        fail Unavailable {}
+    }
+    let value_len = std.bytes.load_u32_le(clients_view, 16).to_u64()
+    if value_len > MAX_WINDOWS || 32 + value_len * 4 > clients.len() {
+        fail Unavailable {}
+    }
+    let ids = Vec.with_capacity<u32>(value_len)
+    for index in 0..value_len {
+        ids.push(std.bytes.load_u32_le(clients_view, 32 + index * 4))
+    }
+    ids
+}
+
+/// Read a window title, preferring _NET_WM_NAME/UTF8_STRING over WM_NAME.
+pub fn window_title(mut d: Display, id: u32) -> Option<str> needs { std.os.Libc } fails { Unavailable } {
+    let title_atom = intern_atom(mut d, "_NET_WM_NAME")?
+    let utf8_atom = intern_atom(mut d, "UTF8_STRING")?
+    let title_request = get_property_request(id, title_atom, utf8_atom, TITLE_WORDS, false)
+    let .Some(first_reply) = call(mut d, title_request)? else { return .None }
+    let first_type = std.bytes.load_u32_le(first_reply.view_of(), 8)
+    let title_reply = if first_type == 0u32 {
+        let fallback_request = get_property_request(id, ATOM_WM_NAME, ATOM_STRING, TITLE_WORDS, false)
+        let .Some(fallback) = call(mut d, fallback_request)? else { return .None }
+        fallback
+    } else {
+        first_reply
+    }
+    .Some(property_bytes(title_reply).into_str_lossy())
+}
+
+/// Read a window title as stored, the way Hyprland chooses it: _NET_WM_NAME,
+/// else WM_NAME, each only as UTF8_STRING, STRING or TEXT.
+pub fn raw_title(mut d: Display, id: u32) -> std.bytes.Bytes needs { std.os.Libc } fails { Unavailable } {
+    let title_atom = intern_atom(mut d, "_NET_WM_NAME")?
+    let utf8 = intern_atom(mut d, "UTF8_STRING")?
+    let text = intern_atom(mut d, "TEXT")?
+    for atom in [title_atom, ATOM_WM_NAME] {
+        let request = get_property_request(id, atom, 0, TITLE_WORDS, false)
+        let .Some(reply) = call(mut d, request)? else { break }
+        let kind = std.bytes.load_u32_le(reply.view_of(), 8)
+        if kind == utf8 || kind == text || kind == ATOM_STRING { return property_bytes(reply) }
+    }
+    std.bytes.Bytes.new()
+}
+
+/// Enumerate every _NET_CLIENT_LIST window, minimised ones included, in the
+/// window manager's order. Windows whose geometry or title fails are skipped.
+pub fn catalogue(mut d: Display) -> Vec<Window> needs { std.os.Libc } fails { Unavailable } {
+    let ids = fetch_ids(mut d)?
+    let windows = Vec.new<Window>()
+    for id in ids.view_of() {
+        let .Some(geometry) = get_geometry(mut d, id)? else { continue }
+        let .Some(title) = window_title(mut d, id)? else { continue }
+        windows.push(Window { id: id, width: geometry.width, height: geometry.height, title: title })
+    }
+    windows
+}
