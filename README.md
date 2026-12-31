@@ -1,6 +1,7 @@
 # x11-bridge
 
-The Blood workspace contains the SEAM v1 protocol and a Linux X11 agent.
+The Blood workspace contains the SEAM v1 protocol, the `x11` package (the X server
+connection, for any Blood X client) and a Linux X11 agent.
 The agent lists windows on an authenticated local display and streams one
 window, with opt-in input, resize and plain-text clipboard. It can also launch
 installed applications and stream their windows.
@@ -10,7 +11,7 @@ pass and release publishing resumes.
 ## Test and build
 
 Run `sh scripts/test-blood-e2e.sh` with Docker on Linux ARM64 or x86-64.
-The image pins Blood 0.0.23, runs both packages' tests, checks and lint,
+The image pins Blood 0.0.23, runs the packages' tests, checks and lint,
 and verifies that the agent is statically linked. The isolated Xvfb test
 checks catalogue output against xwininfo and `_NET_CLIENT_LIST`, and rejects invalid options and
 missing X authority.

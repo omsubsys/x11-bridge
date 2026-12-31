@@ -73,9 +73,9 @@ pub fn unmap(mut d: Display, atom: u32, keycode: u8) needs { std.os.Libc } fails
     // replace the master's while the XTEST device keeps the symbol.
     if no_symbol(keys.map, d.min_keycode, keycode) || (property.value.len() >= 8 &&
         only_symbol(keys.map, d.min_keycode, keycode, std.bytes.load_u32_le(property.value.view_of(), 4))) {
-        undo.map(keycode, 0)
+        Batch.map(mut undo, keycode, 0)
     }
-    undo.forget(d.root, atom)
+    Batch.forget(mut undo, d.root, atom)
     let _ = undo.send(mut d)?
 }
 

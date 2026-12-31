@@ -1,0 +1,8 @@
+/// The X11 connection the agent and other Blood X clients share: the local
+/// socket and its authority, requests, replies and events, properties,
+/// selections and extensions.
+Package {
+    name: "x11"
+    version: "0.1.0"
+    ffi: Ffi {}
+}

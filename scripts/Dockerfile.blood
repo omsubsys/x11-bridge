@@ -23,6 +23,7 @@ COPY scripts/clang-static scripts/blood-tests.py ./scripts/
 COPY src ./src
 COPY tests/fixtures ./tests/fixtures
 RUN cd src/protocol && blood test --release && blood check && blood lint
+RUN cd src/x11 && blood test --release && blood check && blood lint
 RUN cd src/agent \
     && blood test --release && blood check && blood lint \
     && blood build agent.main -o /usr/local/bin/x11-bridge-agent \
