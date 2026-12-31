@@ -1754,6 +1754,47 @@ def types_only_into(app, stream, other, text):
 
 
 @check
+def typing_follows_a_switch_with_native_windows(desk):
+    """Both agents know the windows either of them streams, and no others."""
+    first, second = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+    term = desk.open("xterm-test.desktop")
+    one, two, x = first.attach(), second.attach(), term.attach()
+    windows = {"first": (one, first.client, first.typed), "second": (two, second.client, second.typed),
+               "xterm": (x, term.client, lambda: term.log().split(b"\n", 1)[1])}
+    focus(first.client)
+    # Every direction between a native and an X11 window.
+    for n, name in enumerate(["xterm", "first", "second", "first", "xterm", "second"] * 2):
+        stream, client, read = windows[name]
+        before = {other: entry[2]() for other, entry in windows.items()}
+        text = f"Switch{n}\r"
+        stream.type(text)
+        until(lambda: read() == before[name] + text.encode(), f"all of {text!r} in {name}; got {read()!r}; {stream.error()}", 4)
+        assert active() == client["address"], f"{name} is not focused"
+        assert all(entry[2]() == before[other] for other, entry in windows.items() if other != name), "keys in another window"
+
+    # A window nobody streams keeps the focus it was given.
+    for unrelated in (desk.native(), desk.open("gtktest.desktop").client):
+        focus(unrelated)
+        before = {other: entry[2]() for other, entry in windows.items()}
+        for stream, _, _ in windows.values():
+            stream.type("zzz")
+            stream.alive()
+            assert active() == unrelated["address"], "typing moved the focus"
+        assert all(entry[2]() == before[other] for other, entry in windows.items()), "keys in an unfocused window"
+
+    # A killed agent leaves no mark that counts.
+    focus(second.client)
+    two.process.kill()
+    two.process.wait()
+    before = first.typed()
+    one.type("zzz")
+    x.type("zzz")
+    one.alive()
+    assert active() == second.client["address"], "the focus was taken from a window nobody streams any more"
+    assert first.typed() == before
+
+
+@check
 def two_native_terminals_each_get_their_own_input(desk):
     first, second = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
     assert first.lines == ["dock-new", first.name] and second.lines == ["dock-new", second.name], (first.lines, second.lines)

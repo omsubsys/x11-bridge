@@ -799,7 +799,7 @@ priv fn is_shown(mut d: x11.Display, window: u32) -> bool needs { std.os.Libc } 
 
 /// Stream a window after checking that it belongs to this launch, or to the
 /// running application `id`.
-priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<str>) needs { std.sys.Host, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, stream.Stopped } {
+priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<str>) needs { hyprland.Marks, std.sys.Host, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, stream.Stopped } {
     let app: Option<entries.App> = if id is .Some(name) { .Some(find_app(name)?) } else { .None }
     // Subscribe before checking ownership. If the window is destroyed later and
     // its number reused, the queued event still ends this stream.
@@ -850,7 +850,7 @@ priv fn keep_descriptors() needs { std.sys.Fs, std.os.Libc } fails { stream.Stop
 }
 
 /// Run one `--desktop` operation.
-pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, std.sys.IoError, stream.Stopped } {
+pub fn run(args: Vec<str>) needs { hyprland.Marks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, std.sys.IoError, stream.Stopped } {
     // Launched programs inherit the signal mask, so clear it.
     let unblocked = std.sys.SigSet { words: [0u64; 16] }
     let previous = std.sys.SigSet { words: [0u64; 16] }

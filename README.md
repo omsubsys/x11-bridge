@@ -169,15 +169,45 @@ window; keys need focus, on the window or one of its children.
 
 A consumer that switches between its windows, with Alt+Tab say, only starts
 typing into another stream. So where the focus is on a window that another
-stream of this kind has open, a new key press moves it to this stream's window:
-through `hyprctl` under Hyprland, and otherwise by asking the window manager
-with `_NET_ACTIVE_WINDOW`. A repeat, or a key held since before, does not. Focus
-on any other window, such as one picked on the guest itself or a native Wayland
-window, stays there, and keys are dropped until a click.
+stream has open, a new key press moves it to this stream's window: through
+`hyprctl` under Hyprland, where the other may be a
+[`wayland-bridge-agent`](https://github.com/omsubsys/wayland-bridge) stream of a
+native Wayland window, and otherwise by asking the window manager with
+`_NET_ACTIVE_WINDOW`, between desktop streams of this agent. A repeat, or a key
+held since before, does not. Focus on any other window, such as one picked on
+the guest itself, stays there, and keys are dropped until a click. So are those
+for a window that has a modal dialog, which a toolkit would give them to.
 
 Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
 window before a click, to focus an unfocused one that is clicked, which may switch
 workspace, and to move one that hangs off its monitor back onto it.
+
+### Streamed window marks
+
+Under Hyprland, `x11-bridge-agent` and `wayland-bridge-agent` share one record of
+which windows are being streamed, so that typing follows a consumer from either
+kind of window to the other. Each repository carries the same
+`src/agent/streamed.c`; a change to the contract belongs in both.
+
+- A window's mark is the file
+  `$XDG_RUNTIME_DIR/omsubsys-streamed/<HYPRLAND_INSTANCE_SIGNATURE>_<address>`,
+  the Hyprland window address in lower-case hex without `0x`.
+- The directory is this user's, mode 0700. Neither it nor a mark may be a
+  symbolic link. Otherwise nothing is marked and nothing counts as marked.
+- A transport that takes input holds a read lock on the file that belongs to its
+  open file description (`fcntl` `F_OFD_SETLK`), so several can hold it and the
+  kernel drops it when the process goes, however it goes. A mark is live only
+  while such a lock is held, which `F_OFD_GETLK` tells without taking one. The
+  file itself means nothing and is left behind.
+- A new key press, not a repeat or a key held since before, moves the focus to
+  the transport's window only while Hyprland's active window has a live mark,
+  and never under a session lock. A dialog or launcher that holds the keyboard
+  keeps it: Hyprland refuses the request and the key is dropped.
+- An agent from before this neither marks nor looks, so a switch to or from its
+  windows needs a click, as it did.
+
+Between its own X11 windows the agent also marks each desktop stream with the
+selection `_X11_BRIDGE_STREAM_<window id>`, which works with any window manager.
 
 ### Wayland windows
 

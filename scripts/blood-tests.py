@@ -1,6 +1,7 @@
 """Check the Blood agent on authenticated Xvfb."""
 import json
 import ctypes
+import fcntl
 import os
 import re
 import select
@@ -3679,8 +3680,18 @@ def check_desktop(env, spawn, work):
 # logical units and reports a refused dispatch in its result.
 HYPRCTL = r"""#!/usr/bin/lua5.4
 local dir = os.getenv("HYPR_TEST_DIR")
-local mode = io.open(dir .. "/mode"):read("a")
-local log = io.open(dir .. "/log", "a")
+-- Where the keyboard is: what the test wrote, else no answer.
+if arg[1] == "-j" then
+  local file = io.open(dir .. "/focus")
+  if not file then os.exit(1) end
+  print(file:read("a"))
+  os.exit(0)
+end
+-- An agent looking up the window it streams is not a request to act on it, so it
+-- is answered whatever the mode and logged apart.
+local marking = arg[2]:find("streamed at", 1, true) ~= nil
+local mode = marking and "ok" or io.open(dir .. "/mode"):read("a")
+local log = io.open(dir .. (marking and "/marks" or "/log"), "a")
 log:setvbuf("no")
 log:write("call\n")
 if mode == "fail" then os.exit(1) end
@@ -3690,6 +3701,9 @@ if mode == "slow" then os.execute("sleep 0.4") end
 if mode == "ignore" then os.execute("sleep 0.1") end
 assert(arg[1] == "eval" and #arg == 2)
 local state = dofile(dir .. "/state.lua")
+for _, window in ipairs(state.windows) do
+  window.address = window.address or string.format("0x%x", window.xid)
+end
 local function run(...) assert(os.execute(string.format(...))) end
 local function action(name, apply)
   return function(args)
@@ -4103,6 +4117,64 @@ NO_CLICK_FOCUS = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+def file_lock(kind):
+    """A struct flock over a whole file."""
+    return struct.pack("hhqqi", kind, os.SEEK_SET, 0, 0, 0)
+
+
+def mark_is_live(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        found = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, file_lock(fcntl.F_WRLCK))
+    finally:
+        os.close(fd)
+    return struct.unpack("hhqqi", found)[0] != fcntl.F_UNLCK
+
+
+def check_marked_focus(env, state, wm, target, desktop, processed, unfocus, mode, tap, typed, calls, actions, raised):
+    """Under Hyprland the compositor says where the keyboard is, and it moves for
+    a new key press only from a window marked there as streamed."""
+    wm.send_signal(signal.SIGCONT)
+    set_focus(env, target.xid)
+    stream = desktop()
+    marks = Path(state, "omsubsys-streamed")
+    own = marks / f"test_{target.xid:x}"
+    processed(stream)
+    assert mark_is_live(own), "the streamed window was not marked"
+    assert marks.stat().st_mode & 0o777 == 0o700
+
+    def press(letter, locked=False):
+        Path(state, "focus").write_text(
+            '{\n    "address": "0x999",\n    "xwayland": false\n}\n\n\n'
+            f'{{\n    "locked": {str(locked).lower()}\n}}')
+        unfocus()
+        mode("ok")
+        tap(stream, letter)
+        processed(stream)
+
+    def stayed(letter, why):
+        time.sleep(0.2)
+        processed(stream)
+        assert calls() == 0 and get_focus(env) == 0 and not typed(letter), why
+
+    press("f")
+    stayed("f", "a window nobody streams lost the keyboard")
+    held = os.open(marks / "test_999", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.fcntl(held, fcntl.F_OFD_SETLK, file_lock(fcntl.F_RDLCK))
+    press("g", locked=True)
+    stayed("g", "the focus moved under a session lock")
+    press("h")
+    settle(lambda: typed("h"), "a key did not follow a switch from a Wayland window")
+    assert actions() == raised, actions()
+    os.close(held)
+    press("i")
+    stayed("i", "a mark nobody holds still counted")
+    assert stream.close() == 0
+    assert not mark_is_live(own), "the mark outlived its agent"
+    Path(state, "focus").unlink()
+    print("typing follows a switch from a streamed Wayland window, and from no other")
+
+
 def check_click_focus(env, work, wm):
     """Under Hyprland a click gives an unfocused desktop window the keyboard."""
     wm.terminate()
@@ -4303,6 +4375,10 @@ def check_click_focus(env, work, wm):
         settle(lambda: typed("s"), "a key after a click was lost once focus had been slow")
         assert stream.close() == 0
         print("focus that was once slow is waited for again")
+
+        check_marked_focus(env=env, state=state, wm=wm, target=target, desktop=lambda: desktop(
+            dict(hyprland, XDG_RUNTIME_DIR=str(state))), processed=processed, unfocus=unfocus, mode=mode,
+            tap=tap, typed=typed, calls=calls, actions=actions, raised=raised)
 
         stream = desktop()
         unfocus()
