@@ -7,6 +7,8 @@ const POLL_MS: i32 = 250
 const FIRST_WINDOW_NS: u64 = 20_000_000_000
 const LAST_WINDOW_NS: u64 = 3_000_000_000
 const SESSION_NS: u64 = 10_000_000_000
+// An X11 launch goes on without the locale rather than wait longer for it.
+const LOCALE_NS: u64 = 2_000_000_000
 // Longer than the 25 seconds D-Bus allows an activated application to start.
 pub const LAUNCH_NS: u64 = 30_000_000_000
 const EINTR: i32 = 4
@@ -95,9 +97,9 @@ priv fn import_session(mut env: Vec<str>, output: std.bytes.Bytes) -> bool {
 }
 
 /// The user's systemd manager's environment, as `env -0` output.
-priv fn manager_environment(env: Vec<str>) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+priv fn manager_environment(env: Vec<str>, timeout_ns: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
     let query: Vec<str> = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
-    spawn.capture(query, env, SESSION_NS) catch { std.sys.IoError { .. } => .None }
+    spawn.capture(query, env, timeout_ns) catch { std.sys.IoError { .. } => .None }
 }
 
 /// Add what Wayland windows need and this login lacks, leaving what it has.
@@ -127,7 +129,7 @@ priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, s
     if display && !compositor { return }
     let env = spawn.environment()
     let began = std.sys.Clock.now()
-    let output = manager_environment(env)
+    let output = manager_environment(env, SESSION_NS)
     if display {
         // X11 works without the answer, so its absence is not a failure.
         let .Some(text) = output else { return }
@@ -149,7 +151,11 @@ priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, s
 /// The environment a terminal is started in, marked as this launch's.
 priv fn terminal_environment(token: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
     let env = spawn.environment()
-    if manager_environment(env) is .Some(manager) { launcher.desktop_environment(mut env, manager) }
+    let own = env.clone()
+    if manager_environment(env, SESSION_NS) is .Some(manager) {
+        launcher.desktop_environment(mut env, manager)
+        launcher.add_locale(mut env, own, manager)
+    }
     env.retain { entry => !entry.starts_with("$WAYLAND=") && !entry.starts_with("$ADDED=") }
     spawn.set(mut env, MARKER, token)
     env
@@ -219,6 +225,8 @@ priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs 
 /// Returns the process left running, if any, which this one has to reap.
 priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { stream.Stopped } {
     let env = spawn.environment()
+    // An SSH login often has no locale, or not the desktop's.
+    if manager_environment(env, LOCALE_NS) is .Some(manager) { launcher.add_locale(mut env, spawn.environment(), manager) }
     env.retain { entry => !entry.starts_with("$WAYLAND=") }
     without_added(mut env)
     spawn.set(mut env, MARKER, token)

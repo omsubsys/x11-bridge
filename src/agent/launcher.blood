@@ -63,6 +63,33 @@ pub fn desktop_environment(mut env: Vec<str>, manager: std.bytes.Bytes) {
     }
 }
 
+priv fn is_locale(key: str) -> bool {
+    key == "LANG" || key == "LANGUAGE" || key.starts_with("LC_")
+}
+
+/// Give a launch the desktop session's locale, from `env -0` of the user
+/// manager. A variable this process was started with, unless empty, wins over
+/// the session's. When it names a language itself, the session's `LC_ALL` and
+/// `LANGUAGE`, which would override that, are left out.
+pub fn add_locale(mut env: Vec<str>, own: Vec<str>, manager: std.bytes.Bytes) {
+    env.retain { entry =>
+        let pair = std.text.split_once(entry, "=") catch { std.NotFound { .. } => return true }
+        !is_locale(pair.before)
+    }
+    let text = std.text.from_utf8_lossy(manager.view_of())
+    for entry in text.split("\0") {
+        let pair = std.text.split_once(entry, "=") catch { std.NotFound { .. } => continue }
+        if is_locale(pair.before) { spawn.set(mut env, pair.before, pair.after) }
+    }
+    if !value(own, "LANG").is_empty() || !value(own, "LC_ALL").is_empty() {
+        env.retain { entry => !entry.starts_with("LC_ALL=") && !entry.starts_with("LANGUAGE=") }
+    }
+    for entry in own {
+        let pair = std.text.split_once(entry, "=") catch { std.NotFound { .. } => continue }
+        if is_locale(pair.before) && !pair.after.is_empty() { spawn.set(mut env, pair.before, pair.after) }
+    }
+}
+
 /// The value of a variable in `KEY=VALUE` entries.
 pub fn value(env: Vec<str>, key: str) -> str {
     let prefix = "$key="
@@ -249,6 +276,30 @@ test "a terminal gets the desktop's environment without the SSH marks" {
     desktop_environment(mut env, manager)
     assert env == ["HOME=/h", "PATH=/om:/bin", "OMARCHY_PATH=/om"]
     assert value(env, "PATH") == "/om:/bin" && value(env, "NONE") == ""
+}
+
+priv fn session_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+test "a launch gets the session's locale" {
+    let session = session_of("LANG=en_US.UTF-8\0LC_TIME=de_DE.UTF-8\0LANGUAGE=en\0PATH=/s\0")
+    let env: Vec<str> = ["PATH=/bin"]
+    add_locale(mut env, ["PATH=/bin"], session)
+    assert env == ["PATH=/bin", "LANG=en_US.UTF-8", "LC_TIME=de_DE.UTF-8", "LANGUAGE=en"]
+}
+
+test "the agent's own locale wins over the session's" {
+    let session = session_of("LANG=en_US.UTF-8\0LC_ALL=en_US.UTF-8\0LANGUAGE=en\0LC_TIME=de_DE.UTF-8\0")
+    let env: Vec<str> = ["LANG=fr_FR.UTF-8"]
+    add_locale(mut env, ["LANG=fr_FR.UTF-8"], session)
+    assert env == ["LC_TIME=de_DE.UTF-8", "LANG=fr_FR.UTF-8"]
+    // An empty value sets nothing.
+    add_locale(mut env, ["LANG=", "LC_TIME=C"], session)
+    assert value(env, "LANG") == "en_US.UTF-8" && value(env, "LC_TIME") == "C"
+    assert value(env, "LC_ALL") == "en_US.UTF-8"
 }
 
 priv fn line_of(text: str) -> str {

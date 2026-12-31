@@ -5059,6 +5059,23 @@ def check_wayland(env, work):
         assert watch.line() == "wl:10" and watch.finish()[0] == 0
         print("a terminal's messages are bounded")
 
+        # Launches get the desktop's locale, under whatever the login set.
+        manager["LANG"] = "en_US.UTF-8"
+        manager["LC_TIME"] = "de_DE.UTF-8"
+        (home / "manager.env").write_text("".join(f"{k}={v}\0" for k, v in manager.items()))
+        program(tools / "dumps", f"env > {home}/locale.new; mv {home}/locale.new {home}/locale\nexec sleep 1\n")
+        entry("plain.desktop", "Exec=dumps\n")
+        plain = {k: v for k, v in ssh.items() if k != "LANG" and not k.startswith("LC_")}
+        for login, expected in (({}, {"LANG": "en_US.UTF-8", "LC_TIME": "de_DE.UTF-8"}),
+                                ({"LANG": "C.UTF-8", "LC_TIME": ""}, {"LANG": "C.UTF-8", "LC_TIME": "de_DE.UTF-8"})):
+            (home / "locale").unlink(missing_ok=True)
+            watch = Watch(dict(plain, **login), "launch", token, "plain.desktop")
+            settle(lambda: (home / "locale").exists(), "nothing was launched")
+            got = dict(line.split("=", 1) for line in (home / "locale").read_text().splitlines() if "=" in line)
+            assert {k: got.get(k) for k in expected} == expected, got
+            watch.finish()
+        print("a launch gets the session's locale")
+
         # Nor does the bound wear out: it is met every 48 KB or so, here some
         # sixty times with sixteen open files allowed.
         kept = home / "relay.log"

@@ -225,6 +225,15 @@ Chromium and Omarchy web apps each run in their own data directory under
 request to a browser that is already running. A running AppImage is found through
 its FUSE mount, which needs a kernel that reports `fuse_connection` in `fdinfo`.
 
+### Locale
+
+A launched application gets `LANG`, `LANGUAGE` and `LC_*` from the user's
+systemd manager, which holds the desktop session's. A variable set, and not
+empty, in the agent's own environment wins, including one `sshd` accepted from
+the client. If that sets `LANG` or `LC_ALL`, the session's `LC_ALL` and
+`LANGUAGE` are left out, as they would override it. An application already
+running keeps its own locale.
+
 ## Releases
 
 Push a tag that matches the version in `src/agent/package.blood`, such as
