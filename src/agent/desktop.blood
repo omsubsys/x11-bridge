@@ -603,7 +603,8 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
                 answered = true
                 let present = Vec.new<u32>()
                 for window in windows {
-                    let ours = wayland.reused.contains((window.id, window.pid)) || has_marker(window.pid, token)
+                    let ours = wayland.reused.contains((window.id, window.pid)) || window.tags.contains(tag_of(token)) ||
+                        has_marker(window.pid, token)
                     if !ours || present.contains(window.id) { continue }
                     if !shown.contains(window.id) {
                         if window.hidden { continue }
@@ -715,6 +716,25 @@ priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str)
     watch(mut d, res, token, Vec.new<u32>(), .None, .Some(pid), mut wayland)?
 }
 
+/// The Hyprland tag on a window that was attributed to this launch, as a
+/// browser's is, whose process carries no mark.
+priv fn tag_of(token: str) -> str {
+    "x11bridge-$token"
+}
+
+/// Ask a browser, running or not, for a window of this launch's own. Its
+/// process is left unmarked: it outlives the launch and also opens windows for
+/// the person at the machine.
+priv fn open_browser(mut d: x11.Display, res: u8, app: entries.App, request: browser.Request, token: str, mut wayland: Native) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+    // A window that could not be streamed would only be left behind.
+    let _ = native.streamer()?
+    let env = terminal_environment(token)
+    env.retain { entry => !entry.starts_with("$MARKER=") }
+    let window = browser.open(app, request, env, tag_of(token), token, mut wayland.compositor)?
+    wayland.reused.push((window.id, window.pid))
+    watch(mut d, res, token, Vec.new<u32>(), .None, .None, mut wayland)?
+}
+
 priv fn ids(windows: Vec<native.Window>) -> Vec<u32> {
     let out = Vec.new<u32>()
     for window in windows { out.push(window.id) }
@@ -728,11 +748,20 @@ priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) 
     if wayland_wanted() && reuse && !reusable(app) { std.sys.Stdio.write_out("dock-new\n")? }
     if wayland_wanted() && launcher.picks_agent(app) && native.connect().present() && offer_agents(token)? { return }
     let owner = persistent.of(app)?
+    let wayland = native_session()
+    // A browser gives a new request to the process already running, which
+    // carries no mark. Its window has to be asked for and recognised.
+    if wayland.active && !owner.special() {
+        if browser.request(app) is .Some(request) {
+            if reuse && reusable(app) { std.sys.Stdio.write_out("dock-new\n")? }
+            open_browser(mut d, res, app, request, token, mut wayland)?
+            return
+        }
+    }
     // Clients that did not ask for Wayland windows keep the X11 reuse they had.
     let again = reuse && (reusable(app) || !wayland_wanted())
     let existing = if again { existing_windows(mut d, res, app, owner)? } else { Vec.new<u32>() }
     let launched: Option<u32> = .None
-    let wayland = native_session()
     if existing.is_empty() {
         if wayland.active {
             wayland.class = app.startup_wm_class.clone()
@@ -788,7 +817,7 @@ priv fn attach_native(token: str, window: u32, id: Option<str>) needs { std.sys.
     let owner: Option<u32> = .None
     if found.len() == 1 {
         let listed = found[0].clone()
-        let owned = has_marker(listed.pid, token)
+        let owned = listed.tags.contains(tag_of(token)) || has_marker(listed.pid, token)
         if !owned && app is .Some(running) {
             owned = reusable(running) && belongs(running, listed)
         }

@@ -180,7 +180,7 @@ every operation behaves as above.
 | Line or operation | Meaning |
 | --- | --- |
 | `wl:N` | A Wayland window of this launch; `N` is the low 32 bits of its Hyprland address |
-| `dock-new` | First line of `open` for an `X-Omarchy-Dock-Click=new` entry: opening it again means another window |
+| `dock-new` | First line of `open` for an `X-Omarchy-Dock-Click=new` or browser entry: opening it again means another window |
 | `--desktop attach-app TOKEN wl:N ID` | Streams it with `wayland-bridge-agent` |
 | `choose`, then `agent<TAB>ID` lines | Omarchy has no default agent; nothing was launched |
 | `--desktop open-agent TOKEN APPID AGENTID` | Runs `omarchy-default-agent AGENTID`, then prints the windows |
@@ -220,9 +220,31 @@ second copy. A login without `DISPLAY` takes the desktop's variables,
 `WAYLAND_DISPLAY` included, from the user manager, as it always has; a login with
 a display has no `WAYLAND_DISPLAY` added to its X11 launches.
 
-Chromium and Omarchy web apps each run in their own data directory under
-`$XDG_DATA_HOME/omarchy-launchpad`, because Chromium would otherwise hand the
-request to a browser that is already running. A running AppImage is found through
+### Browsers and web apps
+
+This applies to clients that set `X11_BRIDGE_WAYLAND=1`, under Hyprland. A
+running Chromium browser takes a new launch's command line and the new process
+exits, so the window belongs to a process without the launch's mark. Each `open`
+or `launch` of such an entry asks for a new window and never shows one that was
+already open. The browser keeps the user's profile and logins.
+
+- A browser entry (Google Chrome, Brave, Edge, Vivaldi, or
+  `omarchy-launch-browser`) is asked for a window whose first tab is titled with
+  the launch's token. That tab closes itself after two seconds and leaves
+  `about:blank`: the new tab page cannot be named on a command line. Its `data:`
+  URL stays in the browser's history.
+- A web app (a `chrome-*` `StartupWMClass`, or `omarchy-launch-webapp`) is found
+  as the one new window of its class, so launches of web apps take turns. If two
+  such windows appear within a second, as when the person at the desktop opens
+  the same app just then, the launch fails and leaves both open.
+
+The window found is given the Hyprland tag `x11bridge-TOKEN`, which `watch` and
+`attach-app` go by. The browser process is not marked, so only that window is
+streamed: windows it opens later, popups included, are not. Closing the viewer
+leaves the window open.
+
+Stock `chromium.desktop` and its web apps run in their own data directory under
+`$XDG_DATA_HOME/omarchy-launchpad` instead. A running AppImage is found through
 its FUSE mount, which needs a kernel that reports `fuse_connection` in `fdinfo`.
 
 ### Locale

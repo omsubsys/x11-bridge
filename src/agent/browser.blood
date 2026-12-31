@@ -1,0 +1,275 @@
+namespace browser
+
+// Chromium browsers keep one process for each profile. A second launch hands
+// its command line to that process and exits, so the window it opens belongs to
+// a process that was there before and carries no launch mark.
+
+const FIRST_WINDOW_NS: u64 = 20_000_000_000
+/// A web app's window has to stay the only new one of its class this long.
+const SETTLE_NS: u64 = 1_000_000_000
+/// How long the marking tab lasts. The window keeps it as its first title.
+const MARK_MS: u64 = 2000
+const QUERY_NS: u64 = 5_000_000_000
+const O_WRONLY: i32 = 1
+const O_CREAT: i32 = 64
+const O_EXCL: i32 = 128
+const O_CLOEXEC: i32 = 524288
+
+pub enum Request {
+    /// A browser window, asked for with a title only it has.
+    Window { command: Vec<str> }
+    /// A web app, whose window has a class of its own. `stem` is that class
+    /// without the name of the browser profile.
+    App { stem: str }
+}
+
+priv fn is_browser(program: str) -> bool {
+    let names: Vec<str> = [
+        "google-chrome-stable", "google-chrome", "google-chrome-beta", "chromium", "brave", "brave-origin",
+        "microsoft-edge-stable", "vivaldi-stable"
+    ]
+    names.contains(std.path.file_name(program) ?? "")
+}
+
+/// Everything up to the profile, which the last `-` starts.
+priv fn stem_of(class: str) -> Option<str> {
+    if !class.starts_with("chrome-") { return .None }
+    let end = std.text.rfind(class, "-") catch { std.NotFound { .. } => return .None }
+    if end <= 6 { return .None }
+    .Some(class[0..end + 1].clone())
+}
+
+/// The class Chromium gives `--app=URL`: the host, `_`, and the path with `_`
+/// for `/`.
+priv fn url_stem(url: str) -> Option<str> {
+    let parts = std.text.split_once(url, "://") catch { std.NotFound { .. } => return .None }
+    let rest = parts.after.clone()
+    for mark in ["?", "#"] {
+        let cut = std.text.split_once(rest, mark) catch { std.NotFound { .. } => continue }
+        rest = cut.before.clone()
+    }
+    let slash = std.text.find(rest, "/") catch { std.NotFound { .. } => rest.len() }
+    let host: str = rest[0..slash].clone()
+    if host.is_empty() { return .None }
+    let path: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    .Some("chrome-${host}_${std.text.replace(path, "/", "_")}-")
+}
+
+pub fn class_is(class: str, stem: str) -> bool {
+    class.starts_with(stem) && !class[stem.len()..class.len()].contains("-")
+}
+
+/// What an entry asks of a Chromium browser, with `default` the command of the
+/// default browser.
+priv fn classify(app: entries.App, default: Option<Vec<str>>) -> Option<Request> {
+    let command = app.command?
+    let program = std.path.file_name(command[0]) ?? ""
+    if program == "omarchy-launch-browser" {
+        let browser = default?
+        if command.len() != 1 || !is_browser(browser[0]) { return .None }
+        return .Some(.Window { command: browser.clone() })
+    }
+    if is_browser(command[0]) {
+        for word in command {
+            if word.starts_with("--app=") {
+                return url_stem(word[6..word.len()].clone()).map({ move stem => Request.App { stem: stem } })
+            }
+            if word.starts_with("--app-id=") { return .Some(.App { stem: "chrome-${word[9..word.len()]}-" }) }
+        }
+        return .Some(.Window { command: command.clone() })
+    }
+    // Omarchy's web apps, and the handlers that open one, say their class.
+    if stem_of(app.startup_wm_class ?? "") is .Some(stem) { return .Some(.App { stem: stem.clone() }) }
+    if program == "omarchy-launch-webapp" && command.len() == 2 {
+        return url_stem(command[1]).map({ move stem => Request.App { stem: stem } })
+    }
+    .None
+}
+
+/// The command of the default browser's own entry.
+priv fn default_command() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let output = spawn.capture(["omarchy-cmd-default-browser"], spawn.environment(), QUERY_NS) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text = output?
+    let id = std.text.trim(std.text.from_utf8_lossy(text.view_of())).clone()
+    for app in entries.applications() {
+        if app.id == id { return app.command.clone() }
+    }
+    .None
+}
+
+pub fn request(app: entries.App) -> Option<Request> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let command = app.command?
+    let default: Option<Vec<str>> = if (std.path.file_name(command[0]) ?? "") == "omarchy-launch-browser" {
+        default_command()
+    } else {
+        .None
+    }
+    classify(app, default)
+}
+
+/// The command that asks for a window whose first tab is titled `marker`. That
+/// tab closes itself, leaving a blank one; the browser's own new tab page
+/// cannot be named on a command line.
+priv fn window_command(command: Vec<str>, marker: str) -> Vec<str> {
+    let argv = command.clone()
+    argv.push("--new-window")
+    argv.push("data:text/html,<title>$marker</title><script>setTimeout(close,$MARK_MS)</script>")
+    argv.push("about:blank")
+    argv
+}
+
+priv fn marked(window: native.Window, marker: str) -> bool {
+    window.title.starts_with(marker) || window.initial_title.starts_with(marker)
+}
+
+priv fn abandoned(path: str) -> bool needs { std.sys.Fs } {
+    let holder = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    !holder.is_empty() && !(std.sys.Fs.exists("/proc/$holder") ?? true)
+}
+
+/// Web app windows cannot be told apart, so launches of them take turns: the
+/// file holds the process that has the turn.
+priv fn take_turn() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !folder.starts_with("/") { return .None }
+    let path = std.path.join(folder, "x11-bridge-webapp.lock")
+    let own = std.sys.Fs.read_link("/proc/self") catch { std.sys.IoError { .. } => return .None }
+    let deadline = std.sys.Clock.now() + FIRST_WINDOW_NS + SETTLE_NS
+    while std.sys.Clock.now() < deadline {
+        if (try std.os.Libc.open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 384u32)) is .Ok(fd) {
+            let _ = try std.os.Libc.write(fd, std.bytes.of_str(own).view_of())
+            std.os.close_quiet(move std.os.from_raw(fd))
+            return .Some(path)
+        }
+        // A holder that was killed leaves its file behind.
+        if abandoned(path) { let _ = try std.os.Libc.unlink(path) }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    .None
+}
+
+/// Wait for the one window that is this launch's.
+priv fn find(request: Request, marker: str, before: Vec<u32>, mut compositor: native.Compositor) -> native.Window needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { stream.Stopped } {
+    let deadline = std.sys.Clock.now() + FIRST_WINDOW_NS
+    let since: Option<u64> = .None
+    loop {
+        let last = std.sys.Clock.now() >= deadline
+        let answer = if last { compositor.look(native.LAST_NS) } else { compositor.windows(native.PATIENT_NS) }
+        if answer is .Some(windows) {
+            match request {
+                .Window { .. } => {
+                    for window in windows {
+                        if marked(window, marker) { return window.clone() }
+                    }
+                }
+                .App { stem } => {
+                    let new = Vec.new<native.Window>()
+                    for window in windows {
+                        if !before.contains(window.id) && class_is(window.class, stem) { new.push(window.clone()) }
+                    }
+                    if new.len() > 1 {
+                        fail stream.Stopped { reason: "Several windows of this web app opened at once, so which is this launch's cannot be told. They were left open." }
+                    }
+                    if new.len() == 1 {
+                        let first = since ?? std.sys.Clock.now()
+                        since = .Some(first)
+                        if std.sys.Clock.now() >= first + SETTLE_NS || last { return new[0].clone() }
+                    } else {
+                        since = .None
+                    }
+                }
+            }
+        }
+        if last {
+            fail stream.Stopped { reason: "The browser was asked for a window, but none that can be identified appeared within 20 seconds." }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Ask for a window, find it and tag it as this launch's.
+pub fn open(app: entries.App, request: Request, env: Vec<str>, tag: str, token: str, mut compositor: native.Compositor) -> native.Window needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { stream.Stopped } {
+    let marker = "x11-bridge-$token"
+    let turn: Option<str> = if request is .App { .. } { take_turn() } else { .None }
+    defer { if turn is .Some(path) { let _ = try std.os.Libc.unlink(path) } }
+    let before = Vec.new<u32>()
+    let .Some(windows) = compositor.ask() else {
+        fail stream.Stopped { reason: "Hyprland did not list its windows, so a new window could not be recognised. Nothing was launched." }
+    }
+    for window in windows { before.push(window.id) }
+    match request {
+        .Window { command } => {
+            let argv = window_command(command, marker)
+            // Omarchy starts applications in a scope of their own, apart from
+            // this login.
+            if native.program("uwsm-app", launcher.value(env, "PATH")) is .Some(wrapper) {
+                let wrapped: Vec<str> = [wrapper.clone(), "--"]
+                for arg in argv { wrapped.push(arg.clone()) }
+                argv = move wrapped
+            }
+            let _ = spawn.detach(argv, env) catch {
+                std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start the browser" }
+            }
+        }
+        .App { .. } => {
+            let ran = spawn.run(["gio", "launch", app.path.clone()], env, FIRST_WINDOW_NS) catch {
+                std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
+            }
+            if ran != .Some(true) { fail stream.Stopped { reason: "GIO could not launch the desktop entry." } }
+        }
+    }
+    let window = find(request, marker, before, mut compositor)?
+    if !compositor.tag(window, tag) {
+        // Only a marked window is certainly this launch's to close.
+        if request is .Window { .. } { let _ = compositor.close(window) }
+        fail stream.Stopped { reason: "Hyprland did not record the new window as this launch's." }
+    }
+    window
+}
+
+priv fn entry(command: Vec<str>, class: Option<str>) -> entries.App {
+    entries.App {
+        id: "a.desktop", name: "a", path: "/a.desktop", exec: .None, command: .Some(command.clone()),
+        startup_wm_class: class.clone(), dbus_activatable: false, dock_click_new: false
+    }
+}
+
+priv fn stem(request: Option<Request>) -> str {
+    if request is .Some(.App { stem }) { stem.clone() } else { "" }
+}
+
+priv fn program(request: Option<Request>) -> str {
+    if request is .Some(.Window { command }) { command[0].clone() } else { "" }
+}
+
+test "browser entries ask for a window" {
+    let chrome: Vec<str> = ["/usr/bin/google-chrome-stable"]
+    assert program(classify(entry(chrome, .Some("Google-chrome")), .None)) == "/usr/bin/google-chrome-stable"
+    assert program(classify(entry(["omarchy-launch-browser"], .None), .Some(chrome))) == "/usr/bin/google-chrome-stable"
+    assert classify(entry(["omarchy-launch-browser"], .None), .Some(["firefox"])).is_none()
+    assert classify(entry(["omarchy-launch-browser"], .None), .None).is_none()
+    assert classify(entry(["obsidian"], .Some("md.obsidian.Obsidian")), .None).is_none()
+    assert classify(entry(["xterm"], .None), .None).is_none()
+}
+
+test "web app entries are found by class" {
+    let youtube: Vec<str> = ["omarchy-launch-webapp", "https://youtube.com/"]
+    assert stem(classify(entry(youtube, .Some("chrome-youtube.com__-Default")), .None)) == "chrome-youtube.com__-"
+    assert stem(classify(entry(youtube, .None), .None)) == "chrome-youtube.com__-"
+    assert stem(classify(entry(["omarchy-webapp-handler-hey"], .Some("chrome-app.hey.com__-Default")), .None)) == "chrome-app.hey.com__-"
+    assert stem(classify(entry(["google-chrome-stable", "--app=https://discord.com/channels/@me?x=1"], .None), .None)) == "chrome-discord.com__channels_@me-"
+    assert stem(classify(entry(["google-chrome-stable", "--app-id=abc"], .None), .None)) == "chrome-abc-"
+    assert class_is("chrome-youtube.com__-Profile_1", "chrome-youtube.com__-")
+    assert !class_is("chrome-youtube.com__-x-Default", "chrome-youtube.com__-")
+    assert !class_is("google-chrome", "chrome-youtube.com__-")
+}
+
+test "the marked window is asked for in its own window" {
+    let argv = window_command(["chrome", "--incognito"], "x11-bridge-00")
+    assert argv.len() == 5 && argv[1] == "--incognito" && argv[2] == "--new-window" && argv[4] == "about:blank"
+    assert argv[3].contains("<title>x11-bridge-00</title>")
+}

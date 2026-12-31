@@ -2943,9 +2943,9 @@ def check_stream_errors(env, spawn):
 class Watch:
     """A desktop operation that prints one window identity per line."""
 
-    def __init__(self, env, *args, blocked=(), preexec=None, **options):
+    def __init__(self, env, *args, blocked=(), preexec=None, command=BLOOD_AGENT, **options):
         self.process = subprocess.Popen(
-            [BLOOD_AGENT, "--desktop", *args], env=env,
+            [command, "--desktop", *args], env=env,
             preexec_fn=lambda: (signal.pthread_sigmask(signal.SIG_BLOCK, blocked), preexec and preexec()),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.pending = b""
@@ -5058,6 +5058,57 @@ def check_wayland(env, work):
         show(window(10, terminal, "noisy"))
         assert watch.line() == "wl:10" and watch.finish()[0] == 0
         print("a terminal's messages are bounded")
+
+        # A browser that is already running takes the request and exits, so the
+        # window belongs to a process without the launch's mark.
+        running = 4000000
+        program(tools / "hyprctl",
+                f'if [ "$1" = eval ]; then printf "%s\\n" "$2" >> {home}/evals; echo ok; else cat {listing}; fi\n')
+        program(tools / "google-chrome-stable", f'printf "%s\\n" "$@" > {home}/args.new; mv {home}/args.new {home}/args\n')
+        entry("google-chrome.desktop", "Exec=google-chrome-stable %U\nStartupWMClass=google-chrome\n")
+        theirs = {"address": "0x55aa00000020", "pid": running, "class": "google-chrome", "focusHistoryID": 0}
+        chrome = dict(theirs, address="0x55aa00000021", focusHistoryID=1)
+        show(theirs)
+        watch = Watch(opted, "open", token, "google-chrome.desktop", command=agent)
+        assert watch.line() == "dock-new"
+        settle(lambda: (home / "args").exists(), "the browser was not asked for a window")
+        asked = (home / "args").read_text().splitlines()
+        (home / "args").unlink()
+        marker = f"x11-bridge-{token}"
+        assert asked[0] == "--new-window" and f"<title>{marker}</title>" in asked[1], asked
+        # The person opens a window at the same moment.
+        other_theirs = dict(theirs, address="0x55aa00000022")
+        show(theirs, other_theirs, dict(chrome, title="about:blank", initialTitle=f"{marker} - Google Chrome"))
+        assert watch.line() == "wl:33" and watch.line(timeout=1) is None
+        recorded = (home / "evals").read_text()
+        assert "address:0x55aa00000021" in recorded and f"+x11bridge-{token}" in recorded, recorded
+        assert watch.finish()[0] == 0
+        show(theirs, dict(chrome, tags=[f"x11bridge-{token}"]))
+        again = Watch(opted, "watch", token)
+        assert again.line() == "wl:33" and again.line(timeout=1) is None and again.finish()[0] == 0
+        assert desktop("attach-app", token, "wl:33", "google-chrome.desktop", command=agent).returncode == 0
+        for args in (["attach-app", token, "wl:32", "google-chrome.desktop"],
+                     ["attach-app", other, "wl:33", "google-chrome.desktop"]):
+            assert b"no longer belongs" in desktop(*args, command=agent).stderr, args
+        print("a running browser's new window is recognised, and no other")
+
+        entry("video.desktop", "Exec=omarchy-launch-webapp https://video.test/\n"
+              "StartupWMClass=chrome-video.test__-Default\n")
+        program(tools / "omarchy-launch-webapp", f"echo $1 > {home}/webapp\n")
+        app = {"pid": running, "class": "chrome-video.test__-Default"}
+        theirs = dict(app, address="0x55aa00000030")
+        for opened, expected in (((0x31,), "wl:49"), ((0x32, 0x33), None)):
+            (home / "webapp").unlink(missing_ok=True)
+            show(theirs)
+            watch = Watch(opted, "open", token, "video.desktop", command=agent)
+            assert watch.line() == "dock-new"
+            settle(lambda: (home / "webapp").exists(), "the web app was not launched")
+            show(theirs, *[dict(app, address=f"0x55aa{n:08x}") for n in opened])
+            assert watch.line(timeout=10) == expected
+            status, error = watch.finish()
+            assert (status == 0) if expected else ("Several windows" in error), (status, error)
+        assert not list(runtime.iterdir()), "a lock or log was left"
+        print("a web app's new window is recognised, and two are not guessed between")
 
         # Launches get the desktop's locale, under whatever the login set.
         manager["LANG"] = "en_US.UTF-8"

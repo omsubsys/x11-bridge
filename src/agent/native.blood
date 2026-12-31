@@ -26,6 +26,12 @@ pub struct Window {
     pub hidden: bool
     /// How long since it had the focus: 0 is the window that has it.
     pub focus: u64
+    /// The whole address, as Hyprland's dispatchers take it.
+    pub address: str
+    pub title: str
+    /// The title the window was first shown with.
+    pub initial_title: str
+    pub tags: Vec<str>
 }
 
 /// The way to ask about Wayland windows. An empty `hyprctl` is no way.
@@ -126,7 +132,38 @@ priv fn window(value: std.json.Value) -> Option<Window> {
     } else {
         std.u64.MAX
     }
-    .Some(Window { id: id, pid: pid.to_u32(), class: class, hidden: hidden, focus: focus })
+    let title = if member(value, "title") is .Some(.Str { value: text }) { text.clone() } else { "" }
+    let initial_title = if member(value, "initialTitle") is .Some(.Str { value: text }) { text.clone() } else { "" }
+    let tags = Vec.new<str>()
+    if member(value, "tags") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value: text } { tags.push(text.clone()) }
+        }
+    }
+    .Some(Window {
+        id: id, pid: pid.to_u32(), class: class, hidden: hidden, focus: focus
+        address: address.clone(), title: title, initial_title: initial_title, tags: tags
+    })
+}
+
+/// Run one dispatcher on `window`. `dispatcher` is Lua naming it as `target`.
+priv fn Compositor.apply(c: Compositor, window: Window, dispatcher: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let target = "'address:${window.address}'"
+    let text = "local target = $target; local result = hl.dispatch($dispatcher); assert(type(result) ~= 'table' or result.ok ~= false)"
+    let argv: Vec<str> = [c.hyprctl.clone(), "eval", text]
+    let output = spawn.capture(argv, spawn.environment(), PATIENT_NS) catch { std.sys.IoError { .. } => .None }
+    let .Some(answer) = output else { return false }
+    std.text.trim(std.text.from_utf8_lossy(answer.view_of())) == "ok"
+}
+
+/// Tags stay with a window until it closes, so a later process can read them.
+pub fn Compositor.tag(c: Compositor, window: Window, tag: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    c.apply(window, "hl.dsp.window.tag({window = target, tag = '+$tag'})")
+}
+
+/// Ask the window to close, as its close button would.
+pub fn Compositor.close(c: Compositor, window: Window) -> bool needs { std.sys.Env, std.sys.Process } {
+    c.apply(window, "hl.dsp.window.close({window = target})")
 }
 
 /// `.None` when this is not Hyprland's client list.
@@ -140,30 +177,43 @@ pub fn parse(response: [u8]) -> Option<Vec<Window>> {
     .Some(out)
 }
 
-/// Become the streaming agent, which keeps this process's standard streams.
-pub fn hand_off(id: u32, pid: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
+/// The streaming agent beside this one.
+pub fn streamer() -> str needs { std.sys.Fs, std.sys.Process } fails { stream.Stopped } {
     let own = std.sys.Process.self_path() catch {
         std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot find this agent's own path" }
     }
     let folder = std.path.parent(own) catch {
         std.NotFound { .. } => fail stream.Stopped { reason: "cannot find this agent's own folder" }
     }
-    let streamer = std.path.join(folder, STREAMER)
-    if !(std.sys.Fs.exists(streamer) ?? false) {
+    let path = std.path.join(folder, STREAMER)
+    if !(std.sys.Fs.exists(path) ?? false) {
         fail stream.Stopped { reason: "Wayland windows need $STREAMER beside x11-bridge-agent. Use Set up access in Manage Machines to install the bridge agent." }
     }
+    path
+}
+
+/// Become the streaming agent, which keeps this process's standard streams.
+pub fn hand_off(id: u32, pid: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
+    let program = streamer()?
     let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     let instance = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
     if display.is_empty() || instance.is_empty() {
         fail stream.Stopped { reason: "The desktop session did not say which Wayland display and Hyprland instance to use." }
     }
     let argv: Vec<str> = [
-        streamer.clone(), "--wayland-display", display, "--instance", instance,
+        program.clone(), "--wayland-display", display, "--instance", instance,
         "--window", "$id", "--pid", "$pid", "--allow-input"
     ]
-    let _ = std.sys.ProcSys.execve(streamer, argv, spawn.environment()) catch {
+    let _ = std.sys.ProcSys.execve(program, argv, spawn.environment()) catch {
         std.os.Errno { .. } => fail stream.Stopped { reason: "cannot start $STREAMER" }
     }
+}
+
+test "titles and tags are read" {
+    let reply = r#"[{"address":"0x1","mapped":true,"xwayland":false,"pid":2,"title":"now","initialTitle":"first","tags":["a*","x11bridge-0"]}]"#
+    let found = parse(std.bytes.of_str(reply).view_of()) ?? Vec.new<Window>()
+    assert found.len() == 1 && found[0].title == "now" && found[0].initial_title == "first"
+    assert found[0].tags == ["a*", "x11bridge-0"]
 }
 
 test "only mapped Wayland windows with an owner are listed" {
@@ -182,6 +232,7 @@ test "only mapped Wayland windows with an owner are listed" {
     assert found.len() == 2
     assert found[0].id == 0x23456789 && found[0].pid == 42 && found[0].class == "foot" && !found[0].hidden
     assert found[1].id == 5 && found[1].hidden
+    assert found[0].address == "0x55aa123456789" && found[0].tags.len() == 0 && found[0].title.is_empty()
     assert parse(std.bytes.of_str("{}").view_of()).is_none()
     assert parse(std.bytes.of_str("unknown request").view_of()).is_none()
 }
