@@ -207,16 +207,22 @@ pub fn close(mut d: Display) needs { std.os.Libc } {
     d.inbuf.clear()
 }
 
-/// Connect. `once` marks a command that answers and ends, rather than one that
-/// streams or watches for as long as its consumer stays.
-pub fn open(display: str, once: bool) -> Option<Display> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    let d = open_inner(display, once) catch {
+/// The number of a local display such as `:0`.
+pub fn display_number(display: str) -> Option<u64> {
+    .Some(parse_display(display)?.number)
+}
+
+/// Connect to a local display with the cookie from the caller's authority file
+/// (see `find_cookie`). `once` limits every wait for the server, for a caller
+/// that has no order to stop to watch for.
+pub fn open_with(display: str, cookie: Option<Vec<u8>>, once: bool) -> Option<Display> needs { std.os.Libc } {
+    let d = open_inner(display, cookie, once) catch {
         Unavailable { .. } => return .None
     }
     .Some(d)
 }
 
-priv fn open_inner(display: str, once: bool) -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Unavailable } {
+priv fn open_inner(display: str, cookie: Option<Vec<u8>>, once: bool) -> Display needs { std.os.Libc } fails { Unavailable } {
     let .Some(addr) = parse_display(display) else { fail Unavailable {} }
     let path: str = "/tmp/.X11-unix/X"
     std.text.push_u64(mut path, addr.number)
@@ -232,43 +238,11 @@ priv fn open_inner(display: str, once: bool) -> Display needs { std.sys.Env, std
     let _ = std.os.Libc.fcntl(fd, F_SETFL, flags | O_NONBLOCK) catch {
         std.os.Errno { .. } => fail Unavailable {}
     }
-    let cookie = read_cookie(addr.number)
     send_handshake(fd, cookie)?
     let setup = read_setup(fd, once)?
     let d = parse_setup(setup, addr.screen, fd)?
     d.once = once
     d
-}
-
-priv fn authority_path() -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var("XAUTHORITY") {
-        .Some(path) => return .Some(path)
-        .None => ()
-    }
-    match std.sys.Env.var("HOME") {
-        .Some(home) => .Some(std.path.join(home, ".Xauthority"))
-        .None => .None
-    }
-}
-
-priv fn read_cookie(display_number: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(path) = authority_path() else { return .None }
-    let file = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => return .None
-    }
-    let hostname = read_hostname()
-    find_cookie(file.view_of(), hostname.view_of(), display_number)
-}
-
-/// The kernel's node name, as gethostname reports it; empty when unreadable.
-priv fn read_hostname() -> Vec<u8> needs { std.sys.Fs } {
-    let name = std.sys.Fs.read("/proc/sys/kernel/hostname") catch {
-        std.sys.IoError { .. } => return Vec.new<u8>()
-    }
-    if name.len() > 0 && name[name.len() - 1] == '\n' {
-        let _ = name.pop() ?? 0u8
-    }
-    name
 }
 
 priv fn bytes_eq_str(bytes: [u8], text: str) -> bool {
@@ -283,10 +257,10 @@ priv fn bytes_eq_str(bytes: [u8], text: str) -> bool {
     true
 }
 
-/// Pick the first entry for this local display, with the matching rules of
+/// Pick the first entry of an Xauthority file for this local display, with the matching rules of
 /// x11rb: a local entry for this host or a wildcard entry, and an empty
 /// display number matches any display.
-priv fn find_cookie(data: [u8], hostname: [u8], display_number: u64) -> Option<Vec<u8>> {
+pub fn find_cookie(data: [u8], hostname: [u8], display_number: u64) -> Option<Vec<u8>> {
     let display: str = ""
     std.text.push_u64(mut display, display_number)
     let at: u64 = 0

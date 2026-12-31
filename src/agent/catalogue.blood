@@ -8,6 +8,45 @@ const ATOM_WM_NAME: u32 = 39
 const MAX_WINDOWS: u64 = 4096
 const TITLE_WORDS: u32 = 1024
 
+/// Connect with the cookie from this user's authority file. `once` marks a
+/// command that answers and ends, rather than one that streams or watches for
+/// as long as its consumer stays.
+pub fn open(display: str, once: bool) -> Option<Display> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let number = display_number(display)?
+    open_with(display, read_cookie(number), once)
+}
+
+priv fn authority_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XAUTHORITY") {
+        .Some(path) => return .Some(path)
+        .None => ()
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => .Some(std.path.join(home, ".Xauthority"))
+        .None => .None
+    }
+}
+
+priv fn read_cookie(number: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = authority_path() else { return .None }
+    let file = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let hostname = read_hostname()
+    find_cookie(file.view_of(), hostname.view_of(), number)
+}
+
+/// The kernel's node name, as gethostname reports it; empty when unreadable.
+priv fn read_hostname() -> Vec<u8> needs { std.sys.Fs } {
+    let name = std.sys.Fs.read("/proc/sys/kernel/hostname") catch {
+        std.sys.IoError { .. } => return Vec.new<u8>()
+    }
+    if name.len() > 0 && name[name.len() - 1] == '\n' {
+        let _ = name.pop() ?? 0u8
+    }
+    name
+}
+
 pub struct Window {
     pub id: u32
     pub width: u16
