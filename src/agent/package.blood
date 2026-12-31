@@ -6,5 +6,8 @@ Package {
         Dep { name: "protocol" }
         Dep { name: "x11", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["prctl"] }
+    ffi: Ffi {
+        symbols: ["prctl", "bridge_*"]
+        common: Link { c_sources: ["streamed.c"] }
+    }
 }

@@ -1012,6 +1012,30 @@ def refuses_keys_while_an_x11_window_has_focus(desk):
     refuses_keys(desk, lambda d: d.open("xterm-test.desktop").client)
 
 
+@check
+def typing_follows_a_switch_between_streamed_windows(desk):
+    """A consumer switching windows with Alt+Tab only starts typing into another
+    stream."""
+    gtk = desk.open("gtktest.desktop")
+    term = desk.open("xterm-test.desktop")
+    first, second = gtk.attach(), term.attach()
+    focus(gtk.client)
+    first.click(*gtk.layout()["entry"])
+    first.type("a")
+    until(lambda: gtk.records("keypress"), "a key in the first window", 4)
+    typed = lambda: term.log().split(b"\n", 1)[1]
+    second.type("Hi there\r")
+    until(lambda: typed().endswith(b"\r"), "the line in the other window", 4)
+    assert typed() == b"Hi there\r", typed()
+    assert active() == term.client["address"], "the typed window is not focused"
+    before = len(gtk.records("keypress"))
+    first.type("bc")
+    until(lambda: len(gtk.records("keypress")) >= before + 2, "keys back in the first window", 4)
+    keys = [r["keyval"] for r in gtk.records("keypress")[before:]]
+    assert keys == [ord("b"), ord("c")], keys
+    assert typed() == b"Hi there\r", typed()
+
+
 def then_types(app, stream):
     before = len(app.records("keypress"))
     stream.tap(ord("q"))
@@ -1727,6 +1751,47 @@ def types_only_into(app, stream, other, text):
                              f"not {app.client['address']}; {stream.error()}")
     assert app.mouse()[clicks:] == [0], f"the click arrived as {app.mouse()[clicks:]}"
     assert other.log() == beside, f"the other window received {other.log()[len(beside):]!r}"
+
+
+@check
+def typing_follows_a_switch_with_native_windows(desk):
+    """Both agents know the windows either of them streams, and no others."""
+    first, second = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+    term = desk.open("xterm-test.desktop")
+    one, two, x = first.attach(), second.attach(), term.attach()
+    windows = {"first": (one, first.client, first.typed), "second": (two, second.client, second.typed),
+               "xterm": (x, term.client, lambda: term.log().split(b"\n", 1)[1])}
+    focus(first.client)
+    # Every direction between a native and an X11 window.
+    for n, name in enumerate(["xterm", "first", "second", "first", "xterm", "second"] * 2):
+        stream, client, read = windows[name]
+        before = {other: entry[2]() for other, entry in windows.items()}
+        text = f"Switch{n}\r"
+        stream.type(text)
+        until(lambda: read() == before[name] + text.encode(), f"all of {text!r} in {name}; got {read()!r}; {stream.error()}", 4)
+        assert active() == client["address"], f"{name} is not focused"
+        assert all(entry[2]() == before[other] for other, entry in windows.items() if other != name), "keys in another window"
+
+    # A window nobody streams keeps the focus it was given.
+    for unrelated in (desk.native(), desk.open("gtktest.desktop").client):
+        focus(unrelated)
+        before = {other: entry[2]() for other, entry in windows.items()}
+        for stream, _, _ in windows.values():
+            stream.type("zzz")
+            stream.alive()
+            assert active() == unrelated["address"], "typing moved the focus"
+        assert all(entry[2]() == before[other] for other, entry in windows.items()), "keys in an unfocused window"
+
+    # A killed agent leaves no mark that counts.
+    focus(second.client)
+    two.process.kill()
+    two.process.wait()
+    before = first.typed()
+    one.type("zzz")
+    x.type("zzz")
+    one.alive()
+    assert active() == second.client["address"], "the focus was taken from a window nobody streams any more"
+    assert first.typed() == before
 
 
 @check

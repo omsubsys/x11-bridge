@@ -13,6 +13,9 @@ const FOCUS_WAIT_NS: u64 = 200000000
 const FOCUS_CHECK_MS: i32 = 5
 /// How long presses stop waiting after the focus never came.
 const FOCUS_REST_NS: u64 = 30000000000
+/// A desktop transport owns the selection of this name followed by its window's
+/// ID. The server drops the ownership when the transport goes, however it goes.
+const STREAMED: str = "_X11_BRIDGE_STREAM_"
 /// How often, at most, an ignored press is reported.
 const WARN_EVERY_NS: u64 = 10000000000
 const SHIFT_L: u32 = 0xffe1
@@ -74,6 +77,12 @@ pub struct Injector {
     /// Least recently typed first.
     priv mapped: Vec<Mapped>
     priv buttons: Vec<protocol.Button>
+    /// The keys the consumer is holding, delivered or not.
+    priv down: Vec<u32>
+    /// The compositor's window for this one, and the descriptor that marks it
+    /// as streamed: 0 and -1 until it is known.
+    priv address: u64
+    priv mark: i32
     /// The last motion pointed off screen, so the pointer is not where the
     /// consumer thinks it is and a press would land somewhere else.
     priv astray: bool
@@ -96,10 +105,10 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), popup: false, tooltip: false, res: 0, pid: 0, no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), down: Vec.new<u32>(), address: 0, mark: -1, astray: false, desktop: false, at: .None, compositor: hyprland.absent(), popup: false, tooltip: false, res: 0, pid: 0, no_wait_until: 0, quiet_until: 0 }
 }
 
-pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
+pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { hyprland.Marks, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
     let xtest = x11.start_xtest(mut d)?
     let xkb = x11.start_xkb(mut d)
     // An agent that was killed may have left input held or a key not repeating.
@@ -118,7 +127,32 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
         if res != 0 { pid = x11.owner_pid(mut d, res, window)? ?? 0 }
     }
     let tooltip = popup && x11.is_tooltip(mut d, window)?
-    Injector { window: window, popup: popup, tooltip: tooltip, res: res, pid: pid, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+    // Marked for the other transports: see `typing_elsewhere`.
+    if desktop && !popup {
+        let mark = x11.intern_atom(mut d, "$STREAMED$window")?
+        x11.set_selection_owner(mut d, owner, mark)?
+    }
+    let injector = Injector { window: window, popup: popup, tooltip: tooltip, res: res, pid: pid, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), down: Vec.new<u32>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0, address: 0, mark: -1 }
+    injector.remember(mut d)?
+    move injector
+}
+
+/// Mark the compositor's window as streamed, so that the other agent's
+/// transports know it too. It is found once for each time it is mapped, which
+/// gives it a new address.
+pub fn Injector.remember(mut i: Injector, mut d: x11.Display) needs { hyprland.Marks, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    if !i.desktop || i.popup || i.mark >= 0 { return }
+    let address = i.compositor.address(mut d, i.window)?
+    if address == 0 { return }
+    i.address = address
+    i.mark = i.compositor.mark(address)
+}
+
+/// The compositor's window is gone, or is about to be another.
+pub fn Injector.forget_mark(mut i: Injector) needs { std.os.Libc } {
+    if i.mark >= 0 { std.os.close_quiet(move std.os.from_raw(i.mark)) }
+    i.mark = -1
+    i.address = 0
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -240,10 +274,19 @@ priv fn focus_within(mut d: x11.Display, windows: Vec<u32>) -> bool needs { std.
 }
 
 /// What has to happen before the server grab. False when nothing is left to do.
-pub fn Injector.prepare(mut i: Injector, mut d: x11.Display, input: protocol.Input) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+pub fn Injector.prepare(mut i: Injector, mut d: x11.Display, input: protocol.Input) -> bool needs { hyprland.Marks, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     if input is .ReleaseAll {
         i.release(mut d)?
+        i.down.clear()
         return false
+    }
+    if input is .Key { keysym, pressed } {
+        // Only a new press asks: a repeat, or a key held since before, must not
+        // take the keyboard back from whoever has moved it meanwhile.
+        let new = pressed && !i.down.contains(keysym)
+        if new { i.down.push(keysym) }
+        if !pressed { i.down.retain({ k => k != keysym }) }
+        if new && i.desktop && !i.popup { i.take_keyboard(mut d)? }
     }
     // Raising or focusing a popup would close it.
     if i.desktop && !i.popup && i.buttons.is_empty() && i.compositor.present() {
@@ -267,6 +310,48 @@ priv fn Injector.present(mut i: Injector, mut d: x11.Display) needs { std.sys.En
     if attrs.map_state != MAP_STATE_VIEWABLE || to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() { return }
     if i.uncovered_point(mut d, geometry, to)?.is_some() && i.has_focus(mut d)? { return }
     if i.compositor.raise(mut d, i.window)? && std.sys.Clock.now() >= i.no_wait_until { i.await_focus(mut d)? }
+}
+
+/// Give the window the keyboard for a new key press, when the consumer has
+/// moved to it from another streamed window: it tells the agent nothing until it
+/// types or clicks. Focus anywhere else was put there on the guest itself and
+/// stays. As with a click, a window that is not shown is left alone, and the
+/// press is checked again under the server grab.
+priv fn Injector.take_keyboard(mut i: Injector, mut d: x11.Display) needs { hyprland.Marks, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    let .Some(attrs) = x11.get_window_attributes(mut d, i.window)? else { return }
+    if attrs.map_state != MAP_STATE_VIEWABLE || i.has_focus(mut d)? { return }
+    // One that could not be found when it appeared may be found now.
+    if i.mark < 0 { i.remember(mut d)? }
+    let elsewhere = match i.compositor.focus() {
+        // A native Wayland window has no X focus, and only its mark tells.
+        // An X window has either that or the selection.
+        .Some(at) => !at.locked && at.address != i.address &&
+            (i.compositor.marked(at.address) || (at.xwayland && typing_elsewhere(mut d)?))
+        .None => typing_elsewhere(mut d)?
+    }
+    // Nor for a window a modal dialog holds, or the keys would reach the dialog.
+    if !elsewhere || x11.has_modal_dialog(mut d, i.window)? { return }
+    let asked = if i.compositor.present() {
+        i.compositor.raise(mut d, i.window)?
+    } else {
+        x11.activate_window(mut d, i.window)?
+        true
+    }
+    if asked && std.sys.Clock.now() >= i.no_wait_until { i.await_focus(mut d)? }
+}
+
+/// The X keyboard focus is on a window another x11-bridge transport is streaming.
+priv fn typing_elsewhere(mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let at = x11.get_input_focus(mut d)?
+    for _ in 0..MAX_DEPTH {
+        // 0 is None and 1 is PointerRoot.
+        if at <= 1 || at == d.root { break }
+        let mark = x11.existing_atom(mut d, "$STREAMED$at")?
+        if mark != 0 && x11.selection_owner(mut d, mark)? != 0 { return true }
+        let .Some(parent) = x11.parent_window(mut d, at)? else { break }
+        at = parent
+    }
+    false
 }
 
 /// The compositor's focus change can reach the X server after its reply, and a

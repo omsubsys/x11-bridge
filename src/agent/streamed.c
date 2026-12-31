@@ -1,0 +1,79 @@
+// Marks of the windows the bridge agents are streaming under Hyprland. x11-bridge
+// and wayland-bridge each carry this file, byte for byte: see "Streamed window
+// marks" in either README.
+//
+// The mark of a window is the file
+//   $XDG_RUNTIME_DIR/omsubsys-streamed/<instance>_<address in lower-case hex>
+// and it is live while anyone holds a read lock on it that belongs to an open
+// file description (F_OFD_SETLK), which the kernel drops with the process,
+// however that ends. Looking (F_OFD_GETLK) takes no lock.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+// The directory, or -1 unless it is this user's own, closed to everyone else.
+static int marks(const uint8_t *runtime, size_t len) {
+    char path[4096];
+    if (len == 0 || runtime[0] != '/' || len > sizeof(path) - 32 || memchr(runtime, 0, len)) return -1;
+    snprintf(path, sizeof(path), "%.*s/omsubsys-streamed", (int)len, (const char *)runtime);
+    mkdir(path, 0700);
+    int dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return -1;
+    struct stat st;
+    if (fstat(dir, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
+        close(dir);
+        return -1;
+    }
+    return dir;
+}
+
+static int mark(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance, size_t instance_len,
+                uint64_t address, int flags) {
+    char name[256];
+    if (instance_len == 0 || instance_len > 200 || memchr(instance, '/', instance_len) ||
+        memchr(instance, 0, instance_len) || address == 0)
+        return -1;
+    snprintf(name, sizeof(name), "%.*s_%llx", (int)instance_len, (const char *)instance,
+             (unsigned long long)address);
+    int dir = marks(runtime, runtime_len);
+    if (dir < 0) return -1;
+    int fd = openat(dir, name, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    close(dir);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Mark a window as streamed until the descriptor returned is closed, or -1.
+int32_t bridge_mark_hold(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
+                         size_t instance_len, uint64_t address) {
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, O_RDWR | O_CREAT);
+    if (fd < 0) return -1;
+    struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+    if (fcntl(fd, F_OFD_SETLK, &lock) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// 1 if some agent is streaming the window.
+int32_t bridge_mark_live(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
+                         size_t instance_len, uint64_t address) {
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, O_RDONLY);
+    if (fd < 0) return 0;
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    int live = fcntl(fd, F_OFD_GETLK, &lock) == 0 && lock.l_type != F_UNLCK;
+    close(fd);
+    return live;
+}

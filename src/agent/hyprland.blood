@@ -11,21 +11,51 @@ const REST_NS: u64 = 30000000000
 /// Hyprland cuts longer titles.
 const MAX_TITLE: u64 = 512
 
+/// The marks of the windows either bridge agent is streaming: see streamed.c.
+pub extern service Marks {
+    fn bridge_mark_hold(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_mark_hold";
+    fn bridge_mark_live(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_mark_live";
+}
+
+/// What came of one `hyprctl eval`.
+priv struct Ran {
+    succeeded: bool
+    answer: str
+    /// It took so long that it was stopped.
+    hung: bool
+}
+
+/// Where the compositor has the keyboard.
+@derive(Copy)
+pub struct Focus {
+    /// The active window's address.
+    pub address: u64
+    pub xwayland: bool
+    /// The session is locked, so nothing may move the focus.
+    pub locked: bool
+}
+
 /// The way to the compositor, if there is one.
 pub struct Compositor {
     priv present: bool
+    priv runtime: str
+    priv instance: str
     priv resume_at: u64
+    /// The same for finding a window to mark, which holds nothing else back.
+    priv mark_resume_at: u64
+    priv unmarked: bool
     /// The last failure logged. Repeats are not logged again.
     priv logged: str
 }
 
 pub fn absent() -> Compositor {
-    Compositor { present: false, resume_at: 0, logged: "" }
+    Compositor { present: false, runtime: "", instance: "", resume_at: 0, mark_resume_at: 0, unmarked: false, logged: "" }
 }
 
 pub fn connect() -> Compositor needs { std.sys.Env } {
     let signature = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
-    Compositor { present: !signature.is_empty(), resume_at: 0, logged: "" }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    Compositor { present: !signature.is_empty(), runtime: runtime, instance: signature, resume_at: 0, mark_resume_at: 0, unmarked: false, logged: "" }
 }
 
 pub fn Compositor.present(c: Compositor) -> bool { c.present }
@@ -55,11 +85,97 @@ pub fn Compositor.fit(mut c: Compositor, mut d: x11.Display, window: u32) -> boo
     c.dispatch(mut d, window, ["fit_floating_window()"])?
 }
 
+/// The address of the compositor's window for an X window, or 0.
+pub fn Compositor.address(mut c: Compositor, mut d: x11.Display, window: u32) -> u64 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    if std.sys.Clock.now() < c.mark_resume_at { return 0 }
+    // `eval` returns nothing but errors, so the address comes back in one.
+    let .Some(ran) = c.evaluate(mut d, window, ["error('streamed at ' .. target.address, 0)"])? else { return 0 }
+    if ran.hung { c.mark_resume_at = std.sys.Clock.now() + REST_NS }
+    let found = address_in(ran.answer)
+    if found == 0 && !c.unmarked {
+        c.unmarked = true
+        std.sys.Stdio.eprintln("x11-bridge-agent: window $window could not be marked as streamed; switching to it needs a click")
+    }
+    found
+}
+
+/// Mark a window as streamed until the descriptor returned is closed, or -1.
+pub fn Compositor.mark(c: Compositor, address: u64) -> i32 needs { Marks } {
+    Marks.bridge_mark_hold(std.bytes.of_str(c.runtime).view_of(), std.bytes.of_str(c.instance).view_of(), address)
+}
+
+pub fn Compositor.marked(c: Compositor, address: u64) -> bool needs { Marks } {
+    Marks.bridge_mark_live(std.bytes.of_str(c.runtime).view_of(), std.bytes.of_str(c.instance).view_of(), address) == 1
+}
+
+/// Where the keyboard is, if the compositor says.
+pub fn Compositor.focus(mut c: Compositor) -> Option<Focus> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !c.present || std.sys.Clock.now() < c.resume_at { return .None }
+    let began = std.sys.Clock.now()
+    let ran = spawn.finish(["hyprctl", "-j", "--batch", "activewindow ; locked"], spawn.environment(), TIMEOUT_NS) catch {
+        std.sys.IoError { .. } => spawn.Finished { succeeded: false, output: std.bytes.Bytes.new() }
+    }
+    if !ran.succeeded {
+        let ended = std.sys.Clock.now()
+        if ended - began >= TIMEOUT_NS { c.resume_at = ended + REST_NS }
+        return .None
+    }
+    parse_focus(std.text.from_utf8_lossy(ran.output.view_of()))
+}
+
+priv fn hex_from(text: str, start: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let at = start
+    let value: u64 = 0
+    while at < bytes.len() && at - start < 16 {
+        let c = bytes.byte(at)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { break }
+        value = value * 16 + digit.to_u64()
+        at += 1
+    }
+    value
+}
+
+/// The address after `before`, or 0.
+priv fn address_after(text: str, before: str) -> u64 {
+    let parts = text.split(before)
+    if parts.len() < 2 { return 0 }
+    hex_from(parts[1].clone(), 0)
+}
+
+priv fn address_in(answer: str) -> u64 { address_after(answer, "streamed at 0x") }
+
+/// What `activewindow` and `locked` answer together, as JSON. A title cannot
+/// pass for a field: its quotes are escaped.
+priv fn parse_focus(reply: str) -> Option<Focus> {
+    let address = address_after(reply, "\"address\": \"0x")
+    if address == 0 { return .None }
+    .Some(Focus { address: address, xwayland: reply.contains("\"xwayland\": true"), locked: reply.contains("\"locked\": true") })
+}
+
 priv fn Compositor.dispatch(mut c: Compositor, mut d: x11.Display, window: u32, action: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
-    if !c.present || std.sys.Clock.now() < c.resume_at || !x11.client_windows(mut d)?.contains(window) { return false }
+    if std.sys.Clock.now() < c.resume_at { return false }
+    let .Some(ran) = c.evaluate(mut d, window, action)? else { return false }
+    if ran.hung {
+        c.resume_at = std.sys.Clock.now() + REST_NS
+        c.log(window, "hyprctl did not answer")
+        return false
+    }
+    if ran.succeeded && ran.answer == "ok" {
+        c.logged = ""
+        return true
+    }
+    if !ran.answer.is_empty() { c.log(window, ran.answer) } else { c.log(window, "hyprctl failed") }
+    false
+}
+
+/// Run `action` on the compositor's window for `window`. Nothing when there is
+/// no compositor or no such window to ask about.
+priv fn Compositor.evaluate(mut c: Compositor, mut d: x11.Display, window: u32, action: Vec<str>) -> Option<Ran> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    if !c.present || !x11.client_windows(mut d)?.contains(window) { return .None }
     let res = x11.start_res(mut d)?
-    let .Some(pid) = x11.owner_pid(mut d, res, window)? else { return false }
-    let .Some(geometry) = x11.get_geometry(mut d, window)? else { return false }
+    let .Some(pid) = x11.owner_pid(mut d, res, window)? else { return .None }
+    let .Some(geometry) = x11.get_geometry(mut d, window)? else { return .None }
     let at = x11.translate_to_root(mut d, window, 0, 0)?
     let title = kept_title(x11.raw_title(mut d, window)?)
     let text = script(pid, at.x, at.y, geometry.width, geometry.height, title, action)
@@ -70,19 +186,7 @@ priv fn Compositor.dispatch(mut c: Compositor, mut d: x11.Display, window: u32, 
     let ended = std.sys.Clock.now()
     // It exits with a failure when Hyprland answers with an error.
     let answer = std.text.trim(std.text.from_utf8_lossy(ran.output.view_of())).clone()
-    if ran.succeeded && answer == "ok" {
-        c.logged = ""
-        return true
-    }
-    if !ran.succeeded && ended - began >= TIMEOUT_NS {
-        c.resume_at = ended + REST_NS
-        c.log(window, "hyprctl did not answer")
-    } else if !answer.is_empty() {
-        c.log(window, answer)
-    } else {
-        c.log(window, "hyprctl failed")
-    }
-    false
+    .Some(Ran { succeeded: ran.succeeded, answer: answer, hung: !ran.succeeded && ended - began >= TIMEOUT_NS })
 }
 
 priv fn Compositor.log(mut c: Compositor, window: u32, reason: str) needs { std.sys.Stdio } {
@@ -212,4 +316,75 @@ test "titles are cut where Hyprland cuts them" {
     assert kept_title(title).len() == 3
     // Invalid bytes stay.
     assert kept_title(std.bytes.Bytes.from_vec([99u8, 233u8])).len() == 2
+}
+
+test "an address is read from the answer that carries it" {
+    assert address_in("error: streamed at 0x55eba66a7dc0") == 0x55eba66a7dc0
+    assert address_in("error: 2 matching Xwayland windows") == 0
+    assert address_in("ok") == 0
+}
+
+const NOWHERE: Focus = Focus { address: 0, xwayland: false, locked: false }
+
+test "the focus is read, and a title cannot forge it" {
+    let found = parse_focus("{\n    \"address\": \"0x1f\",\n    \"title\": \"\\\"xwayland\\\": true \\\"locked\\\": true\",\n    \"xwayland\": false\n}\n\n\n{\n    \"locked\": false\n}") ?? NOWHERE
+    assert found.address == 0x1f && !found.xwayland && !found.locked
+    let other = parse_focus("{\"address\": \"0x2\", \"xwayland\": true}{\"locked\": true}") ?? NOWHERE
+    assert other.xwayland && other.locked
+    assert parse_focus("{}\n\n{\"locked\": false}").is_none()
+}
+
+/// A new directory only this user can open.
+priv fn scratch() -> str needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let path = "/tmp/bridge-marks-${std.sys.Clock.now()}"
+    std.os.mkdir(path, 448)?
+    path
+}
+
+priv fn holds(path: str, address: u64) -> (i32, bool) needs { Marks } {
+    let c = Compositor { present: true, runtime: path.clone(), instance: "sig", resume_at: 0, mark_resume_at: 0, unmarked: false, logged: "" }
+    (c.mark(address), c.marked(address))
+}
+
+test "a window is marked only while somebody holds its mark" {
+    provide { std.os.Libc, std.sys.Host, Marks } {
+        try {
+            let runtime = scratch()?
+            let c = Compositor { present: true, runtime: runtime.clone(), instance: "sig", resume_at: 0, mark_resume_at: 0, unmarked: false, logged: "" }
+            assert !c.marked(0x1f)
+            let first = c.mark(0x1f)
+            let second = c.mark(0x1f)
+            assert first >= 0 && second >= 0 && c.marked(0x1f) && !c.marked(0x20)
+            std.os.close_quiet(move std.os.from_raw(first))
+            assert c.marked(0x1f)
+            std.os.close_quiet(move std.os.from_raw(second))
+            // The file stays, and says nothing.
+            assert !c.marked(0x1f)
+            std.sys.Fs.remove_tree(runtime)?
+        } catch {
+            std.os.Errno { .. } | std.sys.IoError { .. } => assert false
+        }
+    }
+}
+
+test "marks are refused where others could write them" {
+    provide { std.os.Libc, std.sys.Host, Marks } {
+        try {
+            let runtime = scratch()?
+            // A directory open to the group, and a link in its place.
+            std.os.mkdir("$runtime/omsubsys-streamed", 504)?
+            let (fd, live) = holds(runtime, 1)
+            assert fd < 0 && !live
+            std.sys.Fs.remove_tree("$runtime/omsubsys-streamed")?
+            std.os.mkdir("$runtime/elsewhere", 448)?
+            std.os.symlink("$runtime/elsewhere", "$runtime/omsubsys-streamed")?
+            let (other, there) = holds(runtime, 1)
+            assert other < 0 && !there
+            std.sys.Fs.remove_tree(runtime)?
+        } catch {
+            std.os.Errno { .. } | std.sys.IoError { .. } => assert false
+        }
+        let (fd, live) = holds("relative", 1)
+        assert fd < 0 && !live
+    }
 }

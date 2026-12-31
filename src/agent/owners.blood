@@ -235,6 +235,26 @@ pub fn opener(mut d: Display, res: u8, popup: u32) -> u32 needs { std.os.Libc } 
     window
 }
 
+/// A viewable modal dialog belongs to the window. A toolkit passes the window's
+/// keys on to it.
+pub fn has_modal_dialog(mut d: Display, window: u32) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let state = intern_atom(mut d, "_NET_WM_STATE")?
+    let modal = intern_atom(mut d, "_NET_WM_STATE_MODAL")?
+    for other in client_windows(mut d)? {
+        if other == window || transient_for(mut d, other)? != window { continue }
+        let .Some(states) = get_property(mut d, other, state, ATOM_ATOM, 64, false)? else { continue }
+        if states.format != 32u8 { continue }
+        for n in 0..states.value.len() / 4 {
+            if states.value.view_of().load_u32_le(n * 4) != modal { continue }
+            // 2 is viewable.
+            if get_window_attributes(mut d, other)? is .Some(attrs) {
+                if attrs.map_state == 2u8 { return true }
+            }
+        }
+    }
+    false
+}
+
 /// A tooltip, notification or drag image: a popup that is no menu. Without a
 /// type, an override-redirect window counts as a menu.
 pub fn is_tooltip(mut d: Display, window: u32) -> bool needs { std.os.Libc } fails { Unavailable } {

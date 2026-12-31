@@ -1,6 +1,7 @@
 """Check the Blood agent on authenticated Xvfb."""
 import json
 import ctypes
+import fcntl
 import os
 import re
 import select
@@ -3315,12 +3316,15 @@ def check_menu_keys(env, work, home, entry, app, token):
         print("windows are placed, and again when they or their parent move")
 
         # The same process's other document has the focus: nothing crosses over.
+        # Typing moves the focus to the stream's own document, which alone hears it.
         focus(main)
         stray, _, _ = attach(other)
         tap(stray, 0x71)
+        logged("key blood-other-document 113")
         stray.send(PAUSE)
         time.sleep(0.5)
-        assert "key " not in log.read_text(), log.read_text()
+        keys = [line for line in log.read_text().splitlines() if line.startswith("key ")]
+        assert keys == ["key blood-other-document 113"], log.read_text()
         print("keys for one document do not reach another")
 
         focus(main)
@@ -3676,8 +3680,18 @@ def check_desktop(env, spawn, work):
 # logical units and reports a refused dispatch in its result.
 HYPRCTL = r"""#!/usr/bin/lua5.4
 local dir = os.getenv("HYPR_TEST_DIR")
-local mode = io.open(dir .. "/mode"):read("a")
-local log = io.open(dir .. "/log", "a")
+-- Where the keyboard is: what the test wrote, else no answer.
+if arg[1] == "-j" then
+  local file = io.open(dir .. "/focus")
+  if not file then os.exit(1) end
+  print(file:read("a"))
+  os.exit(0)
+end
+-- An agent looking up the window it streams is not a request to act on it, so it
+-- is answered whatever the mode and logged apart.
+local marking = arg[2]:find("streamed at", 1, true) ~= nil
+local mode = marking and "ok" or io.open(dir .. "/mode"):read("a")
+local log = io.open(dir .. (marking and "/marks" or "/log"), "a")
 log:setvbuf("no")
 log:write("call\n")
 if mode == "fail" then os.exit(1) end
@@ -3687,6 +3701,9 @@ if mode == "slow" then os.execute("sleep 0.4") end
 if mode == "ignore" then os.execute("sleep 0.1") end
 assert(arg[1] == "eval" and #arg == 2)
 local state = dofile(dir .. "/state.lua")
+for _, window in ipairs(state.windows) do
+  window.address = window.address or string.format("0x%x", window.xid)
+end
 local function run(...) assert(os.execute(string.format(...))) end
 local function action(name, apply)
   return function(args)
@@ -3929,11 +3946,233 @@ def check_hyprland(env, work):
     print("Hyprland resizes, raises and fits windows, with a fallback")
 
 
+# One application with a window for each title given. It says what each was typed.
+TYPED_WINDOWS = """
+import sys, gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gdk, Gtk
+
+def pressed(window, event):
+    print(window.get_title(), Gdk.keyval_name(event.keyval), flush=True)
+
+for title in sys.argv[1:]:
+    window = Gtk.Window(title=title)
+    window.set_default_size(200, 150)
+    window.connect('key-press-event', pressed)
+    window.show_all()
+Gtk.main()
+"""
+
+
+def check_keys_after_switch(env, work):
+    """A consumer switching between streamed windows without a click, as with
+    Alt+Tab, only starts sending keys to the other stream."""
+    log = Path(work, "typed.log")
+    log.write_bytes(b"")
+    apps, streams, windows = [], {}, {}
+
+    def launch(token, *titles):
+        with open(log, "ab") as output:
+            apps.append(subprocess.Popen(
+                [sys.executable, "-u", "-c", TYPED_WINDOWS, *titles],
+                env=dict(env, X11_BRIDGE_LAUNCH_ID=token), stdout=output, stderr=subprocess.DEVNULL))
+        for title in titles:
+            windows[title] = wait_for_title(env, title)
+        settle(lambda: {windows[t] for t in titles} <= set(client_list(env)), "windows are not managed")
+        for title in titles:
+            stream = Stream(env, windows[title], allow_input=True,
+                            command=[BLOOD_AGENT, "--desktop", "attach", token, str(windows[title])])
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            streams[title] = stream
+
+    def typed():
+        return [tuple(line.split()) for line in log.read_text().splitlines()]
+
+    def focused():
+        at = get_focus(env)
+        for title, xid in windows.items():
+            tree = subprocess.check_output(["xwininfo", "-children", "-id", str(xid)],
+                                           env=env, text=True, timeout=5)
+            if at == xid or f" 0x{at:x} " in tree:
+                return title
+
+    def send(title, *inputs):
+        """In one write, so that nothing waits between them."""
+        stream = streams[title]
+        stream.process.stdin.write(b"".join(packet(INPUT, stream.generation, 1, i) for i in inputs))
+        stream.process.stdin.flush()
+
+    def tap(title, letter):
+        send(title, key(ord(letter), 1), key(ord(letter), 0))
+
+    barriers = iter(range(1000))
+
+    def processed(title):
+        text = f"switch barrier {next(barriers)}"
+        streams[title].send(CLIPBOARD, payload=text.encode())
+        settle(lambda: subprocess.run(
+            ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out"],
+            env=env, capture_output=True, timeout=5).stdout == text.encode(),
+            "the agent stopped processing messages")
+
+    def click(title):
+        send(title, motion(50, 60), button(1, 1), button(1, 0))
+        settle(lambda: focused() == title, f"a click did not focus {title}")
+
+    def arrives(title, *names):
+        want = typed() + [(title, name) for name in names]
+        def check():
+            return len(typed()) >= len(want)
+        settle(check, f"{title} was not typed {names}: {typed()}, focus on {focused()}")
+        time.sleep(0.1)
+        assert typed() == want, (typed(), want)
+
+    other = None
+    try:
+        launch("1a" * 16, "one-first", "one-second")
+        launch("2b" * 16, "two-only")
+        click("one-first")
+        tap("one-first", "a")
+        arrives("one-first", "a")
+
+        for title, how in (("one-second", "of one application"), ("two-only", "of another")):
+            before = typed()
+            # The first key, and what follows right behind it.
+            send(title, *(key(ord(c), p) for c in "bcd" for p in (1, 0)))
+            settle(lambda: len(typed()) >= len(before) + 3, f"keys for {title} were dropped: {typed()}")
+            assert typed()[len(before):] == [(title, c) for c in "bcd"], typed()
+            assert focused() == title
+            print(f"typing follows a switch between windows {how}")
+
+        # A modifier is often the first key, and must still be held for the next.
+        before = typed()
+        send("one-first", key(0xffe1, 1), key(ord("E"), 1), key(ord("E"), 0), key(0xffe1, 0))
+        settle(lambda: len(typed()) >= len(before) + 2, f"a shortcut was lost: {typed()}")
+        assert typed()[len(before):] == [("one-first", "Shift_L"), ("one-first", "E")], typed()
+
+        # A key held since before the focus moved does not take it back.
+        send("one-first", key(ord("x"), 1))
+        arrives("one-first", "x")
+        set_focus(env, windows["two-only"])
+        processed("one-first")
+        before = typed()
+        send("one-first", key(ord("x"), 1), key(ord("x"), 1))
+        processed("one-first")
+        time.sleep(0.3)
+        assert focused() == "two-only" and typed() == before, (focused(), typed()[len(before):])
+        send("one-first", key(ord("x"), 0))
+        tap("one-first", "f")
+        arrives("one-first", "f")
+        print("only a new press takes the keyboard")
+
+        # A window nobody streams was focused on the guest itself.
+        other = Events(env, work, "blood-switch-unstreamed", "200x150+600+400")
+        settle(lambda: other.xid in client_list(env), "window is not managed")
+        set_focus(env, other.xid)
+        before = typed()
+        tap("one-second", "g")
+        processed("one-second")
+        time.sleep(0.3)
+        assert get_focus(env) == other.xid and typed() == before, (get_focus(env), typed()[len(before):])
+        assert not other.records("KeyPress"), "another window was typed into"
+        print("typing does not take the keyboard from a window that is not streamed")
+
+        # One that is not shown stays as a click would leave it.
+        click("one-first")
+        subprocess.run(["xdotool", "windowminimize", "--sync", str(windows["two-only"])],
+                       env=env, check=True, timeout=5)
+        before = typed()
+        tap("two-only", "h")
+        processed("two-only")
+        time.sleep(0.3)
+        assert focused() == "one-first" and typed() == before, (focused(), typed()[len(before):])
+        print("typing does not restore a minimised window")
+
+        # A stream that is gone, however it went, no longer counts.
+        streams["one-second"].process.kill()
+        streams.pop("one-second").process.wait(timeout=5)
+        set_focus(env, windows["one-second"])
+        before = typed()
+        tap("one-first", "i")
+        processed("one-first")
+        time.sleep(0.3)
+        assert focused() == "one-second" and typed() == before, (focused(), typed()[len(before):])
+        print("a window whose stream has ended keeps the keyboard")
+    finally:
+        for stream in streams.values():
+            stream.process.kill()
+            stream.process.wait(timeout=5)
+        for app in apps:
+            app.kill()
+            app.wait(timeout=5)
+        if other:
+            other.stop()
+
+
 # Openbox without mouse bindings. Like Hyprland, it then leaves the focus alone
 # when a window is clicked through XTEST.
 NO_CLICK_FOCUS = """<?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc"><mouse></mouse></openbox_config>
 """
+
+
+def file_lock(kind):
+    """A struct flock over a whole file."""
+    return struct.pack("hhqqi", kind, os.SEEK_SET, 0, 0, 0)
+
+
+def mark_is_live(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        found = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, file_lock(fcntl.F_WRLCK))
+    finally:
+        os.close(fd)
+    return struct.unpack("hhqqi", found)[0] != fcntl.F_UNLCK
+
+
+def check_marked_focus(env, state, wm, target, desktop, processed, unfocus, mode, tap, typed, calls, actions, raised):
+    """Under Hyprland the compositor says where the keyboard is, and it moves for
+    a new key press only from a window marked there as streamed."""
+    wm.send_signal(signal.SIGCONT)
+    set_focus(env, target.xid)
+    stream = desktop()
+    marks = Path(state, "omsubsys-streamed")
+    own = marks / f"test_{target.xid:x}"
+    processed(stream)
+    assert mark_is_live(own), "the streamed window was not marked"
+    assert marks.stat().st_mode & 0o777 == 0o700
+
+    def press(letter, locked=False):
+        Path(state, "focus").write_text(
+            '{\n    "address": "0x999",\n    "xwayland": false\n}\n\n\n'
+            f'{{\n    "locked": {str(locked).lower()}\n}}')
+        unfocus()
+        mode("ok")
+        tap(stream, letter)
+        processed(stream)
+
+    def stayed(letter, why):
+        time.sleep(0.2)
+        processed(stream)
+        assert calls() == 0 and get_focus(env) == 0 and not typed(letter), why
+
+    press("f")
+    stayed("f", "a window nobody streams lost the keyboard")
+    held = os.open(marks / "test_999", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.fcntl(held, fcntl.F_OFD_SETLK, file_lock(fcntl.F_RDLCK))
+    press("g", locked=True)
+    stayed("g", "the focus moved under a session lock")
+    press("h")
+    settle(lambda: typed("h"), "a key did not follow a switch from a Wayland window")
+    assert actions() == raised, actions()
+    os.close(held)
+    press("i")
+    stayed("i", "a mark nobody holds still counted")
+    assert stream.close() == 0
+    assert not mark_is_live(own), "the mark outlived its agent"
+    Path(state, "focus").unlink()
+    print("typing follows a switch from a streamed Wayland window, and from no other")
 
 
 def check_click_focus(env, work, wm):
@@ -4136,6 +4375,10 @@ def check_click_focus(env, work, wm):
         settle(lambda: typed("s"), "a key after a click was lost once focus had been slow")
         assert stream.close() == 0
         print("focus that was once slow is waited for again")
+
+        check_marked_focus(env=env, state=state, wm=wm, target=target, desktop=lambda: desktop(
+            dict(hyprland, XDG_RUNTIME_DIR=str(state))), processed=processed, unfocus=unfocus, mode=mode,
+            tap=tap, typed=typed, calls=calls, actions=actions, raised=raised)
 
         stream = desktop()
         unfocus()
@@ -5269,6 +5512,7 @@ def main():
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
+        check_keys_after_switch(env, work)
         check_hyprland(env, work)
         check_keeper(env, work)
         check_detached(env, work)
