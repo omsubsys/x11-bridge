@@ -632,6 +632,13 @@ pub fn Display.visual(d: Display, id: u32) -> Option<Visual> {
     .None
 }
 
+/// The visuals of this screen.
+pub fn Display.visual_ids(d: Display) -> Vec<u32> {
+    let ids = Vec.new<u32>()
+    for v in d.visuals.view_of() { ids.push(v.id) }
+    ids
+}
+
 pub fn Display.format(d: Display, depth: u8) -> Option<Format> {
     for f in d.formats.view_of() {
         if f.depth == depth { return .Some(f) }
