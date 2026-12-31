@@ -156,9 +156,10 @@ priv fn Compositor.apply(c: Compositor, window: Window, dispatcher: str) -> bool
     std.text.trim(std.text.from_utf8_lossy(answer.view_of())) == "ok"
 }
 
-/// Tags stay with a window until it closes, so a later process can read them.
-pub fn Compositor.tag(c: Compositor, window: Window, tag: str) -> bool needs { std.sys.Env, std.sys.Process } {
-    c.apply(window, "hl.dsp.window.tag({window = target, tag = '+$tag'})")
+/// Add a tag with `+name`, or remove it with `-name`. Tags stay with a window
+/// until it closes, so a later process can read them.
+pub fn Compositor.tag(c: Compositor, window: Window, change: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    c.apply(window, "hl.dsp.window.tag({window = target, tag = '$change'})")
 }
 
 /// Ask the window to close, as its close button would.

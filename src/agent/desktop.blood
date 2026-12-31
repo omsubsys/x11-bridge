@@ -512,7 +512,7 @@ priv fn belongs_to_launch(mut d: x11.Display, window: u32, pid: u32, token: str,
 
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
-priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, _launched: Option<u32>, mut wayland: Native) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, _launched: Option<u32>, mut wayland: Native) needs { browser.Locks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let owners = owners_of(mut d, res, initial)?
     let known = Vec.new<u32>()
     // One process can own several unrelated documents. Those already open are
@@ -608,6 +608,8 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
                     if !ours || present.contains(window.id) { continue }
                     if !shown.contains(window.id) {
                         if window.hidden { continue }
+                        // Also when this is a `watch` taking over after `open`.
+                        if browser.opened_here(window) { let _ = browser.claim(window) }
                         announce_native(window.id)?
                     }
                     present.push(window.id)
@@ -693,7 +695,7 @@ priv fn offer_agents(token: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sy
 }
 
 /// Make `agent` Omarchy's default, which also opens it, and watch for its window.
-priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str) needs { browser.Locks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let app = find_app(id)?
     if !launcher.picks_agent(app) { fail stream.Stopped { reason: "Desktop entry does not offer a choice of agent." } }
     let env = terminal_environment(token)
@@ -722,15 +724,16 @@ priv fn tag_of(token: str) -> str {
     "x11bridge-$token"
 }
 
-/// Ask a browser, running or not, for a window of this launch's own. Its
+/// Show an earlier window of the entry that no viewer has, when `reuse` allows,
+/// or ask a browser, running or not, for one of this launch's own. Its
 /// process is left unmarked: it outlives the launch and also opens windows for
 /// the person at the machine.
-priv fn open_browser(mut d: x11.Display, res: u8, app: entries.App, request: browser.Request, token: str, mut wayland: Native) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn open_browser(mut d: x11.Display, res: u8, app: entries.App, request: browser.Request, token: str, reuse: bool, mut wayland: Native) needs { browser.Locks, hyprland.Marks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     // A window that could not be streamed would only be left behind.
     let _ = native.streamer()?
     let env = terminal_environment(token)
     env.retain { entry => !entry.starts_with("$MARKER=") }
-    let window = browser.open(app, request, env, tag_of(token), token, mut wayland.compositor)?
+    let window = browser.open(app, request, env, tag_of(token), token, reuse, mut wayland.compositor)?
     wayland.reused.push((window.id, window.pid))
     watch(mut d, res, token, Vec.new<u32>(), .None, .None, mut wayland)?
 }
@@ -741,7 +744,7 @@ priv fn ids(windows: Vec<native.Window>) -> Vec<u32> {
     out
 }
 
-priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) needs { browser.Locks, hyprland.Marks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let app = find_app(id)?
     // The consumer cannot read the entry, so it is told that opening this one
     // again means another window.
@@ -754,7 +757,7 @@ priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) 
     if wayland.active && !owner.special() {
         if browser.request(app) is .Some(request) {
             if reuse && reusable(app) { std.sys.Stdio.write_out("dock-new\n")? }
-            open_browser(mut d, res, app, request, token, mut wayland)?
+            open_browser(mut d, res, app, request, token, reuse, mut wayland)?
             return
         }
     }
@@ -887,7 +890,7 @@ priv fn keep_descriptors() needs { std.sys.Fs, std.os.Libc } fails { stream.Stop
 }
 
 /// Run one `--desktop` operation.
-pub fn run(args: Vec<str>) needs { hyprland.Marks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, std.sys.IoError, stream.Stopped } {
+pub fn run(args: Vec<str>) needs { browser.Locks, hyprland.Marks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, std.sys.IoError, stream.Stopped } {
     // Launched programs inherit the signal mask, so clear it.
     let unblocked = std.sys.SigSet { words: [0u64; 16] }
     let previous = std.sys.SigSet { words: [0u64; 16] }

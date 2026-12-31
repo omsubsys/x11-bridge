@@ -10,10 +10,18 @@ const SETTLE_NS: u64 = 1_000_000_000
 /// How long the marking tab lasts. The window keeps it as its first title.
 const MARK_MS: u64 = 2000
 const QUERY_NS: u64 = 5_000_000_000
-const O_WRONLY: i32 = 1
+const O_RDWR: i32 = 2
 const O_CREAT: i32 = 64
-const O_EXCL: i32 = 128
 const O_CLOEXEC: i32 = 524288
+const LOCK_EX: i32 = 2
+const LOCK_NB: i32 = 4
+/// Starts the tag that names the entry a window was opened for.
+const ENTRY_TAG: str = "x11bridge-app-"
+
+/// Locks the kernel drops with the process, however that ends.
+pub extern service Locks {
+    fn flock(descriptor: i32, operation: i32) -> i32 = "flock";
+}
 
 pub enum Request {
     /// A browser window, asked for with a title only it has.
@@ -124,32 +132,114 @@ priv fn marked(window: native.Window, marker: str) -> bool {
     window.title.starts_with(marker) || window.initial_title.starts_with(marker)
 }
 
-priv fn abandoned(path: str) -> bool needs { std.sys.Fs } {
-    let holder = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return false
+/// Take the named lock and keep it until this process ends. False when another
+/// process has it, or there is no private directory to keep it in.
+priv fn hold(name: str) -> bool needs { Locks, std.sys.Env, std.os.Libc } {
+    let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !folder.starts_with("/") { return false }
+    let held = std.path.join(folder, "x11-bridge-held")
+    let _ = try std.os.mkdir(held, 448)
+    // The descriptor is never closed: the lock goes with the process.
+    let fd = std.os.Libc.open(std.path.join(held, name), O_RDWR | O_CREAT | O_CLOEXEC, 384u32) catch {
+        std.os.Errno { .. } => return false
     }
-    !holder.is_empty() && !(std.sys.Fs.exists("/proc/$holder") ?? true)
+    if Locks.flock(fd, LOCK_EX | LOCK_NB) == 0 { return true }
+    std.os.close_quiet(move std.os.from_raw(fd))
+    false
 }
 
-/// Web app windows cannot be told apart, so launches of them take turns: the
-/// file holds the process that has the turn.
-priv fn take_turn() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+/// Web app windows cannot be told apart, so launches of them take turns, each
+/// until its process ends or it gives the turn up by finding its window.
+priv fn take_turn() -> Option<i32> needs { Locks, std.sys.Env, std.os.Libc, std.sys.Clock } {
     let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     if !folder.starts_with("/") { return .None }
     let path = std.path.join(folder, "x11-bridge-webapp.lock")
-    let own = std.sys.Fs.read_link("/proc/self") catch { std.sys.IoError { .. } => return .None }
+    let fd = std.os.Libc.open(path, O_RDWR | O_CREAT | O_CLOEXEC, 384u32) catch {
+        std.os.Errno { .. } => return .None
+    }
     let deadline = std.sys.Clock.now() + FIRST_WINDOW_NS + SETTLE_NS
     while std.sys.Clock.now() < deadline {
-        if (try std.os.Libc.open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 384u32)) is .Ok(fd) {
-            let _ = try std.os.Libc.write(fd, std.bytes.of_str(own).view_of())
-            std.os.close_quiet(move std.os.from_raw(fd))
-            return .Some(path)
-        }
-        // A holder that was killed leaves its file behind.
-        if abandoned(path) { let _ = try std.os.Libc.unlink(path) }
+        if Locks.flock(fd, LOCK_EX | LOCK_NB) == 0 { return .Some(fd) }
         std.sys.Clock.sleep(std.time.millis(100))
     }
+    std.os.close_quiet(move std.os.from_raw(fd))
     .None
+}
+
+/// Say that a viewer has this window: until this process ends, no other launch
+/// takes it. A stream marks its window only once it is attached.
+pub fn claim(window: native.Window) -> bool needs { Locks, std.sys.Env, std.os.Libc } {
+    let instance = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    hold("${instance}_${window.address}")
+}
+
+/// Names the entry without anything a Lua string or a tag could trip on.
+priv fn entry_tag(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(ENTRY_TAG)
+    for n in 0..id.len() {
+        let c = id.byte(n)
+        for digit in [c >> 4, c & 15] {
+            out.push_byte(if digit < 10 { '0' + digit } else { 'a' + digit - 10 })
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The window was opened by this agent for an entry, so whoever shows it has to
+/// claim it.
+pub fn opened_here(window: native.Window) -> bool {
+    for tag in window.tags {
+        if tag.starts_with(ENTRY_TAG) { return true }
+    }
+    false
+}
+
+/// Windows opened for this entry and no other, the last focused first. One the
+/// person at the desktop opened carries no tag.
+priv fn earlier(windows: Vec<native.Window>, entry: str) -> Vec<native.Window> {
+    let out = Vec.new<native.Window>()
+    for window in windows {
+        if window.hidden { continue }
+        let named: u32 = 0
+        let ours = false
+        for tag in window.tags {
+            if tag.starts_with(ENTRY_TAG) { named += 1 }
+            if tag == entry { ours = true }
+        }
+        if ours && named == 1 { out.push(window.clone()) }
+    }
+    out.sort_by({ (a: native.Window, b: native.Window) -> Ordering =>
+        if a.focus < b.focus { .Less } else if a.focus > b.focus { .Greater } else { .Equal }
+    })
+    out
+}
+
+priv fn address_of(window: native.Window) -> u64 {
+    let bytes = std.bytes.of_str(window.address)
+    let at: u64 = 2
+    std.bytes.parse_u64(bytes.view_of(), 16, mut at) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+/// An earlier window of this entry that no viewer has: not claimed, and not
+/// marked by a stream.
+priv fn spare(windows: Vec<native.Window>, entry: str) -> Option<native.Window> needs { Locks, hyprland.Marks, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let marks = hyprland.connect()
+    for window in earlier(windows, entry) {
+        if !marks.marked(address_of(window)) && claim(window) { return .Some(window.clone()) }
+    }
+    .None
+}
+
+/// Make the window this launch's alone: an earlier launch's `watch` must no
+/// longer name it.
+priv fn retag(window: native.Window, tag: str, compositor: native.Compositor) -> bool needs { std.sys.Env, std.sys.Process } {
+    for old in window.tags {
+        if old.starts_with("x11bridge-") && !old.starts_with(ENTRY_TAG) && old != tag {
+            if !compositor.tag(window, "-$old") { return false }
+        }
+    }
+    compositor.tag(window, "+$tag")
 }
 
 /// Wait for the one window that is this launch's.
@@ -191,16 +281,28 @@ priv fn find(request: Request, marker: str, before: Vec<u32>, mut compositor: na
     }
 }
 
-/// Ask for a window, find it and tag it as this launch's.
-pub fn open(app: entries.App, request: Request, env: Vec<str>, tag: str, token: str, mut compositor: native.Compositor) -> native.Window needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { stream.Stopped } {
+/// The window for this launch, claimed and tagged with `tag`: with `reuse`, one
+/// opened earlier for the entry that no viewer has, else a new one.
+pub fn open(app: entries.App, request: Request, env: Vec<str>, tag: str, token: str, reuse: bool, mut compositor: native.Compositor) -> native.Window needs { Locks, hyprland.Marks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { stream.Stopped } {
     let marker = "x11-bridge-$token"
-    let turn: Option<str> = if request is .App { .. } { take_turn() } else { .None }
-    defer { if turn is .Some(path) { let _ = try std.os.Libc.unlink(path) } }
-    let before = Vec.new<u32>()
+    let entry = entry_tag(app.id)
     let .Some(windows) = compositor.ask() else {
         fail stream.Stopped { reason: "Hyprland did not list its windows, so a new window could not be recognised. Nothing was launched." }
     }
-    for window in windows { before.push(window.id) }
+    if reuse && spare(windows, entry) is .Some(window) {
+        if !retag(window, tag, compositor) {
+            fail stream.Stopped { reason: "Hyprland did not record the window as this launch's." }
+        }
+        return window.clone()
+    }
+    let turn: Option<i32> = if request is .App { .. } { take_turn() } else { .None }
+    defer { if turn is .Some(fd) { std.os.close_quiet(move std.os.from_raw(fd)) } }
+    let before = Vec.new<u32>()
+    // Listed again: a launch whose turn came first has added its window.
+    let .Some(present) = compositor.ask() else {
+        fail stream.Stopped { reason: "Hyprland did not list its windows, so a new window could not be recognised. Nothing was launched." }
+    }
+    for window in present { before.push(window.id) }
     match request {
         .Window { command } => {
             let argv = window_command(command, marker)
@@ -223,7 +325,9 @@ pub fn open(app: entries.App, request: Request, env: Vec<str>, tag: str, token: 
         }
     }
     let window = find(request, marker, before, mut compositor)?
-    if !compositor.tag(window, tag) {
+    // Claimed before it is tagged, which is what lets another launch see it.
+    let _ = claim(window)
+    if !compositor.tag(window, "+$tag") || !compositor.tag(window, "+$entry") {
         // Only a marked window is certainly this launch's to close.
         if request is .Window { .. } { let _ = compositor.close(window) }
         fail stream.Stopped { reason: "Hyprland did not record the new window as this launch's." }
@@ -244,6 +348,30 @@ priv fn stem(request: Option<Request>) -> str {
 
 priv fn program(request: Option<Request>) -> str {
     if request is .Some(.Window { command }) { command[0].clone() } else { "" }
+}
+
+priv fn listed(id: u32, focus: u64, hidden: bool, tags: Vec<str>) -> native.Window {
+    native.Window {
+        id: id, pid: 1, class: "c", hidden: hidden, focus: focus, address: "0x$id"
+        title: "", initial_title: "", tags: tags.clone()
+    }
+}
+
+test "only this entry's earlier windows are reused, the last focused first" {
+    let mine = entry_tag("Google Maps.desktop")
+    assert mine == "x11bridge-app-476f6f676c65204d6170732e6465736b746f70"
+    let other = entry_tag("b.desktop")
+    let windows: Vec<native.Window> = [
+        listed(1, 0, false, ["chromium*"])
+        listed(2, 5, false, [mine.clone(), "x11bridge-0"])
+        listed(3, 1, false, [other.clone()])
+        listed(4, 2, false, [mine.clone(), other.clone()])
+        listed(5, 3, false, [mine.clone()])
+        listed(6, 1, true, [mine.clone()])
+    ]
+    let found = earlier(windows, mine)
+    assert found.len() == 2 && found[0].id == 5 && found[1].id == 2
+    assert opened_here(found[0]) && !opened_here(windows[0])
 }
 
 test "browser entries ask for a window" {

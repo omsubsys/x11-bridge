@@ -262,9 +262,24 @@ a display has no `WAYLAND_DISPLAY` added to its X11 launches.
 
 This applies to clients that set `X11_BRIDGE_WAYLAND=1`, under Hyprland. A
 running Chromium browser takes a new launch's command line and the new process
-exits, so the window belongs to a process without the launch's mark. Each `open`
-or `launch` of such an entry asks for a new window and never shows one that was
-already open. The browser keeps the user's profile and logins.
+exits, so the window belongs to a process without the launch's mark. The browser
+keeps the user's profile and logins.
+
+`open`, which consumers use each time an application is opened, first looks for a
+window that this agent opened earlier for the same entry and that no viewer has,
+and shows the most recently focused one. Otherwise it asks for a new window, as
+`launch` always does. A window the person at the desktop opened is never used.
+
+- The window is used as it is, wherever it is: it may be on another workspace,
+  and may show whatever the person at the desktop has since navigated to or added
+  to it in other tabs.
+- A viewer has a window while its `open` or `watch` runs, which holds a lock on
+  it under `$XDG_RUNTIME_DIR/x11-bridge-held`, and while a stream that takes
+  input marks it ([streamed window marks](#streamed-window-marks)). So opening
+  again beside a live viewer gives another window. This also holds for a window
+  the consumer closed while the same `watch` still shows others.
+- If a connection is lost without the desktop noticing, its `watch` holds the
+  window until `sshd` ends the session, and opening meanwhile makes a new one.
 
 - A browser entry (Google Chrome, Brave, Edge, Vivaldi, or
   `omarchy-launch-browser`) is asked for a window whose first tab is titled with
@@ -276,10 +291,11 @@ already open. The browser keeps the user's profile and logins.
   such windows appear within a second, as when the person at the desktop opens
   the same app just then, the launch fails and leaves both open.
 
-The window found is given the Hyprland tag `x11bridge-TOKEN`, which `watch` and
-`attach-app` go by. The browser process is not marked, so only that window is
+A new window is given the Hyprland tags `x11bridge-app-ENTRY`, the desktop entry
+ID in hex, and `x11bridge-TOKEN`, which `watch` and `attach-app` go by. A window
+used again has the old token's tag replaced. The browser process is not marked, so only that window is
 streamed: windows it opens later, popups included, are not. Closing the viewer
-leaves the window open.
+leaves the window open for the next `open`.
 
 Stock `chromium.desktop` and its web apps run in their own data directory under
 `$XDG_DATA_HOME/omarchy-launchpad` instead. A running AppImage is found through

@@ -5325,6 +5325,8 @@ def check_wayland(env, work):
         assert watch.line() == "wl:33" and watch.line(timeout=1) is None
         recorded = (home / "evals").read_text()
         assert "address:0x55aa00000021" in recorded and f"+x11bridge-{token}" in recorded, recorded
+        entry_tag = "x11bridge-app-" + b"google-chrome.desktop".hex()
+        assert f"+{entry_tag}" in recorded, recorded
         assert watch.finish()[0] == 0
         show(theirs, dict(chrome, tags=[f"x11bridge-{token}"]))
         again = Watch(opted, "watch", token)
@@ -5334,6 +5336,63 @@ def check_wayland(env, work):
                      ["attach-app", other, "wl:33", "google-chrome.desktop"]):
             assert b"no longer belongs" in desktop(*args, command=agent).stderr, args
         print("a running browser's new window is recognised, and no other")
+
+        def mine(number, focus, owner):
+            return dict(theirs, address=f"0x55aa{number:08x}", focusHistoryID=focus,
+                        tags=[entry_tag, f"x11bridge-{owner}"])
+
+        def opened(operation="open", owner=other):
+            """What another open of the entry shows: an earlier window's line, or
+            None when it asks the browser for a new one."""
+            (home / "args").unlink(missing_ok=True)
+            (home / "evals").unlink(missing_ok=True)
+            watch = Watch(opted, operation, owner, "google-chrome.desktop", command=agent)
+            if operation == "open":
+                assert watch.line() == "dock-new"
+            line = watch.line(timeout=3)
+            return watch, line, (home / "args").exists()
+
+        old, older = "56" * 16, "78" * 16
+        spares = (theirs, mine(0x21, 5, old), mine(0x23, 2, older))
+        show(*spares)
+        first_watch, line, asked_for_one = opened()
+        assert (line, asked_for_one) == ("wl:35", False), (line, asked_for_one)
+        recorded = (home / "evals").read_text()
+        assert f"-x11bridge-{older}" in recorded and f"+x11bridge-{other}" in recorded, recorded
+        # While that viewer is there, the next one gets the other window, and
+        # the one after that a new one.
+        second_watch, line, asked_for_one = opened(owner="9a" * 16)
+        assert (line, asked_for_one) == ("wl:33", False), (line, asked_for_one)
+        third_watch, line, asked_for_one = opened(owner="bc" * 16)
+        assert (line, asked_for_one) == (None, True), (line, asked_for_one)
+        # A launch still waiting for its window goes on after a hang-up, so that
+        # the window it asked for is tagged and can be used again.
+        for watch in (first_watch, second_watch, third_watch):
+            watch.finish(timeout=30)
+        # A stream marks the window it takes input for.
+        marks = runtime / "omsubsys-streamed"
+        marks.mkdir(mode=0o700, exist_ok=True)
+        with open(marks / "fixture_55aa00000023", "w+") as mark:
+            fcntl.fcntl(mark, fcntl.F_OFD_SETLK, struct.pack("hhqqi4x", fcntl.F_RDLCK, 0, 0, 0, 0))
+            watch, line, asked_for_one = opened()
+            assert (line, asked_for_one) == ("wl:33", False), (line, asked_for_one)
+            watch.finish()
+        # `launch` always opens another, and so does an entry with no window of
+        # its own: the person's is not taken.
+        for operation, listed in (("launch", spares), ("open", (theirs,))):
+            show(*listed)
+            watch, line, asked_for_one = opened(operation)
+            assert (line, asked_for_one) == (None, True), (operation, line, asked_for_one)
+            watch.finish(timeout=30)
+        # A `watch` that takes over holds the window too.
+        show(theirs, mine(0x21, 1, old))
+        resumed = Watch(opted, "watch", old, command=agent)
+        assert resumed.line() == "wl:33"
+        watch, line, asked_for_one = opened()
+        assert (line, asked_for_one) == (None, True), (line, asked_for_one)
+        watch.finish(timeout=30)
+        resumed.finish()
+        print("an earlier window that no viewer has is used again")
 
         entry("video.desktop", "Exec=omarchy-launch-webapp https://video.test/\n"
               "StartupWMClass=chrome-video.test__-Default\n")
@@ -5350,7 +5409,7 @@ def check_wayland(env, work):
             assert watch.line(timeout=10) == expected
             status, error = watch.finish()
             assert (status == 0) if expected else ("Several windows" in error), (status, error)
-        assert not list(runtime.iterdir()), "a lock or log was left"
+        assert not list(runtime.glob("x11-bridge-*.log")), "a log was left"
         print("a web app's new window is recognised, and two are not guessed between")
 
         # Launches get the desktop's locale, under whatever the login set.
