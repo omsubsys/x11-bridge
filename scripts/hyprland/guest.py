@@ -29,7 +29,6 @@ DATA = os.environ["XDG_DATA_HOME"]
 
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
 CONTROL = 1 | 2 | 4 | 8
-NATIVE_CONTROL = 1 | 2 | 4  # the Wayland agent has no clipboard
 # The X11 agent also offers placement; a consumer that does not ask sees no Place.
 PLACE, PLACE_MESSAGE = 16, 11
 BLUE, BROWN = (0x33, 0x66, 0x99), (0x99, 0x66, 0x33)
@@ -212,10 +211,10 @@ def install_entries():
 class Stream:
     """A consumer of the selected-window transport."""
 
-    def __init__(self, args, control=CONTROL, env=None, place=False):
+    def __init__(self, args, control=CONTROL, env=None, place=False, native=False):
         self.process = subprocess.Popen([AGENT, *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.kinds, self.titles, self.frame, self.generation, self.frames = [], [], None, None, 0
-        self.said, self.native = [], control == NATIVE_CONTROL
+        self.said, self.native = [], native
         self.places = []
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
@@ -477,7 +476,7 @@ class Terminal:
         return found[0]
 
     def attach(self):
-        stream = Stream(["--desktop", "attach-app", self.token, self.name, self.entry], NATIVE_CONTROL, opted())
+        stream = Stream(["--desktop", "attach-app", self.token, self.name, self.entry], env=opted(), native=True)
         self.desk.streams.append(stream)
         return stream
 
@@ -1810,9 +1809,11 @@ def two_native_terminals_each_get_their_own_input(desk):
 
     types_only_into(first, one, second, "First_1")
     types_only_into(second, two, first, "Second_2")
-    # Keys for a window without the focus go nowhere. The click that follows
-    # them on the same stream has arrived only once they have been dealt with.
-    one.type("zzz")
+    # Typing follows a switch to the other streamed window, without a click.
+    before, beside = first.typed(), second.log()
+    one.type("zzz\r")
+    until(lambda: first.typed() == before + b"zzz\r", f"typing to follow the switch; got {first.typed()!r}; {one.error()}", 4)
+    assert active() == first.client["address"] and second.log() == beside, second.log()
     types_only_into(first, one, second, "again")
 
     one.motion(*middle(one))
