@@ -1537,12 +1537,14 @@ def modifiers_in_chromium(desk):
     title = lambda: stream.titles[-1]
     stream.click(app.size[0] // 2, app.size[1] // 2)
     stream.tap(CONTROL_L, ord("l"))
-    page = ("data:text/html,<title>READY</title><body style='height:100vh;margin:0'><input autofocus>"
+    # READY once the page has been painted: keys typed sooner can be lost.
+    page = ("data:text/html,<title>WAIT</title><body style='height:100vh;margin:0'><input autofocus>"
             "<script>let i=document.querySelector('input'),say=(w,e)=>document.title=w+' '+i.value+' '+"
             "(e.shiftKey?'S':'-')+(e.ctrlKey?'C':'-')+(e.altKey?'A':'-');"
             "i.oninput=e=>document.title='TEXT '+i.value;onclick=e=>say('CLICK',e);"
             "onwheel=e=>{say('WHEEL',e);e.preventDefault()};"
-            "addEventListener('wheel',e=>e.preventDefault(),{passive:false})</script>")
+            "addEventListener('wheel',e=>e.preventDefault(),{passive:false});"
+            "requestAnimationFrame(e=>requestAnimationFrame(e=>setTimeout(e=>document.title='READY')))</script>")
     stream.type(page + "\r")
 
     def expect(want):
