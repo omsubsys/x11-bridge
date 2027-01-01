@@ -86,6 +86,8 @@ priv struct Session {
     out: std.bytes.Bytes
     /// The newest X11 copy not yet queued. Older ones are superseded.
     copied: Option<str>
+    /// Why the newest copy was not passed on, until the consumer is told.
+    notice: Option<str>
     /// Bytes of `out` already written. Consuming after each partial write
     /// would move the rest of a large frame every time.
     sent: u64
@@ -107,6 +109,23 @@ priv fn Session.destroy(mut s: Session) fails { protocol.Error } {
     }
     s.send(protocol.Message.Destroy)?
     s.closing = true
+}
+
+/// Keep what became of a copy until it can be sent. A newer copy replaces the
+/// last one, and a lost one must not leave older text to be taken for it.
+priv fn Session.take_copy(mut s: Session, copied: clipboard.Copied) needs { std.sys.Stdio } {
+    match copied {
+        .Nothing => ()
+        .Text(text) => {
+            s.copied = .Some(text.clone())
+            s.notice = .None
+        }
+        .Lost(reason) => {
+            std.sys.Stdio.eprintln("x11-bridge-agent: $reason")
+            s.copied = .None
+            if (s.accepted & protocol.CAP_NOTICE) != 0 { s.notice = .Some(reason.clone()) }
+        }
+    }
 }
 
 /// Queue a Place when it differs from the last one sent.
@@ -340,9 +359,7 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
         let view = event.view_of()
         let kind = x11.event_kind(view)
         let wanted = (s.accepted & protocol.CAP_CLIPBOARD) != 0
-        if board.handle(mut d, view, wanted)? is .Some(text) {
-            s.copied = .Some(text.clone())
-        }
+        s.take_copy(board.handle(mut d, view, wanted)?)
         if kind == capture.damage_event {
             // Acknowledged before the next capture: a round trip here would
             // wait behind the drawing, between the writes of a frame.
@@ -507,7 +524,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
     let offered = placing | (if !allow_input {
         protocol.CAP_CAPTURE
     } else if board.available() {
-        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD | protocol.CAP_NOTICE
     } else {
         protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
     })
@@ -524,6 +541,7 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         last_capture: 0
         out: std.bytes.Bytes.new()
         copied: .None
+        notice: .None
         sent: 0
         res: res
         placed: .None
@@ -582,7 +600,12 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
                 s.send(protocol.Message.Clipboard(text.clone()))?
                 continue
             }
+            if std.mem.take(mut s.notice) is .Some(reason) {
+                s.send(protocol.Message.Error(reason.clone()))?
+                continue
+            }
         }
+        if !s.closing { s.take_copy(board.expire(now)) }
         // Every write moves this: `sent` grows, or the output is emptied.
         if s.out.len() + s.sent != seen {
             seen = s.out.len() + s.sent
@@ -660,6 +683,7 @@ priv fn session() -> Session {
         last_capture: 0
         out: std.bytes.Bytes.new()
         copied: .None
+        notice: .None
         sent: 0
         res: 0
         placed: .None

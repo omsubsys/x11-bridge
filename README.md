@@ -56,9 +56,16 @@ EOF ends the transport; applications keep running. A consumer Pause stops
 capture, and Resume asks for a new frame. A malformed message, stale identity,
 unsupported direction or rejected input ends the transport. Text is limited to
 4096 bytes, packets to 32 MiB and consumer payloads to 1 MiB. Clipboard text is
-UTF-8 of up to 1 MiB, with no images, rich text or INCR transfers. Text from the
+UTF-8 of up to 1 MiB, with no images or rich text. Text from the
 consumer makes the agent own the X11 `CLIPBOARD` selection, and text another X11
-client copies is sent to the consumer.
+client copies is sent to the consumer, including a large copy that arrives in
+parts (`INCR`).
+
+The agent offers `CAP_NOTICE` (32) with the clipboard. A consumer that accepts it
+may be sent `Error` while the stream goes on, with text for the user: a copy was
+over the limit, or its application sent nothing more of it for 10 seconds. The
+consumer's clipboard is then left as it was. Without `CAP_NOTICE` the reason only
+goes to standard error.
 
 ### Placement and popups
 

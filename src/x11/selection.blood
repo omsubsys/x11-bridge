@@ -66,6 +66,11 @@ pub fn convert_selection(mut d: Display, window: u32, selection: u32, target: u3
     let _ = send_request(mut d, request(24, 0, [window, selection, target, property, time]))?
 }
 
+/// Delete a property. For an INCR transfer this asks its owner for the next part.
+pub fn delete_property(mut d: Display, window: u32, property: u32) needs { std.os.Libc } fails { Unavailable } {
+    let _ = checked(mut d, request(19, 0, [window, property]))?
+}
+
 /// Replace a property, appending in chunks so large values need no BIG-REQUESTS.
 /// Returns false if the window vanished.
 pub fn set_property(mut d: Display, window: u32, property: u32, typ: u32, format: u8, data: [u8]) -> bool needs { std.os.Libc } fails { Unavailable } {

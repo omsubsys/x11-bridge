@@ -4,6 +4,29 @@ const ATOM_ATOM: u32 = 4
 const SELECTION_CLEAR: u8 = 29
 const SELECTION_REQUEST: u8 = 30
 const SELECTION_NOTIFY: u8 = 31
+const PROPERTY_NOTIFY: u8 = 28
+const PROPERTY_CHANGE: u32 = 0x400000
+/// An application that sends nothing more of a copy for this long has given up.
+const STALL_NS: u64 = 10_000_000_000
+/// Requests take these properties in turn. An owner still sending an abandoned
+/// copy then never writes into a newer one.
+const PROPERTIES: u64 = 8
+const TOO_LARGE: str = "The copied text is over 1 MiB, so it was not sent to your computer. Your clipboard is unchanged."
+const UNFINISHED: str = "The application stopped partway through copying, so the text was not sent to your computer. Your clipboard is unchanged."
+
+/// What a copy in another X11 client came to.
+pub enum Copied {
+    Nothing
+    Text(str)
+    /// Why it was not passed on, for the user.
+    Lost(str)
+}
+
+/// A copy arriving in parts: ICCCM's INCR.
+priv struct Transfer {
+    data: std.bytes.Bytes
+    deadline: u64
+}
 
 /// Plain-text CLIPBOARD bridge. It owns the selection for consumer text and
 /// reports text that other X11 clients copy.
@@ -13,9 +36,13 @@ pub struct Clipboard {
     priv targets: u32
     priv utf8: u32
     priv text_target: u32
-    priv property: u32
+    priv incr: u32
+    priv properties: Vec<u32>
+    /// Which of `properties` the latest request used.
+    priv turn: u64
     priv xfixes_event: u8
     priv owned: Option<str>
+    priv transfer: Option<Transfer>
 }
 
 /// The stand-in for view-only streams and servers without XFIXES.
@@ -26,9 +53,12 @@ pub fn disabled() -> Clipboard {
         targets: 0
         utf8: 0
         text_target: 0
-        property: 0
+        incr: 0
+        properties: Vec.new<u32>()
+        turn: 0
         xfixes_event: 0
         owned: .None
+        transfer: .None
     }
 }
 
@@ -39,7 +69,13 @@ pub fn start(mut d: x11.Display) -> Clipboard needs { std.os.Libc } fails { x11.
     let targets = x11.intern_atom(mut d, "TARGETS")?
     let utf8 = x11.intern_atom(mut d, "UTF8_STRING")?
     let text_target = x11.intern_atom(mut d, "TEXT")?
-    let property = x11.intern_atom(mut d, "X11_BRIDGE_CLIPBOARD")?
+    let incr = x11.intern_atom(mut d, "INCR")?
+    let properties = Vec.new<u32>()
+    for n in 0..PROPERTIES {
+        properties.push(x11.intern_atom(mut d, if n == 0 { "X11_BRIDGE_CLIPBOARD" } else { "X11_BRIDGE_CLIPBOARD_$n" })?)
+    }
+    // Each part of a large copy is announced by a change of the property.
+    if x11.checked(mut d, x11.select_events(window, PROPERTY_CHANGE))? != 0 { fail x11.Unavailable {} }
     x11.watch_selection(mut d, xfixes.0, window, selection)?
     Clipboard {
         window: window
@@ -47,9 +83,12 @@ pub fn start(mut d: x11.Display) -> Clipboard needs { std.os.Libc } fails { x11.
         targets: targets
         utf8: utf8
         text_target: text_target
-        property: property
+        incr: incr
+        properties: properties
+        turn: 0
         xfixes_event: xfixes.1
         owned: .None
+        transfer: .None
     }
 }
 
@@ -59,6 +98,8 @@ pub fn Clipboard.available(c: Clipboard) -> bool {
 
 /// Take CLIPBOARD ownership so X11 clients paste `text`.
 pub fn Clipboard.set(mut c: Clipboard, mut d: x11.Display, move text: str) needs { std.os.Libc } fails { x11.Unavailable } {
+    // Newer than any copy still arriving.
+    c.abandon()
     x11.set_selection_owner(mut d, c.window, c.selection)?
     c.owned = if x11.selection_owner(mut d, c.selection)? == c.window {
         .Some(text)
@@ -68,18 +109,43 @@ pub fn Clipboard.set(mut c: Clipboard, mut d: x11.Display, move text: str) needs
 }
 
 /// Ask the current owner for its text; the answer arrives through `handle`.
-pub fn Clipboard.request(c: Clipboard, mut d: x11.Display, time: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+pub fn Clipboard.request(mut c: Clipboard, mut d: x11.Display, time: u32) needs { std.os.Libc } fails { x11.Unavailable } {
     let owner = x11.selection_owner(mut d, c.selection)?
     if owner != 0 && owner != c.window {
-        x11.convert_selection(mut d, c.window, c.selection, c.utf8, c.property, time)?
+        c.abandon()
+        // An abandoned copy may have left a part here.
+        x11.delete_property(mut d, c.window, c.property())?
+        x11.convert_selection(mut d, c.window, c.selection, c.utf8, c.property(), time)?
     }
+}
+
+priv fn Clipboard.property(c: Clipboard) -> u32 {
+    c.properties[c.turn]
+}
+
+/// Take no more of a copy still arriving. What is left of it is deleted as it
+/// comes, on a property no longer current, so that its owner can finish.
+priv fn Clipboard.abandon(mut c: Clipboard) {
+    c.transfer = .None
+    c.turn = (c.turn + 1) % PROPERTIES
+}
+
+/// Give up on a copy whose application has stopped sending it.
+pub fn Clipboard.expire(mut c: Clipboard, now: u64) -> Copied {
+    if c.transfer is .Some(transfer) {
+        if now >= transfer.deadline {
+            c.abandon()
+            return .Lost(UNFINISHED.clone())
+        }
+    }
+    .Nothing
 }
 
 /// Handle one event. Returns text another X11 client put on the clipboard,
 /// which is only asked for when the consumer `wanted` it.
-pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8], wanted: bool) -> Option<str> needs { std.os.Libc } fails { x11.Unavailable } {
+pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8], wanted: bool) -> Copied needs { std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
     if !c.available() {
-        return .None
+        return .Nothing
     }
     let kind = x11.event_kind(event)
     if kind == c.xfixes_event && event.load_u32_le(12) == c.selection {
@@ -91,13 +157,20 @@ pub fn Clipboard.handle(mut c: Clipboard, mut d: x11.Display, event: [u8], wante
         }
     } else if wanted && kind == SELECTION_NOTIFY && event.load_u32_le(8) == c.window &&
         event.load_u32_le(12) == c.selection && event.load_u32_le(20) != 0 {
-        return c.take_reply(mut d)?
+        // Any other property answers a request that a newer one replaced.
+        if event.load_u32_le(20) == c.property() { return c.take_reply(mut d)? }
+        x11.delete_property(mut d, c.window, event.load_u32_le(20))?
+    } else if kind == PROPERTY_NOTIFY && event.load_u32_le(4) == c.window && event[16] == 0u8 {
+        let property = event.load_u32_le(8)
+        if c.transfer.is_some() && property == c.property() { return c.take_part(mut d)? }
+        // A part of an abandoned copy. Deleting it lets its owner finish.
+        if property != c.property() { x11.delete_property(mut d, c.window, property)? }
     } else if kind == SELECTION_REQUEST && event.load_u32_le(8) == c.window && event.load_u32_le(16) == c.selection {
         c.answer(mut d, event)?
     } else if kind == SELECTION_CLEAR && event.load_u32_le(8) == c.window && event.load_u32_le(12) == c.selection {
         c.forget_unless_owner(mut d)?
     }
-    .None
+    .Nothing
 }
 
 /// An ownership event can be stale: consumer text may have taken the selection
@@ -108,21 +181,64 @@ priv fn Clipboard.forget_unless_owner(mut c: Clipboard, mut d: x11.Display) need
     }
 }
 
-priv fn Clipboard.take_reply(c: Clipboard, mut d: x11.Display) -> Option<str> needs { std.os.Libc } fails { x11.Unavailable } {
+/// The value of the current property, which is deleted, or `.None` when it is
+/// gone. The second part says that more than the limit was there.
+priv fn Clipboard.take(c: Clipboard, mut d: x11.Display) -> Option<(x11.PropReply, bool)> needs { std.os.Libc } fails { x11.Unavailable } {
     let words = (protocol.MAX_CLIPBOARD / 4 + 1).to_u32()
-    let .Some(reply) = x11.get_property(mut d, c.window, c.property, 0, words, true)? else { return .None }
+    let .Some(reply) = x11.get_property(mut d, c.window, c.property(), 0, words, true)? else { return .None }
+    // The server deletes only what was read to its end.
+    let over = reply.bytes_after != 0
+    if over { x11.delete_property(mut d, c.window, c.property())? }
+    .Some((reply, over || reply.value.len() > protocol.MAX_CLIPBOARD))
+}
+
+priv fn Clipboard.take_reply(mut c: Clipboard, mut d: x11.Display) -> Copied needs { std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let .Some(taken) = c.take(mut d)? else { return .Nothing }
     // Consumer text that arrived since the request is newer than this reply.
     if x11.selection_owner(mut d, c.selection)? == c.window {
-        return .None
+        return .Nothing
     }
-    // INCR transfers and non-UTF-8 targets are skipped.
-    if reply.typ != c.utf8 || reply.bytes_after != 0 || reply.value.len() > protocol.MAX_CLIPBOARD {
-        return .None
+    if taken.0.typ == c.incr {
+        // Having deleted the property asked for the first part.
+        c.transfer = .Some(Transfer { data: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + STALL_NS })
+        return .Nothing
     }
-    let text = try { std.text.from_utf8_slice(reply.value.view_of())? } catch {
-        std.Malformed { .. } => return .None
+    // Targets other than UTF-8 are skipped.
+    if taken.0.typ != c.utf8 { return .Nothing }
+    if taken.1 { return .Lost(TOO_LARGE.clone()) }
+    decoded(taken.0.value)
+}
+
+/// Add one part of a copy. An empty one ends it.
+priv fn Clipboard.take_part(mut c: Clipboard, mut d: x11.Display) -> Copied needs { std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    // Nothing is there when an earlier look already took it.
+    let .Some(taken) = c.take(mut d)? else { return .Nothing }
+    if taken.0.typ == 0 { return .Nothing }
+    let .Some(transfer) = std.mem.take(mut c.transfer) else { return .Nothing }
+    if taken.0.typ != c.utf8 {
+        c.abandon()
+        return .Lost(UNFINISHED.clone())
     }
-    .Some(text)
+    if taken.0.value.len() == 0 {
+        // Consumer text may have taken the selection meanwhile.
+        if x11.selection_owner(mut d, c.selection)? == c.window { return .Nothing }
+        return decoded(transfer.data)
+    }
+    if taken.1 || transfer.data.len() + taken.0.value.len() > protocol.MAX_CLIPBOARD {
+        c.abandon()
+        return .Lost(TOO_LARGE.clone())
+    }
+    transfer.data.push_bytes(taken.0.value.view_of())
+    transfer.deadline = std.sys.Clock.now() + STALL_NS
+    c.transfer = .Some(transfer)
+    .Nothing
+}
+
+priv fn decoded(data: std.bytes.Bytes) -> Copied {
+    let text = try { std.text.from_utf8_slice(data.view_of())? } catch {
+        std.Malformed { .. } => return .Nothing
+    }
+    .Text(text)
 }
 
 priv fn Clipboard.answer(c: Clipboard, mut d: x11.Display, event: [u8]) needs { std.os.Libc } fails { x11.Unavailable } {

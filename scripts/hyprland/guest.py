@@ -31,6 +31,8 @@ HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 
 CONTROL = 1 | 2 | 4 | 8
 # The X11 agent also offers placement; a consumer that does not ask sees no Place.
 PLACE, PLACE_MESSAGE = 16, 11
+# And to say why a copy was not passed on.
+NOTICE = 32
 BLUE, BROWN = (0x33, 0x66, 0x99), (0x99, 0x66, 0x33)
 SHIFT, CONTROL_L, RETURN = 0xFFE1, 0xFFE3, 0xFF0D
 UP, ESCAPE, F7, F8 = 0xFF52, 0xFF1B, 0xFFC4, 0xFFC5
@@ -222,7 +224,7 @@ class Stream:
         self.listener.start()
         until(lambda: self.generation or self.process.poll() is not None, "the agent's hello")
         assert self.generation, self.error()
-        offered = control if self.native else control | PLACE
+        offered = control if self.native else control | PLACE | NOTICE
         assert self.offered == offered, f"offered capabilities {self.offered}"
         self.send(HELLO, struct.pack("<I", control | (PLACE if place else 0)), window=0)
         until(lambda: self.frame or self.process.poll() is not None, "a first frame")
