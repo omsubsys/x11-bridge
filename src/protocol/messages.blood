@@ -6,6 +6,9 @@ pub const CAP_RESIZE: u32 = 4
 pub const CAP_CLIPBOARD: u32 = 8
 /// The agent says where the window belongs, with `Place`.
 pub const CAP_PLACE: u32 = 16
+/// The agent may send `Error` for something it could not do while the stream
+/// goes on, such as a copy too large to pass on. Without it, `Error` is not sent.
+pub const CAP_NOTICE: u32 = 32
 /// What `Place` says the window is: an ordinary one, a menu or another popup
 /// like one, or a tooltip, notification or drag image.
 pub const PLACE_WINDOW: u8 = 0

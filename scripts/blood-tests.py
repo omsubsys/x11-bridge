@@ -241,6 +241,8 @@ def wait_for_title(env, title, timeout=30):
 
 
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
+ERROR = 8
+CAP_NOTICE = 32
 CLIPBOARD = 10
 VIEW, CONTROL = 1, 1 | 2 | 4 | 8
 # Offered with either; a consumer that does not ask is never sent a Place.
@@ -262,7 +264,7 @@ class Stream:
         )
         self.pending = b""
         kind, self.generation, window, payload = self.read()
-        offered = struct.pack("<I", (CONTROL if allow_input else VIEW) | place)
+        offered = struct.pack("<I", (CONTROL | CAP_NOTICE if allow_input else VIEW) | place)
         assert (kind, window, payload) == (HELLO, 0, offered), "bad stream handshake"
 
     def send(self, kind, window=1, payload=b"", generation=None):
@@ -2662,6 +2664,157 @@ def check_clipboard_order(env, spawn):
     paste("sent with hello")
     assert stream.close() == 0
     print("consumer text sent with Hello wins")
+
+
+# Own CLIPBOARD and hand it over in parts (INCR): SIZE bytes, PART at a time,
+# stopping after STOP parts unless that is 0. Prints when the transfer ends.
+INCR_OWNER = """
+import ctypes as c, sys
+size, part, stop = map(int, sys.argv[1:4])
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = x.XInternAtom.restype = c.c_ulong
+L = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+w = L(x.XCreateSimpleWindow(d, L(x.XDefaultRootWindow(d)), 0, 0, 9, 9, 0, L(0), L(0)))
+atom = lambda name: x.XInternAtom(d, name, 0)
+clip, utf8, incr = atom(b"CLIPBOARD"), atom(b"UTF8_STRING"), atom(b"INCR")
+class Event(c.Union):
+    _fields_ = [("type", c.c_int), ("longs", c.c_long * 24)]
+text = bytes(97 + n % 26 for n in range(size))
+x.XSetSelectionOwner(d, L(clip), w, L(0))
+x.XSync(d, 0)
+print("owned", flush=True)
+e = Event()
+sending = {}
+while True:
+    x.XNextEvent(d, c.byref(e))
+    v = e.longs
+    if e.type == 30:
+        # requestor, selection, target, property, time
+        who, selection, target, prop, when = v[5], v[6], v[7], v[8], v[9]
+        if target == utf8:
+            x.XSelectInput(d, L(who), c.c_long(1 << 22))
+            x.XChangeProperty(d, L(who), L(prop), L(incr), 32, 0, c.byref(c.c_long(size)), 1)
+            sending[who, prop] = [0, 0]
+        else:
+            prop = 0
+        n = Event()
+        n.type = 31
+        n.longs[4], n.longs[5], n.longs[6], n.longs[7], n.longs[8] = who, selection, target, prop, when
+        x.XSendEvent(d, L(who), 0, c.c_long(0), c.byref(n))
+    elif e.type == 28 and (v[4], v[5]) in sending and v[7] & 0xffffffff == 1:
+        state = sending[v[4], v[5]]
+        if stop and state[1] == stop:
+            continue
+        chunk = text[state[0]:state[0] + part]
+        x.XChangeProperty(d, L(v[4]), L(v[5]), L(utf8), 8, 0, chunk, len(chunk))
+        state[0] += len(chunk)
+        state[1] += 1
+        if not chunk:
+            del sending[v[4], v[5]]
+            print("sent", flush=True)
+    x.XFlush(d)
+"""
+
+GTK_OWNER = """
+import sys, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+board = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+board.set_text(("gtk \u2713 " * 200000).encode()[:int(sys.argv[1])].decode(errors="ignore"), -1)
+Gtk.main()
+"""
+LIMIT = 1048576
+
+
+def check_large_copies(env, spawn):
+    """Copies that arrive in parts, whole, abandoned and over the limit."""
+    spawn(["xlogo", "-title", "blood-large", "-geometry", "100x80+10+10"])
+    xid = wait_for_title(env, "blood-large")
+
+    def own(size, part, stop=0):
+        owner = subprocess.Popen([sys.executable, "-c", INCR_OWNER, str(size), str(part), str(stop)],
+                                 env=env, stdout=subprocess.PIPE, text=True)
+        assert owner.stdout.readline() == "owned\n"
+        return owner
+
+    def connect(capabilities):
+        stream = Stream(env, xid, allow_input=True)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", capabilities))
+        stream.frame()
+        return stream
+
+    def said(stream, timeout=10):
+        return stream.until(lambda p: p if p[0] in (CLIPBOARD, ERROR) else None, timeout)
+
+    def silent(stream, seconds):
+        """Nothing about a copy arrives, whatever else does."""
+        deadline = time.monotonic() + seconds
+        while not stream.quiet(max(0.01, deadline - time.monotonic())):
+            kind, _, _, payload = stream.read()
+            assert kind not in (CLIPBOARD, ERROR), (kind, payload[:60])
+        return True
+
+    def expected(size):
+        return bytes(97 + n % 26 for n in range(size))
+
+    stream = connect(CONTROL | CAP_NOTICE)
+    for size, part in ((5_000, 1_000), (300_000, 65_536), (LIMIT, 200_000)):
+        owner = own(size, part)
+        got = said(stream)
+        assert got[0] == CLIPBOARD and got[3] == expected(size), (size, got[0], len(got[3]))
+        owner.kill()
+    print("copies in parts arrive whole, up to the limit")
+
+    gtk = spawn([sys.executable, "-c", GTK_OWNER, str(LIMIT)])
+    text = ("gtk \u2713 " * 200_000).encode()[:LIMIT].decode(errors="ignore").encode()
+    got = said(stream, 20)
+    assert got[0] == CLIPBOARD and got[3] == text, (got[0], len(got[3]), len(text))
+    gtk.terminate()
+    print("a large copy arrives from GTK")
+
+    # Over the limit: said so, and the owner is still let finish.
+    owner = own(LIMIT + 1, 200_000)
+    got = said(stream)
+    assert got[0] == ERROR and b"1 MiB" in got[3], got[:3]
+    assert select.select([owner.stdout], [], [], 10)[0] and owner.stdout.readline() == "sent\n"
+    owner.kill()
+    print("a copy over the limit is reported")
+
+    # A halted owner holds nothing up: frames, a newer copy and consumer text.
+    halted = own(50_000, 1_000, stop=3)
+    time.sleep(0.5)
+    repaint(env, xid, 0x336699)
+    stream.frame()
+    newer = own(7_000, 1_000)
+    got = said(stream)
+    assert got[0] == CLIPBOARD and got[3] == expected(7_000), got[:3]
+    halted.kill()
+    newer.kill()
+    slow = own(50_000, 1_000, stop=3)
+    time.sleep(0.5)
+    stream.send(CLIPBOARD, payload=b"from the consumer")
+    assert silent(stream, 1), "an abandoned copy reached the consumer"
+    slow.kill()
+    halted = own(50_000, 1_000, stop=3)
+    began = time.monotonic()
+    got = said(stream, 20)
+    assert got[0] == ERROR and b"partway" in got[3] and time.monotonic() - began > 8, got[:3]
+    halted.kill()
+    assert stream.close() == 0
+    print("a copy that stops halfway is given up and reported")
+
+    # An older consumer would end the stream at an Error, so it gets none.
+    stream = connect(CONTROL)
+    owner = own(LIMIT + 1, 200_000)
+    assert silent(stream, 2), "an unnegotiated notice was sent"
+    owner.kill()
+    owner = own(5_000, 1_000)
+    assert said(stream)[3] == expected(5_000)
+    owner.kill()
+    assert stream.close() == 0
+    print("notices need the capability")
 
 
 # Resize, hide and show a window faster than frames can be captured.
@@ -5570,6 +5723,7 @@ def main():
         check_waiting(env, work, xserver)
         check_clipboard(env, spawn)
         check_clipboard_order(env, spawn)
+        check_large_copies(env, spawn)
         check_desktop(env, spawn, work)
         check_keys_after_switch(env, work)
         check_hyprland(env, work)
