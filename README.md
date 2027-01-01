@@ -205,7 +205,11 @@ kind of window to the other. Each repository carries the same
   open file description (`fcntl` `F_OFD_SETLK`), so several can hold it and the
   kernel drops it when the process goes, however it goes. A mark is live only
   while such a lock is held, which `F_OFD_GETLK` tells without taking one. The
-  file itself means nothing and is left behind.
+  file is left behind and means nothing without the lock.
+- `wayland-bridge-agent` writes in the file which windows were opened from the
+  marked one by its consumer: their Hyprland addresses, 8 bytes each,
+  little-endian, at most 64. `x11-bridge-agent` streams those of a browser it is
+  already showing. A transport that starts empties the file.
 - A new key press, not a repeat or a key held since before, moves the focus to
   the transport's window only while Hyprland's active window has a live mark,
   and never under a session lock. A dialog or launcher that holds the keyboard
@@ -301,8 +305,13 @@ and shows the most recently focused one. Otherwise it asks for a new window, as
 A new window is given the Hyprland tags `x11bridge-app-ENTRY`, the desktop entry
 ID in hex, and `x11bridge-TOKEN`, which `watch` and `attach-app` go by. A window
 used again has the old token's tag replaced. The browser process is not marked, so only that window is
-streamed: windows it opens later, popups included, are not. Closing the viewer
-leaves the window open for the next `open`.
+streamed, and windows that the consumer opens from it, such as a sign-in popup.
+Those are the ones `wayland-bridge-agent` records in the window's
+[mark](#streamed-window-marks), if they have its process and class. They are
+given the tag `x11bridge-TOKEN` too, but never used again for another `open`.
+A window opened at the desktop is not recorded, and neither is a popup that
+appears while somebody uses the desktop. Closing the viewer leaves the window
+open for the next `open`.
 
 Stock `chromium.desktop` and its web apps run in their own data directory under
 `$XDG_DATA_HOME/omarchy-launchpad` instead. A running AppImage is found through

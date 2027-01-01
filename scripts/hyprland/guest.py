@@ -166,6 +166,7 @@ def buttons_down():
 
 # Applications.
 
+TOOLS = "/tmp/tools"
 ENTRIES = {
     "xterm-test.desktop": (
         "XtermTest", "xterm -class XtermTest -title xterm-test -geometry 40x12 -fa Monospace -fs 11"
@@ -178,8 +179,9 @@ ENTRIES = {
     "native-one.desktop": ("org.omarchy.one", "xdg-terminal-exec org.omarchy.one"),
     "native-new.desktop": ("org.omarchy.new", "xdg-terminal-exec org.omarchy.new", "X-Omarchy-Dock-Click=new\n"),
     "native-pick.desktop": ("org.omarchy.agent", "omarchy-agent --pick", "X-Omarchy-Dock-Click=new\n"),
+    # Chromium as a browser that is already running and draws on Wayland.
+    "native-browser.desktop": ("chromium", f"{TOOLS}/brave %U"),
 }
-TOOLS = "/tmp/tools"
 # Stand-ins for Omarchy's launchers, less uwsm-app and systemd, which this guest
 # does not run. The terminal is real. Its program logs what reaches it in a file
 # named after the terminal's process, and the first one open is blue, the next brown.
@@ -188,6 +190,7 @@ PROGRAMS = {
         "colour=336699; [ -z \"$(ls /tmp/native.*.log 2>/dev/null)\" ] || colour=996633\n"
         "exec foot --app-id=\"$1\" -o colors-dark.background=$colour"
         f" sh -c 'exec python3 {HERE}/term.py /tmp/native.$PPID.log mouse'\n"),
+    "brave": "exec chromium --ozone-platform=wayland --user-data-dir=/tmp/brave --no-first-run \"$@\"\n",
     "omarchy-agent": "exec xdg-terminal-exec org.omarchy.agent\n",
     "omarchy-default-agent": (
         "case \"$1\" in\n\"\") cat /tmp/default-agent 2>/dev/null; true ;;\n"
@@ -1556,6 +1559,57 @@ def modifiers_in_chromium(desk):
         stream.button(4, False)
         expect(f"WHEEL Ab_C! {flags}")
         stream.key(keysym, False)
+
+
+@check
+def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
+    page = "/tmp/opener.html"
+    with open(page, "w") as file:
+        file.write("<title>OPENER</title><script>onkeydown=e=>{if(e.key=='p')"
+                   "open('about:blank','x','width=400,height=300')"
+                   ".document.title='POPUP'}</script>")
+    # The browser is running before the consumer comes.
+    desk.processes.append(subprocess.Popen([f"{TOOLS}/brave"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    theirs = until(lambda: clients(), "the person's browser window", 30)[0]["address"]
+    token, lines = secrets.token_hex(16), []
+    watcher = subprocess.Popen([AGENT, "--desktop", "open", token, "native-browser.desktop"], env=opted(), text=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    desk.processes.append(watcher)
+    threading.Thread(target=lambda: lines.extend(line.strip() for line in watcher.stdout), daemon=True).start()
+    shown = lambda: [line for line in lines if line.startswith("wl:")]
+    until(shown, "the consumer's window", 30)
+
+    def attach(name):
+        stream = Stream(["--desktop", "attach-app", token, name, "native-browser.desktop"], env=opted(), native=True)
+        desk.streams.append(stream)
+        return stream
+
+    stream = attach(shown()[0])
+    time.sleep(2.5)  # the tab that named the window closes itself
+    middle = lambda: (stream.frame[0] // 2, stream.frame[1] // 2)
+    stream.click(*middle())
+    stream.tap(CONTROL_L, ord("l"))
+    stream.type(f"file://{page}\r")
+    until(lambda: "OPENER" in stream.titles[-1], "the page", 15)
+    stream.click(*middle())
+    stream.type("p")
+    until(lambda: len(shown()) == 2, "the popup", 8)
+    popup = attach(shown()[1])
+    until(lambda: popup.titles and "POPUP" in popup.titles[-1], "the popup's title")
+
+    # A key at the desktop, here from another virtual keyboard, and then a
+    # window opened there. The consumer pressed a key just before.
+    focus(next(c for c in clients() if "OPENER" in c["title"]))
+    stream.click(*middle())
+    stream.type("x")
+    time.sleep(0.3)
+    subprocess.run(["wtype", "-k", "Shift_L"], check=True)
+    before = {c["address"] for c in clients()}
+    subprocess.Popen([f"{TOOLS}/brave", "--new-window"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until(lambda: {c["address"] for c in clients()} - before, "the window opened at the desktop", 15)
+    time.sleep(1.5)
+    assert len(shown()) == 2, shown()
+    assert f"wl:{int(theirs, 16) & 0xFFFFFFFF}" not in shown()
 
 
 @check
