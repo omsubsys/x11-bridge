@@ -77,3 +77,24 @@ int32_t bridge_mark_live(const uint8_t *runtime, size_t runtime_len, const uint8
     close(fd);
     return live;
 }
+
+// Say which windows were opened from the marked one, for bridge_mark_opened:
+// their addresses, 8 bytes each, in place of any before.
+void bridge_mark_note(int32_t fd, const uint8_t *addresses, size_t len) {
+    if (fd < 0 || len > 512 || ftruncate(fd, 0) < 0) return;
+    if (pwrite(fd, addresses, len, 0) != (ssize_t)len && ftruncate(fd, 0) < 0) return;
+}
+
+// 1 if the agent streaming the window says it opened `other`.
+int32_t bridge_mark_opened(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
+                           size_t instance_len, uint64_t address, uint64_t other) {
+    if (!bridge_mark_live(runtime, runtime_len, instance, instance_len, address)) return 0;
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, O_RDONLY);
+    if (fd < 0) return 0;
+    uint64_t noted[64];
+    ssize_t n = pread(fd, noted, sizeof(noted), 0);
+    close(fd);
+    for (ssize_t i = 0; i < n / 8; i++)
+        if (noted[i] == other) return 1;
+    return 0;
+}

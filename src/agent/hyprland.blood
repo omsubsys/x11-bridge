@@ -15,6 +15,7 @@ const MAX_TITLE: u64 = 512
 pub extern service Marks {
     fn bridge_mark_hold(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_mark_hold";
     fn bridge_mark_live(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_mark_live";
+    fn bridge_mark_opened(runtime: [u8], instance: [u8], address: u64, other: u64) -> i32 = "bridge_mark_opened";
 }
 
 /// What came of one `hyprctl eval`.
@@ -102,6 +103,12 @@ pub fn Compositor.address(mut c: Compositor, mut d: x11.Display, window: u32) ->
 /// Mark a window as streamed until the descriptor returned is closed, or -1.
 pub fn Compositor.mark(c: Compositor, address: u64) -> i32 needs { Marks } {
     Marks.bridge_mark_hold(std.bytes.of_str(c.runtime).view_of(), std.bytes.of_str(c.instance).view_of(), address)
+}
+
+/// Whether the agent streaming `address` says its consumer opened `other` from
+/// there.
+pub fn Compositor.opened_from(c: Compositor, address: u64, other: u64) -> bool needs { Marks } {
+    Marks.bridge_mark_opened(std.bytes.of_str(c.runtime).view_of(), std.bytes.of_str(c.instance).view_of(), address, other) == 1
 }
 
 pub fn Compositor.marked(c: Compositor, address: u64) -> bool needs { Marks } {

@@ -512,7 +512,17 @@ priv fn belongs_to_launch(mut d: x11.Display, window: u32, pid: u32, token: str,
 
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
-priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, _launched: Option<u32>, mut wayland: Native) needs { browser.Locks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+/// A window that the consumer opened from one in `shown`, such as a sign-in
+/// popup. Its process may be a browser that also opens windows for the person at
+/// the machine, so only the agent streaming the first window can tell.
+priv fn opened_from(shown: Vec<native.Window>, window: native.Window, marks: hyprland.Compositor) -> bool needs { hyprland.Marks } {
+    for from in shown {
+        if from.pid == window.pid && from.class == window.class && marks.opened_from(from.number(), window.number()) { return true }
+    }
+    false
+}
+
+priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, _launched: Option<u32>, mut wayland: Native) needs { browser.Locks, hyprland.Marks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let owners = owners_of(mut d, res, initial)?
     let known = Vec.new<u32>()
     // One process can own several unrelated documents. Those already open are
@@ -550,6 +560,7 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
     let appeared = known.len() > 0
     let shown = Vec.new<u32>()
     let latest = Vec.new<native.Window>()
+    let marks = hyprland.connect()
     let empty_since = std.sys.Clock.now()
     loop {
         reap_exited()
@@ -602,6 +613,7 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             if answer is .Some(windows) {
                 answered = true
                 let present = Vec.new<u32>()
+                let ours_now = Vec.new<native.Window>()
                 for window in windows {
                     let ours = wayland.reused.contains((window.id, window.pid)) || window.tags.contains(tag_of(token)) ||
                         has_marker(window.pid, token)
@@ -612,6 +624,14 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
                         if browser.opened_here(window) { let _ = browser.claim(window) }
                         announce_native(window.id)?
                     }
+                    present.push(window.id)
+                    ours_now.push(window.clone())
+                }
+                for window in windows {
+                    if window.hidden || present.contains(window.id) || !opened_from(ours_now, window, marks) { continue }
+                    // `attach-app` and a later `watch` know it by the tag.
+                    if !wayland.compositor.tag(window, "+${tag_of(token)}") { continue }
+                    if !shown.contains(window.id) { announce_native(window.id)? }
                     present.push(window.id)
                 }
                 shown = move present
@@ -695,7 +715,7 @@ priv fn offer_agents(token: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sy
 }
 
 /// Make `agent` Omarchy's default, which also opens it, and watch for its window.
-priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str) needs { browser.Locks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str) needs { browser.Locks, hyprland.Marks, std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let app = find_app(id)?
     if !launcher.picks_agent(app) { fail stream.Stopped { reason: "Desktop entry does not offer a choice of agent." } }
     let env = terminal_environment(token)

@@ -34,6 +34,13 @@ pub struct Window {
     pub tags: Vec<str>
 }
 
+/// The whole address as a number, or 0.
+pub fn Window.number(w: Window) -> u64 {
+    let bytes = std.bytes.of_str(w.address)
+    let at: u64 = 2
+    std.bytes.parse_u64(bytes.view_of(), 16, mut at) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
 /// The way to ask about Wayland windows. An empty `hyprctl` is no way.
 pub struct Compositor {
     priv hyprctl: str

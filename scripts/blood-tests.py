@@ -5490,6 +5490,31 @@ def check_wayland(env, work):
             assert b"no longer belongs" in desktop(*args, command=agent).stderr, args
         print("a running browser's new window is recognised, and no other")
 
+        # The agent streaming it says which windows its consumer opened there.
+        shown = dict(chrome, tags=[f"x11bridge-{token}"])
+        popup = dict(theirs, address="0x55aa00000024", title="Sign in")
+        directory = runtime / "omsubsys-streamed"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        (home / "evals").unlink(missing_ok=True)
+        with open(directory / "fixture_55aa00000021", "wb+", buffering=0) as mark:
+            mark.write(struct.pack("<QQ", 0x55aa00000024, 0x55aa00000025))
+            show(theirs, shown)
+            watch = Watch(opted, "watch", token, command=agent)
+            assert watch.line() == "wl:33"
+            # Without a stream that holds the mark, it says nothing.
+            show(theirs, shown, popup)
+            assert watch.line(timeout=1) is None
+            fcntl.fcntl(mark, fcntl.F_OFD_SETLK, struct.pack("hhqqi4x", fcntl.F_RDLCK, 0, 0, 0, 0))
+            assert watch.line() == "wl:36"
+            recorded = (home / "evals").read_text()
+            assert "address:0x55aa00000024" in recorded and f"+x11bridge-{token}" in recorded, recorded
+            assert "x11bridge-app-" not in recorded and "0x55aa00000020" not in recorded, recorded
+            # The person's own window, and another application's, stay out.
+            show(theirs, shown, popup, other_theirs, dict(popup, address="0x55aa00000025", **{"class": "other"}))
+            assert watch.line(timeout=1) is None
+            assert watch.finish()[0] == 0
+        print("a popup the consumer opened is streamed, and the person's windows are not")
+
         def mine(number, focus, owner):
             return dict(theirs, address=f"0x55aa{number:08x}", focusHistoryID=focus,
                         tags=[entry_tag, f"x11bridge-{owner}"])

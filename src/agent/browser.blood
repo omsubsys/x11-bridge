@@ -215,18 +215,12 @@ priv fn earlier(windows: Vec<native.Window>, entry: str) -> Vec<native.Window> {
     out
 }
 
-priv fn address_of(window: native.Window) -> u64 {
-    let bytes = std.bytes.of_str(window.address)
-    let at: u64 = 2
-    std.bytes.parse_u64(bytes.view_of(), 16, mut at) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-}
-
 /// An earlier window of this entry that no viewer has: not claimed, and not
 /// marked by a stream.
 priv fn spare(windows: Vec<native.Window>, entry: str) -> Option<native.Window> needs { Locks, hyprland.Marks, std.sys.Env, std.sys.Fs, std.os.Libc } {
     let marks = hyprland.connect()
     for window in earlier(windows, entry) {
-        if !marks.marked(address_of(window)) && claim(window) { return .Some(window.clone()) }
+        if !marks.marked(window.number()) && claim(window) { return .Some(window.clone()) }
     }
     .None
 }
