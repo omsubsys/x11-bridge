@@ -9,7 +9,7 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 docker build -f "$repo/scripts/Dockerfile.blood" -t x11-bridge-blood-test "$repo"
 # The real agent for Wayland windows, installed beside this one as on a desktop.
-wayland=${WAYLAND_BRIDGE:-https://github.com/omsubsys/wayland-bridge.git#1a18ac17f2b02d090a711267a70adba1eb07b2ae}
+wayland=${WAYLAND_BRIDGE:-https://github.com/omsubsys/wayland-bridge.git#e3a7a0b01aa9aeee5eb72e6c166bcc733c4e67eb}
 file=scripts/Dockerfile.blood
 # A checkout's file is found from here, a repository's from its root.
 if [ -d "$wayland" ]; then file="$wayland/$file"; fi
