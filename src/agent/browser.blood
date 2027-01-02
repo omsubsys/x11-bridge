@@ -227,6 +227,16 @@ priv fn spare(windows: Vec<native.Window>, entry: str) -> Option<native.Window> 
 
 /// Make the window this launch's alone: an earlier launch's `watch` must no
 /// longer name it.
+/// Whether `window` was opened by a page for the launch tagged `tag`. A popup
+/// carries the launch's tag alone; a window opened for an entry carries the
+/// entry's as well.
+pub fn popup_of(window: native.Window, tag: str) -> bool {
+    for other in window.tags {
+        if other.starts_with(ENTRY_TAG) { return false }
+    }
+    window.tags.contains(tag)
+}
+
 priv fn retag(window: native.Window, tag: str, compositor: native.Compositor) -> bool needs { std.sys.Env, std.sys.Process } {
     for old in window.tags {
         if old.starts_with("x11bridge-") && !old.starts_with(ENTRY_TAG) && old != tag {
@@ -366,6 +376,14 @@ test "only this entry's earlier windows are reused, the last focused first" {
     let found = earlier(windows, mine)
     assert found.len() == 2 && found[0].id == 5 && found[1].id == 2
     assert opened_here(found[0]) && !opened_here(windows[0])
+}
+
+test "a popup carries its launch's tag and no entry's" {
+    let entry = entry_tag("a.desktop")
+    assert popup_of(listed(1, 0, false, ["chromium*", "x11bridge-1"]), "x11bridge-1")
+    assert !popup_of(listed(2, 0, false, [entry.clone(), "x11bridge-1"]), "x11bridge-1")
+    assert !popup_of(listed(3, 0, false, ["x11bridge-2"]), "x11bridge-1")
+    assert !popup_of(listed(4, 0, false, ["chromium*"]), "x11bridge-1")
 }
 
 test "browser entries ask for a window" {

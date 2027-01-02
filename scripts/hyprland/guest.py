@@ -1605,6 +1605,27 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
     popup = attach(shown()[1])
     until(lambda: popup.titles and "POPUP" in popup.titles[-1], "the popup's title")
 
+    # Closing the consumer's window of a popup closes it; of any other, not.
+    def close(name, launch=token):
+        subprocess.run([AGENT, "--desktop", "close", launch, name], env=opted(), check=True, timeout=20)
+
+    windows = len(clients())
+    close(shown()[0])
+    close(shown()[1], secrets.token_hex(16))
+    time.sleep(0.5)
+    assert len(clients()) == windows, clients()
+    popup.process.stdin.close()
+    popup.process.wait(5)
+    close(shown()[1])
+    until(lambda: len(clients()) == windows - 1, "the popup to close", 8)
+    # The next one counts at once: what the popup's own stream sent as it ended
+    # was the consumer's.
+    stream.click(*middle())
+    stream.type("p")
+    until(lambda: len(shown()) == 3, "the next popup", 8)
+    popup = attach(shown()[2])
+    until(lambda: popup.titles and "POPUP" in popup.titles[-1], "the next popup's title")
+
     # A key at the desktop, here from another virtual keyboard, and then a
     # window opened there. The consumer pressed a key just before.
     focus(next(c for c in clients() if "OPENER" in c["title"]))
@@ -1616,7 +1637,7 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
     subprocess.Popen([f"{TOOLS}/brave", "--new-window"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     until(lambda: {c["address"] for c in clients()} - before, "the window opened at the desktop", 15)
     time.sleep(1.5)
-    assert len(shown()) == 2, shown()
+    assert len(shown()) == 3, shown()
     assert f"wl:{int(theirs, 16) & 0xFFFFFFFF}" not in shown()
 
 

@@ -850,6 +850,24 @@ priv fn attach_native(token: str, window: u32, id: Option<str>) needs { std.sys.
     native.hand_off(window, pid)?
 }
 
+/// Close `window` if it is a popup of this launch, as the consumer closing its
+/// window asks. Anything else is left as it is: closing an application's window
+/// only ends the view of it.
+priv fn close_popup(token: str, window: u32) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { stream.Stopped } {
+    let compositor = native.connect()
+    if !compositor.present() {
+        fail stream.Stopped { reason: "Wayland windows need a Hyprland session with hyprctl." }
+    }
+    let .Some(windows) = compositor.ask() else {
+        fail stream.Stopped { reason: "Hyprland did not list its windows." }
+    }
+    for listed in windows {
+        if listed.id == window && browser.popup_of(listed, tag_of(token)) {
+            if !compositor.close(listed) { fail stream.Stopped { reason: "Hyprland did not close the popup." } }
+        }
+    }
+}
+
 /// A top-level window on screen, the only kind `watch` newly announces.
 priv fn is_shown(mut d: x11.Display, window: u32) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
     if !x11.top_level_windows(mut d)?.contains(window) { return false }
@@ -936,6 +954,11 @@ pub fn run(args: Vec<str>) needs { browser.Locks, hyprland.Marks, std.sys.Host, 
         let id = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
         if id == 0 || id > 0xffffffff { fail stream.Stopped { reason: "invalid window identity" } }
         window = id.to_u32()
+    } else if action == "close" && extra == 1 && wayland_wanted() && args[2].starts_with("wl:") {
+        let id = std.num.parse_u64(args[2][3..args[2].len()].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        if id == 0 || id > 0xffffffff { fail stream.Stopped { reason: "invalid window identity" } }
+        close_popup(token, id.to_u32())?
+        return
     } else if !(((action == "open" || action == "launch") && extra == 1) || (action == "watch" && extra == 0) || (action == "open-agent" && extra == 2 && wayland_wanted())) {
         fail stream.Stopped { reason: "invalid desktop operation" }
     }

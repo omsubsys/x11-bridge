@@ -168,6 +168,7 @@ the agent takes the desktop variables from the user's systemd manager. `TOKEN` i
 | `--desktop watch TOKEN` | Prints the windows of an earlier launch |
 | `--desktop attach TOKEN XID` | Streams a window of that launch |
 | `--desktop attach-app TOKEN XID ID` | Also accepts a window of the running application |
+| `--desktop close TOKEN wl:N` | Closes `N` if it is a popup of that launch ([browsers](#browsers-and-web-apps)); otherwise does nothing |
 
 Printing continues until every window has closed or standard input closes.
 Launching needs `gio`, and `dbus-run-session` for D-Bus activated entries. The X
@@ -210,6 +211,10 @@ kind of window to the other. Each repository carries the same
   marked one by its consumer: their Hyprland addresses, 8 bytes each,
   little-endian, at most 64. `x11-bridge-agent` streams those of a browser it is
   already showing. A transport that starts empties the file.
+- A transport that takes input writes when it sent some in `<mark>.input`, beside
+  the mark: 16 pairs of start and end times, 8 bytes each, little-endian,
+  `CLOCK_MONOTONIC` nanoseconds, an end of 0 meaning not finished. Only
+  `wayland-bridge-agent` writes and reads it.
 - A new key press, not a repeat or a key held since before, moves the focus to
   the transport's window only while Hyprland's active window has a live mark,
   and never under a session lock. A dialog or launcher that holds the keyboard
@@ -309,6 +314,10 @@ streamed, and windows that the consumer opens from it, such as a sign-in popup.
 Those are the ones `wayland-bridge-agent` records in the window's
 [mark](#streamed-window-marks), if they have its process and class. They are
 given the tag `x11bridge-TOKEN` too, but never used again for another `open`.
+A consumer that closes its window of a popup asks with `--desktop close`, as the
+popup would otherwise stay open over the page that opened it. Only a window with
+the launch's tag and no entry's is closed, so closing an application's own window
+still only ends the view of it.
 A window opened at the desktop is not recorded, and neither is a popup that
 appears while somebody uses the desktop. Closing the viewer leaves the window
 open for the next `open`.

@@ -34,13 +34,13 @@ static int marks(const uint8_t *runtime, size_t len) {
 }
 
 static int mark(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance, size_t instance_len,
-                uint64_t address, int flags) {
+                uint64_t address, const char *suffix, int flags) {
     char name[256];
     if (instance_len == 0 || instance_len > 200 || memchr(instance, '/', instance_len) ||
         memchr(instance, 0, instance_len) || address == 0)
         return -1;
-    snprintf(name, sizeof(name), "%.*s_%llx", (int)instance_len, (const char *)instance,
-             (unsigned long long)address);
+    snprintf(name, sizeof(name), "%.*s_%llx%s", (int)instance_len, (const char *)instance,
+             (unsigned long long)address, suffix);
     int dir = marks(runtime, runtime_len);
     if (dir < 0) return -1;
     int fd = openat(dir, name, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
@@ -57,7 +57,7 @@ static int mark(const uint8_t *runtime, size_t runtime_len, const uint8_t *insta
 // Mark a window as streamed until the descriptor returned is closed, or -1.
 int32_t bridge_mark_hold(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
                          size_t instance_len, uint64_t address) {
-    int fd = mark(runtime, runtime_len, instance, instance_len, address, O_RDWR | O_CREAT);
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, "", O_RDWR | O_CREAT);
     if (fd < 0) return -1;
     struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
     if (fcntl(fd, F_OFD_SETLK, &lock) < 0) {
@@ -70,7 +70,7 @@ int32_t bridge_mark_hold(const uint8_t *runtime, size_t runtime_len, const uint8
 // 1 if some agent is streaming the window.
 int32_t bridge_mark_live(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
                          size_t instance_len, uint64_t address) {
-    int fd = mark(runtime, runtime_len, instance, instance_len, address, O_RDONLY);
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, "", O_RDONLY);
     if (fd < 0) return 0;
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
     int live = fcntl(fd, F_OFD_GETLK, &lock) == 0 && lock.l_type != F_UNLCK;
@@ -89,7 +89,7 @@ void bridge_mark_note(int32_t fd, const uint8_t *addresses, size_t len) {
 int32_t bridge_mark_opened(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
                            size_t instance_len, uint64_t address, uint64_t other) {
     if (!bridge_mark_live(runtime, runtime_len, instance, instance_len, address)) return 0;
-    int fd = mark(runtime, runtime_len, instance, instance_len, address, O_RDONLY);
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, "", O_RDONLY);
     if (fd < 0) return 0;
     uint64_t noted[64];
     ssize_t n = pread(fd, noted, sizeof(noted), 0);
@@ -97,4 +97,26 @@ int32_t bridge_mark_opened(const uint8_t *runtime, size_t runtime_len, const uin
     for (ssize_t i = 0; i < n / 8; i++)
         if (noted[i] == other) return 1;
     return 0;
+}
+
+// Where the agent streaming a window writes when it sent input, so that another
+// agent of the same consumer can tell it from a person's. The descriptor, or -1.
+int32_t bridge_input_open(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
+                          size_t instance_len, uint64_t address) {
+    return mark(runtime, runtime_len, instance, instance_len, address, ".input", O_RDWR | O_CREAT);
+}
+
+// Replace what is there from the start, never leaving it short for a reader.
+void bridge_input_write(int32_t fd, const uint8_t *times, size_t len) {
+    if (fd >= 0 && len <= 512 && pwrite(fd, times, len, 0) < 0) return;
+}
+
+// The bytes read, up to len, of what the agent streaming the window wrote.
+int32_t bridge_input_read(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
+                          size_t instance_len, uint64_t address, uint8_t *times, size_t len) {
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, ".input", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = pread(fd, times, len, 0);
+    close(fd);
+    return n < 0 ? 0 : (int32_t)n;
 }
