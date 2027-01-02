@@ -181,6 +181,8 @@ ENTRIES = {
     "native-pick.desktop": ("org.omarchy.agent", "omarchy-agent --pick", "X-Omarchy-Dock-Click=new\n"),
     # Chromium as a browser that is already running and draws on Wayland.
     "native-browser.desktop": ("chromium", f"{TOOLS}/brave %U"),
+    # A web app as Omarchy installs one, which names no class.
+    "native-webapp.desktop": (None, f"{TOOLS}/brave --app=http://localhost/opener.html"),
 }
 # Stand-ins for Omarchy's launchers, less uwsm-app and systemd, which this guest
 # does not run. The terminal is real. Its program logs what reaches it in a file
@@ -203,7 +205,9 @@ def install_entries():
     os.makedirs(f"{DATA}/applications", exist_ok=True)
     for name, (wm_class, command, *more) in ENTRIES.items():
         with open(f"{DATA}/applications/{name}", "w") as entry:
-            entry.write(f"[Desktop Entry]\nType=Application\nName={wm_class}\nExec={command}\nStartupWMClass={wm_class}\n")
+            entry.write(f"[Desktop Entry]\nType=Application\nName={wm_class or name}\nExec={command}\n")
+            if wm_class:
+                entry.write(f"StartupWMClass={wm_class}\n")
             entry.writelines(more)
     os.makedirs(TOOLS, exist_ok=True)
     for name, body in PROGRAMS.items():
@@ -1533,12 +1537,14 @@ def modifiers_in_chromium(desk):
     title = lambda: stream.titles[-1]
     stream.click(app.size[0] // 2, app.size[1] // 2)
     stream.tap(CONTROL_L, ord("l"))
-    page = ("data:text/html,<title>READY</title><body style='height:100vh;margin:0'><input autofocus>"
+    # READY once the page has been painted: keys typed sooner can be lost.
+    page = ("data:text/html,<title>WAIT</title><body style='height:100vh;margin:0'><input autofocus>"
             "<script>let i=document.querySelector('input'),say=(w,e)=>document.title=w+' '+i.value+' '+"
             "(e.shiftKey?'S':'-')+(e.ctrlKey?'C':'-')+(e.altKey?'A':'-');"
             "i.oninput=e=>document.title='TEXT '+i.value;onclick=e=>say('CLICK',e);"
             "onwheel=e=>{say('WHEEL',e);e.preventDefault()};"
-            "addEventListener('wheel',e=>e.preventDefault(),{passive:false})</script>")
+            "addEventListener('wheel',e=>e.preventDefault(),{passive:false});"
+            "requestAnimationFrame(e=>requestAnimationFrame(e=>setTimeout(e=>document.title='READY')))</script>")
     stream.type(page + "\r")
 
     def expect(want):
@@ -1572,7 +1578,8 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
     desk.processes.append(subprocess.Popen([f"{TOOLS}/brave"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     theirs = until(lambda: clients(), "the person's browser window", 30)[0]["address"]
     token, lines = secrets.token_hex(16), []
-    watcher = subprocess.Popen([AGENT, "--desktop", "open", token, "native-browser.desktop"], env=opted(), text=True,
+    watcher = subprocess.Popen([AGENT, "--desktop", "open", token, "native-browser.desktop"],
+                               env=dict(opted(), X11_BRIDGE_POPUPS="1"), text=True,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     desk.processes.append(watcher)
     threading.Thread(target=lambda: lines.extend(line.strip() for line in watcher.stdout), daemon=True).start()
@@ -1585,7 +1592,9 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
         return stream
 
     stream = attach(shown()[0])
-    time.sleep(2.5)  # the tab that named the window closes itself
+    # The tab that named the window closes itself. Nor does a popup count until
+    # nobody has used the desktop for 6 seconds, and a new window may stir it.
+    time.sleep(6.5)
     middle = lambda: (stream.frame[0] // 2, stream.frame[1] // 2)
     stream.click(*middle())
     stream.tap(CONTROL_L, ord("l"))
@@ -1596,6 +1605,29 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
     until(lambda: len(shown()) == 2, "the popup", 8)
     popup = attach(shown()[1])
     until(lambda: popup.titles and "POPUP" in popup.titles[-1], "the popup's title")
+    # Ahead of it was the word that it is a popup, and of which window.
+    assert f"popup {shown()[1]} {shown()[0]}" == lines[lines.index(shown()[1]) - 1], lines
+
+    # Closing the consumer's window of a popup closes it; of any other, not.
+    def close(name, launch=token):
+        subprocess.run([AGENT, "--desktop", "close", launch, name], env=opted(), check=True, timeout=20)
+
+    windows = len(clients())
+    close(shown()[0])
+    close(shown()[1], secrets.token_hex(16))
+    time.sleep(0.5)
+    assert len(clients()) == windows, clients()
+    popup.process.stdin.close()
+    popup.process.wait(5)
+    close(shown()[1])
+    until(lambda: len(clients()) == windows - 1, "the popup to close", 8)
+    # The next one counts at once: what the popup's own stream sent as it ended
+    # was the consumer's.
+    stream.click(*middle())
+    stream.type("p")
+    until(lambda: len(shown()) == 3, "the next popup", 8)
+    popup = attach(shown()[2])
+    until(lambda: popup.titles and "POPUP" in popup.titles[-1], "the next popup's title")
 
     # A key at the desktop, here from another virtual keyboard, and then a
     # window opened there. The consumer pressed a key just before.
@@ -1608,8 +1640,39 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
     subprocess.Popen([f"{TOOLS}/brave", "--new-window"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     until(lambda: {c["address"] for c in clients()} - before, "the window opened at the desktop", 15)
     time.sleep(1.5)
-    assert len(shown()) == 2, shown()
+    assert len(shown()) == 3, shown()
     assert f"wl:{int(theirs, 16) & 0xFFFFFFFF}" not in shown()
+
+
+@check
+def a_popup_of_a_web_app_is_streamed(desk):
+    os.makedirs("/tmp/site", exist_ok=True)
+    with open("/tmp/site/opener.html", "w") as file:
+        file.write("<title>OPENER</title><script>onkeydown=e=>{if(e.key=='p')"
+                   "open('about:blank','x','width=400,height=300')"
+                   ".document.title='POPUP'}</script>")
+    desk.processes.append(subprocess.Popen(["python3", "-m", "http.server", "-d", "/tmp/site", "80"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    desk.processes.append(subprocess.Popen([f"{TOOLS}/brave"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    until(lambda: clients(), "the person's browser window", 30)
+    token, lines = secrets.token_hex(16), []
+    watcher = subprocess.Popen([AGENT, "--desktop", "open", token, "native-webapp.desktop"], env=opted(), text=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    desk.processes.append(watcher)
+    threading.Thread(target=lambda: lines.extend(line.strip() for line in watcher.stdout), daemon=True).start()
+    shown = lambda: [line for line in lines if line.startswith("wl:")]
+    try:
+        until(shown, "the web app's window", 30)
+        stream = Stream(["--desktop", "attach-app", token, shown()[0], "native-webapp.desktop"], env=opted(), native=True)
+        desk.streams.append(stream)
+        until(lambda: stream.titles and "OPENER" in stream.titles[-1], "the page", 15)
+        time.sleep(6.5)  # as above
+        stream.click(stream.frame[0] // 2, stream.frame[1] // 2)
+        stream.type("p")
+        until(lambda: len(clients()) == 3, "the popup to open", 8)
+        until(lambda: len(shown()) == 2, "the popup to be streamed", 5)
+    except AssertionError as error:
+        raise AssertionError(f"{error}: {[(c['class'], c['title'], c['pid']) for c in clients()]}")
 
 
 @check
