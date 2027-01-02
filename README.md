@@ -211,10 +211,10 @@ kind of window to the other. Each repository carries the same
   marked one by its consumer: their Hyprland addresses, 8 bytes each,
   little-endian, at most 64. `x11-bridge-agent` streams those of a browser it is
   already showing. A transport that starts empties the file.
-- A transport that takes input writes when it sent some in `<mark>.input`, beside
-  the mark: 16 pairs of start and end times, 8 bytes each, little-endian,
-  `CLOCK_MONOTONIC` nanoseconds, an end of 0 meaning not finished. Only
-  `wayland-bridge-agent` writes and reads it.
+- `wayland-bridge-agent` also records beside the mark what input of its own the
+  compositor has handled, for the other agents of the same consumer. This agent
+  names the consumer to it by the launch's token, in
+  `WAYLAND_BRIDGE_CONSUMER`. Its README says what the file holds.
 - A new key press, not a repeat or a key held since before, moves the focus to
   the transport's window only while Hyprland's active window has a live mark,
   and never under a session lock. A dialog or launcher that holds the keyboard
@@ -234,6 +234,7 @@ every operation behaves as above.
 | Line or operation | Meaning |
 | --- | --- |
 | `wl:N` | A Wayland window of this launch; `N` is the low 32 bits of its Hyprland address |
+| `popup wl:N wl:M` | Ahead of `wl:N`, when `X11_BRIDGE_POPUPS=1` is set too: it is a popup, opened from `wl:M` (left out if that is not known) |
 | `dock-new` | First line of `open` for an `X-Omarchy-Dock-Click=new` or browser entry: opening it again means another window |
 | `--desktop attach-app TOKEN wl:N ID` | Streams it with `wayland-bridge-agent` |
 | `choose`, then `agent<TAB>ID` lines | Omarchy has no default agent; nothing was launched |

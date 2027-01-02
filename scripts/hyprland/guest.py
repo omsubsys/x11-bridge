@@ -1578,7 +1578,8 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
     desk.processes.append(subprocess.Popen([f"{TOOLS}/brave"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     theirs = until(lambda: clients(), "the person's browser window", 30)[0]["address"]
     token, lines = secrets.token_hex(16), []
-    watcher = subprocess.Popen([AGENT, "--desktop", "open", token, "native-browser.desktop"], env=opted(), text=True,
+    watcher = subprocess.Popen([AGENT, "--desktop", "open", token, "native-browser.desktop"],
+                               env=dict(opted(), X11_BRIDGE_POPUPS="1"), text=True,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     desk.processes.append(watcher)
     threading.Thread(target=lambda: lines.extend(line.strip() for line in watcher.stdout), daemon=True).start()
@@ -1604,6 +1605,8 @@ def a_popup_is_streamed_but_not_a_window_opened_at_the_desktop(desk):
     until(lambda: len(shown()) == 2, "the popup", 8)
     popup = attach(shown()[1])
     until(lambda: popup.titles and "POPUP" in popup.titles[-1], "the popup's title")
+    # Ahead of it was the word that it is a popup, and of which window.
+    assert f"popup {shown()[1]} {shown()[0]}" == lines[lines.index(shown()[1]) - 1], lines
 
     # Closing the consumer's window of a popup closes it; of any other, not.
     def close(name, launch=token):

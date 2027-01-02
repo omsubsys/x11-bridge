@@ -99,24 +99,55 @@ int32_t bridge_mark_opened(const uint8_t *runtime, size_t runtime_len, const uin
     return 0;
 }
 
-// Where the agent streaming a window writes when it sent input, so that another
-// agent of the same consumer can tell it from a person's. The descriptor, or -1.
-int32_t bridge_input_open(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
-                          size_t instance_len, uint64_t address) {
-    return mark(runtime, runtime_len, instance, instance_len, address, ".input", O_RDWR | O_CREAT);
+// The file beside a window's mark where one consumer's agent of it records its
+// input, so that the consumer's other agents can tell that from a person's. The
+// consumer's name, which another consumer does not share, is part of it. 0 for a
+// name that cannot be.
+static int input_suffix(char *suffix, size_t room, const uint8_t *consumer, size_t len) {
+    if (len == 0 || len > 64) return 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = consumer[i];
+        if (!(c == '-' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
+            return 0;
+    }
+    snprintf(suffix, room, ".input-%.*s", (int)len, (const char *)consumer);
+    return 1;
 }
 
-// Replace what is there from the start, never leaving it short for a reader.
-void bridge_input_write(int32_t fd, const uint8_t *times, size_t len) {
-    if (fd >= 0 && len <= 512 && pwrite(fd, times, len, 0) < 0) return;
+// Replace the record whole: written aside and renamed, so that it is never read
+// half written.
+void bridge_input_write(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
+                        size_t instance_len, uint64_t address, const uint8_t *consumer, size_t consumer_len,
+                        const uint8_t *times, size_t len) {
+    char suffix[80], aside[112], name[400], from[400];
+    if (!input_suffix(suffix, sizeof(suffix), consumer, consumer_len)) return;
+    if (instance_len == 0 || instance_len > 150 || memchr(instance, '/', instance_len) ||
+        memchr(instance, 0, instance_len) || address == 0)
+        return;
+    snprintf(name, sizeof(name), "%.*s_%llx%s", (int)instance_len, (const char *)instance,
+             (unsigned long long)address, suffix);
+    snprintf(aside, sizeof(aside), "%ld", (long)getpid());
+    snprintf(from, sizeof(from), "%s.%s", name, aside);
+    int dir = marks(runtime, runtime_len);
+    if (dir < 0) return;
+    int fd = openat(dir, from, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        int whole = write(fd, times, len) == (ssize_t)len;
+        close(fd);
+        if (!whole || renameat(dir, from, dir, name) < 0) unlinkat(dir, from, 0);
+    }
+    close(dir);
 }
 
-// The bytes read, up to len, of what the agent streaming the window wrote.
+// The bytes read, up to len, of what the consumer's agent of a window recorded.
 int32_t bridge_input_read(const uint8_t *runtime, size_t runtime_len, const uint8_t *instance,
-                          size_t instance_len, uint64_t address, uint8_t *times, size_t len) {
-    int fd = mark(runtime, runtime_len, instance, instance_len, address, ".input", O_RDONLY);
+                          size_t instance_len, uint64_t address, const uint8_t *consumer, size_t consumer_len,
+                          uint8_t *times, size_t len) {
+    char suffix[80];
+    if (!input_suffix(suffix, sizeof(suffix), consumer, consumer_len)) return 0;
+    int fd = mark(runtime, runtime_len, instance, instance_len, address, suffix, O_RDONLY);
     if (fd < 0) return 0;
-    ssize_t n = pread(fd, times, len, 0);
+    ssize_t n = read(fd, times, len);
     close(fd);
     return n < 0 ? 0 : (int32_t)n;
 }

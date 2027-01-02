@@ -22,6 +22,8 @@ const MARKER: str = "X11_BRIDGE_LAUNCH_ID"
 /// Set to `1` by a client that understands `wl:` windows and agent choices.
 /// Without it, nothing here differs from before they existed.
 const WAYLAND: str = "X11_BRIDGE_WAYLAND"
+/// Set by a consumer that reads which windows are popups.
+const POPUPS: str = "X11_BRIDGE_POPUPS"
 const AGENT_NS: u64 = 5_000_000_000
 /// Names the variables added to this login for Hyprland, which X11 launches
 /// must not receive.
@@ -444,6 +446,14 @@ priv fn announce_native(window: u32) needs { std.sys.Stdio } fails { std.sys.IoE
     std.sys.Stdio.write_out("wl:$window\n")?
 }
 
+/// Ahead of the line naming a popup, for a consumer that asks to be told which
+/// windows are popups, and from which window each was opened if that is known.
+priv fn announce_popup(window: u32, opener: Option<u32>) needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Env.var(POPUPS) != .Some("1") { return }
+    let from: str = if opener is .Some(id) { " wl:$id" } else { "" }
+    std.sys.Stdio.write_out("popup wl:$window$from\n")?
+}
+
 /// Whether opening the entry may show a window that is already open. The one
 /// place that decides what a second open of a running application does: an
 /// `X-Omarchy-Dock-Click=new` entry starts another, as from Omarchy's launcher.
@@ -515,11 +525,11 @@ priv fn belongs_to_launch(mut d: x11.Display, window: u32, pid: u32, token: str,
 /// A window that the consumer opened from one in `shown`, such as a sign-in
 /// popup. Its process may be a browser that also opens windows for the person at
 /// the machine, so only the agent streaming the first window can tell.
-priv fn opened_from(shown: Vec<native.Window>, window: native.Window, marks: hyprland.Compositor) -> bool needs { hyprland.Marks } {
+priv fn opened_from(shown: Vec<native.Window>, window: native.Window, marks: hyprland.Compositor) -> Option<u32> needs { hyprland.Marks } {
     for from in shown {
-        if from.pid == window.pid && from.class == window.class && marks.opened_from(from.number(), window.number()) { return true }
+        if from.pid == window.pid && from.class == window.class && marks.opened_from(from.number(), window.number()) { return .Some(from.id) }
     }
-    false
+    .None
 }
 
 priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, _launched: Option<u32>, mut wayland: Native) needs { browser.Locks, hyprland.Marks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
@@ -622,16 +632,21 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
                         if window.hidden { continue }
                         // Also when this is a `watch` taking over after `open`.
                         if browser.opened_here(window) { let _ = browser.claim(window) }
+                        if browser.popup_of(window, tag_of(token)) { announce_popup(window.id, .None)? }
                         announce_native(window.id)?
                     }
                     present.push(window.id)
                     ours_now.push(window.clone())
                 }
                 for window in windows {
-                    if window.hidden || present.contains(window.id) || !opened_from(ours_now, window, marks) { continue }
+                    if window.hidden || present.contains(window.id) { continue }
+                    let .Some(opener) = opened_from(ours_now, window, marks) else { continue }
                     // `attach-app` and a later `watch` know it by the tag.
                     if !wayland.compositor.tag(window, "+${tag_of(token)}") { continue }
-                    if !shown.contains(window.id) { announce_native(window.id)? }
+                    if !shown.contains(window.id) {
+                        announce_popup(window.id, .Some(opener))?
+                        announce_native(window.id)?
+                    }
                     present.push(window.id)
                 }
                 shown = move present
@@ -847,7 +862,7 @@ priv fn attach_native(token: str, window: u32, id: Option<str>) needs { std.sys.
         if owned { owner = .Some(listed.pid) }
     }
     let .Some(pid) = owner else { fail stream.Stopped { reason: "Window no longer belongs to this launch." } }
-    native.hand_off(window, pid)?
+    native.hand_off(window, pid, token)?
 }
 
 /// Close `window` if it is a popup of this launch, as the consumer closing its

@@ -201,7 +201,10 @@ pub fn streamer() -> str needs { std.sys.Fs, std.sys.Process } fails { stream.St
 }
 
 /// Become the streaming agent, which keeps this process's standard streams.
-pub fn hand_off(id: u32, pid: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
+/// `consumer` is the launch's token: the agents of one consumer's windows share
+/// it and no other's have it, which is how one tells another's input from a
+/// person's.
+pub fn hand_off(id: u32, pid: u32, consumer: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
     let program = streamer()?
     let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     let instance = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
@@ -212,7 +215,9 @@ pub fn hand_off(id: u32, pid: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         program.clone(), "--wayland-display", display, "--instance", instance,
         "--window", "$id", "--pid", "$pid", "--allow-input"
     ]
-    let _ = std.sys.ProcSys.execve(program, argv, spawn.environment()) catch {
+    let env = spawn.environment()
+    spawn.set(mut env, "WAYLAND_BRIDGE_CONSUMER", consumer)
+    let _ = std.sys.ProcSys.execve(program, argv, env) catch {
         std.os.Errno { .. } => fail stream.Stopped { reason: "cannot start $STREAMER" }
     }
 }
